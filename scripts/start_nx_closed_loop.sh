@@ -9,6 +9,7 @@ DIMOS_VENV="${DIMOS_VENV:-${DIMOS_WORKTREE}/.venv}"
 CONDA_SH="/home/unitree/.local/share/dimos-nx-onboard/miniforge3/etc/profile.d/conda.sh"
 GOMP_LIBRARY="${DIMOS_VENV}/lib/libgomp.so.1"
 QWEN_ENV_FILE="${HOME}/.config/dimos/qwen.env"
+GATE_ENV_FILE="${HOME}/.config/dimos/nx-gate.env"
 CLI="${DIMOS_VENV}/bin/python"
 
 case "${ACTION}" in
@@ -46,6 +47,9 @@ if [[ "${ACTION}" == start ]]; then
   [[ -r "${QWEN_ENV_FILE}" ]] || { echo "Qwen env file missing: ${QWEN_ENV_FILE}" >&2; exit 1; }
   set -a
   source "${QWEN_ENV_FILE}"
+  if [[ -r "${GATE_ENV_FILE}" ]]; then
+    source "${GATE_ENV_FILE}"
+  fi
   set +a
   export OPENAI_API_KEY="${QWEN_API_KEY:-${OPENAI_API_KEY:-}}"
   export OPENAI_BASE_URL="${QWEN_BASE_URL:-${QWEN_API_BASE_URL:-${OPENAI_BASE_URL:-}}}"

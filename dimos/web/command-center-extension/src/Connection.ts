@@ -12,6 +12,8 @@ import {
   LatLon,
   MemoryRecord,
   MemorySnapshot,
+  MotionGateReply,
+  MotionGateStatus,
   Path,
   TwistCommand,
   Vector,
@@ -70,6 +72,8 @@ export default class Connection {
         memoryAvailable: boolean;
         agentIdle: boolean | null;
         agentMessages: ChatMessage[];
+        agentModel: string | null;
+        agentResponseDurationSeconds: number | null;
         cameraFrame: CameraFrame;
       }> = {};
 
@@ -89,6 +93,10 @@ export default class Connection {
       if (data.memory_available != undefined) state.memoryAvailable = data.memory_available;
       if (data.agent_idle !== undefined) state.agentIdle = data.agent_idle;
       if (data.agent_messages != undefined) state.agentMessages = data.agent_messages;
+      if (data.agent_model !== undefined) state.agentModel = data.agent_model;
+      if (data.agent_response_duration_seconds !== undefined) {
+        state.agentResponseDurationSeconds = data.agent_response_duration_seconds;
+      }
       if (data.camera_frame != undefined) state.cameraFrame = data.camera_frame;
 
       this.dispatch({ type: "SET_FULL_STATE", payload: state });
@@ -144,6 +152,51 @@ export default class Connection {
 
   searchMemory(query: string): Promise<MemoryRecord[]> {
     return this.request("memory_search", { query });
+  }
+
+  getMotionGateStatus(): Promise<MotionGateReply> {
+    return this.requestMotionGate("gate_status");
+  }
+
+  setMotionGate(enabled: boolean, token: string): Promise<MotionGateStatus> {
+    return this.requestMotionGate("gate_set", { enabled, token }).then((response) => {
+      if (!response.ok) throw new Error(response.error || "运动门切换失败；正在重新读取实际状态。");
+      return { relay: response.relay, gateway: response.gateway };
+    });
+  }
+
+  private requestMotionGate(event: "gate_status" | "gate_set", payload: unknown = {}): Promise<MotionGateReply> {
+    return new Promise((resolve, reject) => {
+      if (!this.socket.connected) {
+        reject(new Error("连接已断开，请重新连接后重试。"));
+        return;
+      }
+
+      const timeoutMs = event === "gate_status" ? 20000 : 60000;
+      const timeout = window.setTimeout(() => reject(new Error("运动门请求超时；状态未知，请检查连接后重试。")), timeoutMs);
+      this.socket.emit(event, payload, (response: {
+        ok?: boolean;
+        relay?: boolean | null;
+        gateway?: boolean | null;
+        error?: string;
+      }) => {
+        window.clearTimeout(timeout);
+        if (typeof response?.ok !== "boolean") {
+          reject(new Error("运动门回执格式无效；状态未知。"));
+          return;
+        }
+        if (![response.relay, response.gateway].every((value) => typeof value === "boolean" || value === null)) {
+          reject(new Error("运动门回执格式无效；状态未知。"));
+          return;
+        }
+        resolve({
+          ok: response.ok,
+          relay: response.relay ?? null,
+          gateway: response.gateway ?? null,
+          ...(response.error ? { error: response.error } : {}),
+        });
+      });
+    });
   }
 
   private request<T>(event: string, payload: unknown): Promise<T> {

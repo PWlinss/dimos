@@ -99,6 +99,8 @@ export interface FullStateData {
   memory_available?: boolean;
   agent_idle?: boolean | null;
   agent_messages?: ChatMessage[];
+  agent_model?: string | null;
+  agent_response_duration_seconds?: number | null;
   camera_frame?: CameraFrame;
 }
 
@@ -153,6 +155,16 @@ export interface MemorySnapshot {
   locations: MemoryLocation[];
 }
 
+export interface MotionGateStatus {
+  relay: boolean | null;
+  gateway: boolean | null;
+}
+
+export interface MotionGateReply extends MotionGateStatus {
+  ok: boolean;
+  error?: string;
+}
+
 export interface TwistCommand {
   linear: {
     x: number;
@@ -182,6 +194,8 @@ export interface AppState {
   agentPanelMemoryVisible: boolean;
   agentIdle: boolean | null;
   agentMessages: ChatMessage[];
+  agentModel: string | null;
+  agentResponseDurationSeconds: number | null;
   memoryRecords: MemoryRecord[];
   memoryLocations: MemoryLocation[];
   memoryStats: Record<string, number>;

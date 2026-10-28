@@ -6,7 +6,9 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from dimos.agents.agent import Agent
 from dimos.perception.spatial_perception import SpatialMemory
 from dimos.web.websocket_vis.agent_memory import (
+    AgentMemoryWebConfig,
     NXAgentMemoryWebModule,
+    recent_response_duration_seconds,
     serialize_chat_message,
 )
 from dimos.web.websocket_vis.websocket_vis_module import WebsocketVisModule
@@ -50,6 +52,29 @@ def test_chat_serialization_and_bounded_reconnect_history() -> None:
     assert state["agent_messages"][-1]["id"] == events[-1][1]["id"]
     assert state["agent_available"] is True and state["agent_idle"] is False
     assert state["memory_available"] is True
+
+
+def test_recent_response_duration_uses_completed_text_reply_and_skips_tool_artifacts() -> None:
+    messages = [
+        {"id": "h", "role": "human", "content": "go to kitchen", "tool_calls": [], "ts": 10.0},
+        {"id": "h2", "role": "human", "content": "and stop there", "tool_calls": [], "ts": 10.5},
+        {"id": "call", "role": "ai", "content": "", "tool_calls": [{"id": "1", "name": "navigate", "args": {}}], "ts": 11.0},
+        {"id": "artifact", "role": "human", "content": "This is the artefact for the 'observe' tool.", "tool_calls": [], "ts": 12.0},
+        {"id": "tool", "role": "tool", "content": "image", "tool_calls": [], "ts": 13.0},
+        {"id": "answer", "role": "ai", "content": "Done", "tool_calls": [], "ts": 15.5},
+    ]
+
+    assert recent_response_duration_seconds(messages) == 5.0  # type: ignore[arg-type]
+    assert recent_response_duration_seconds(messages[:2]) is None  # type: ignore[arg-type]
+    assert recent_response_duration_seconds(
+        messages + [{"id": "pending", "role": "human", "content": "next", "tool_calls": [], "ts": 20.0}]
+    ) == 5.0  # type: ignore[arg-type]
+
+
+def test_agent_memory_web_config_accepts_blueprint_model_value() -> None:
+    config = AgentMemoryWebConfig(agent_model="openai:qwen3.8-omni-flash")
+
+    assert config.agent_model == "openai:qwen3.8-omni-flash"
 
 
 def test_agent_send_validates_and_publishes_human_input_only() -> None:

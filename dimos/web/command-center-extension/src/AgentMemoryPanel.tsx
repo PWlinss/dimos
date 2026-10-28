@@ -10,11 +10,15 @@ interface Props {
   agentEnabled: boolean;
   memoryEnabled: boolean;
   agentIdle: boolean | null;
+  tab: "chat" | "memory";
+  draft: string;
   messages: ChatMessage[];
   records: MemoryRecord[];
   locations: MemoryLocation[];
   stats: Record<string, number>;
   onSendMessage: (text: string) => Promise<void>;
+  onDraftChange: (text: string) => void;
+  onTabChange: (tab: "chat" | "memory") => void;
   onRefreshMemory: () => Promise<void>;
   onSearchMemory: (query: string) => Promise<MemoryRecord[]>;
 }
@@ -56,10 +60,9 @@ function MemoryCard({ record }: { record: MemoryRecord }): React.ReactElement {
 }
 
 export default function AgentMemoryPanel(props: Props): React.ReactElement {
-  const { connected, agentVisible, memoryVisible, agentEnabled, memoryEnabled, agentIdle, messages, records, locations, stats,
-    onSendMessage, onRefreshMemory, onSearchMemory } = props;
-  const [tab, setTab] = React.useState<"chat" | "memory">(agentVisible ? "chat" : "memory");
-  const [draft, setDraft] = React.useState("");
+  const { connected, agentVisible, memoryVisible, agentEnabled, memoryEnabled, agentIdle, tab, draft, messages, records, locations, stats,
+    onSendMessage, onDraftChange, onTabChange, onRefreshMemory, onSearchMemory } = props;
+  const chatVisible = agentVisible || Boolean(draft.trim());
   const [query, setQuery] = React.useState("");
   const [busy, setBusy] = React.useState(false);
   const [memoryBusy, setMemoryBusy] = React.useState(false);
@@ -93,9 +96,9 @@ export default function AgentMemoryPanel(props: Props): React.ReactElement {
   }, [messages.length]);
 
   React.useEffect(() => {
-    if (tab === "chat" && !agentVisible && memoryVisible) setTab("memory");
-    if (tab === "memory" && !memoryVisible && agentVisible) setTab("chat");
-  }, [tab, agentVisible, memoryVisible]);
+    if (tab === "chat" && !agentVisible && !draft.trim() && memoryVisible) onTabChange("memory");
+    if (tab === "memory" && !memoryVisible && agentVisible) onTabChange("chat");
+  }, [tab, draft, agentVisible, memoryVisible, onTabChange]);
 
   const send = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -103,7 +106,7 @@ export default function AgentMemoryPanel(props: Props): React.ReactElement {
     if (!text || !connected || !agentEnabled || agentIdle !== true || busy) return;
     setBusy(true);
     setError("");
-    try { await onSendMessage(text); setDraft(""); }
+    try { await onSendMessage(text); onDraftChange(""); }
     catch (err) { setError(err instanceof Error ? err.message : "发送失败"); }
     finally { setBusy(false); }
   };
@@ -124,12 +127,11 @@ export default function AgentMemoryPanel(props: Props): React.ReactElement {
   return (
     <section className="agent-memory-panel" aria-label="Agent 与空间记忆">
       <nav className="memory-tabs" aria-label="Agent 面板">
-        {agentVisible && <button type="button" aria-selected={tab === "chat"} onClick={() => setTab("chat")}>对话</button>}
-        {memoryVisible && <button type="button" aria-selected={tab === "memory"} onClick={() => setTab("memory")}>记忆</button>}
-        <span className="agent-connection-status">{!connected ? "已断开" : !agentEnabled ? "Agent 不可用" : busy || agentIdle === false ? "Agent 忙碌" : "已连接"}</span>
+        {chatVisible && <button type="button" aria-selected={tab === "chat"} onClick={() => onTabChange("chat")}>对话</button>}
+        {memoryVisible && <button type="button" aria-selected={tab === "memory"} onClick={() => onTabChange("memory")}>记忆</button>}
       </nav>
-      {!agentVisible && !memoryVisible && <p className="memory-empty" role="status">当前连接未启用 Agent 或空间记忆</p>}
-      {tab === "chat" && agentVisible && <div className="agent-chat-panel">
+      {!chatVisible && !memoryVisible && <p className="memory-empty" role="status">当前连接未启用 Agent 或空间记忆</p>}
+      {tab === "chat" && chatVisible && <div className="agent-chat-panel">
         <div ref={chatListRef} className="memory-chat-list" aria-live="polite" onScroll={(event) => {
           const element = event.currentTarget;
           nearBottomRef.current = element.scrollHeight - element.scrollTop - element.clientHeight < 60;
@@ -140,12 +142,14 @@ export default function AgentMemoryPanel(props: Props): React.ReactElement {
         </div>
         <form className="agent-compose" onSubmit={send}>
           <label className="sr-only" htmlFor="agent-message">发送给 Agent 的消息</label>
-          <textarea id="agent-message" value={draft} onChange={(event) => setDraft(event.target.value)} rows={2} maxLength={4000}
-            placeholder="输入消息…" disabled={!canSend} />
+          <textarea id="agent-message" value={draft} onChange={(event) => onDraftChange(event.target.value)} rows={2} maxLength={4000}
+            placeholder="输入消息…" />
           <button type="submit" disabled={!canSend || !draft.trim()}>发送</button>
+          {connected && !agentEnabled && agentIdle === true && <small role="status">草稿已保留；当前连接未启用 Agent</small>}
           {!connected && <small role="status">连接后可发送</small>}
           {connected && agentIdle === null && <small role="status">等待 Agent 状态…</small>}
           {connected && agentIdle === false && <small role="status">Agent 忙碌中</small>}
+          {connected && !agentEnabled && <small role="status">Agent 当前不可用；草稿已保留</small>}
           {error && <small className="memory-error" role="alert">{error}</small>}
         </form>
       </div>}

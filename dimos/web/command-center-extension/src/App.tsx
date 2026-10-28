@@ -10,7 +10,8 @@ import KeyboardControlPanel from "./KeyboardControlPanel";
 import VisualizerWrapper from "./components/VisualizerWrapper";
 import LeafletMap from "./components/LeafletMap";
 import AgentMemoryPanel from "./AgentMemoryPanel";
-import { AppAction, AppState, LatLon, MemoryRecord } from "./types";
+import PromptEditor from "./PromptEditor";
+import { AppAction, AppState, ChatMessage, LatLon, MemoryRecord, MotionGateReply, MotionGateStatus } from "./types";
 import "./command-center.css";
 
 function appReducer(state: AppState, action: AppAction): AppState {
@@ -29,7 +30,8 @@ function appReducer(state: AppState, action: AppAction): AppState {
     case "RESET_AGENT_CONNECTION":
       return action.payload
         ? { ...state, socketConnected: true }
-        : { ...state, socketConnected: false, agentAvailable: null, memoryAvailable: null, agentStateReady: false, agentIdle: null };
+        : { ...state, socketConnected: false, agentAvailable: null, memoryAvailable: null, agentStateReady: false,
+          agentIdle: null, agentModel: null, agentResponseDurationSeconds: null };
     case "SET_MEMORY":
       return { ...state, memoryRecords: action.payload.records, memoryLocations: action.payload.locations, memoryStats: action.payload.stats };
     case "SET_MEMORY_RECORDS": return { ...state, memoryRecords: action.payload };
@@ -53,11 +55,39 @@ function appReducer(state: AppState, action: AppAction): AppState {
   }
 }
 
+function latestResponseDuration(messages: ChatMessage[]): number | null {
+  const finalIndices = messages.flatMap((message, index) =>
+    message.role === "ai" && message.tool_calls.length === 0 && message.content.trim()
+      ? [index]
+      : [],
+  );
+  if (finalIndices.length === 0) return null;
+  const finalIndex = finalIndices[finalIndices.length - 1]!;
+  const message = messages[finalIndex]!;
+  const previousFinalIndex = finalIndices.length > 1 ? finalIndices[finalIndices.length - 2]! : -1;
+  const human = messages.slice(previousFinalIndex + 1, finalIndex).reverse().find((candidate) =>
+    candidate.role === "human" && !candidate.content.startsWith("This is the artefact for the '")
+  );
+  return human ? Math.max(0, message.ts - human.ts) : null;
+}
+
+function formatDuration(seconds: number | null): string {
+  if (seconds === null || !Number.isFinite(seconds)) return "--";
+  if (seconds < 60) return `${seconds.toFixed(1)} 秒`;
+  const minutes = Math.floor(seconds / 60);
+  return `${minutes} 分 ${Math.floor(seconds % 60)} 秒`;
+}
+
+function gateLabel(value: boolean | null): string {
+  return value === null ? "未知" : value ? "开启" : "关闭";
+}
+
 const initialState: AppState = {
   costmap: null, robotPose: null, gpsLocation: null, gpsTravelGoalPoints: null, path: null, cameraFrame: null,
   socketConnected: false, agentAvailable: null, agentStateReady: false, memoryAvailable: null,
   agentPanelSeen: false, agentPanelAgentVisible: false, agentPanelMemoryVisible: false, agentIdle: null,
-  agentMessages: [], memoryRecords: [], memoryLocations: [], memoryStats: {},
+  agentMessages: [], agentModel: null, agentResponseDurationSeconds: null,
+  memoryRecords: [], memoryLocations: [], memoryStats: {},
 };
 
 export default function App(): React.ReactElement {
@@ -65,7 +95,16 @@ export default function App(): React.ReactElement {
   const [isGpsMode, setIsGpsMode] = React.useState(false);
   const [cameraFit, setCameraFit] = React.useState<"fill" | "full">("fill");
   const [sidebarCollapsed, setSidebarCollapsed] = React.useState(false);
+  const [agentDraft, setAgentDraft] = React.useState("");
+  const [agentTab, setAgentTab] = React.useState<"chat" | "memory">("chat");
+  const [motionGate, setMotionGate] = React.useState<MotionGateStatus & { updatedAt: number | null; checking: boolean; error: string | null }>({
+    relay: null, gateway: null, updatedAt: null, checking: false, error: null,
+  });
+  const [gateToken, setGateToken] = React.useState("");
+  const [gateChanging, setGateChanging] = React.useState(false);
   const connectionRef = React.useRef<Connection | null>(null);
+  const gateStatusBusyRef = React.useRef(false);
+  const gateChangeBusyRef = React.useRef(false);
 
   React.useEffect(() => {
     connectionRef.current = new Connection(dispatch);
@@ -85,6 +124,10 @@ export default function App(): React.ReactElement {
     if (state.robotPose) connectionRef.current?.worldClick(state.robotPose.coords[0]!, state.robotPose.coords[1]!);
   }, [state.robotPose]);
   const handleAgentSend = React.useCallback((text: string) => connectionRef.current!.sendAgentMessage(text), []);
+  const handleUsePrompt = React.useCallback((prompt: string) => {
+    setAgentDraft((draft) => draft.trim() ? `${draft.trim()}\n\n${prompt}` : prompt);
+    setAgentTab("chat");
+  }, []);
   const handleMemoryRefresh = React.useCallback(async () => {
     const snapshot = await connectionRef.current!.fetchMemory();
     dispatch({ type: "SET_MEMORY", payload: snapshot });
@@ -94,8 +137,117 @@ export default function App(): React.ReactElement {
     dispatch({ type: "SET_MEMORY_RECORDS", payload: records.slice(0, 3) });
     return records.slice(0, 3);
   }, []);
+  const refreshMotionGate = React.useCallback(async () => {
+    if (!state.socketConnected) {
+      setMotionGate({ relay: null, gateway: null, updatedAt: null, checking: false, error: null });
+      return;
+    }
+    if (gateStatusBusyRef.current || gateChangeBusyRef.current) return;
+    gateStatusBusyRef.current = true;
+    setMotionGate((current) => ({ ...current, checking: true, error: null }));
+    try {
+      const status = await connectionRef.current!.getMotionGateStatus();
+      setMotionGate({
+        relay: status.relay, gateway: status.gateway, updatedAt: Date.now(), checking: false,
+        error: status.ok ? null : status.error || "状态读取不完整；仍可请求关闭已知开启的 gate。",
+      });
+    } catch (error) {
+      setMotionGate({
+        relay: null, gateway: null, updatedAt: null, checking: false,
+        error: error instanceof Error ? error.message : "读取运动门状态失败；状态未知。",
+      });
+    } finally {
+      gateStatusBusyRef.current = false;
+    }
+  }, [state.socketConnected]);
+
+  React.useEffect(() => {
+    if (!state.socketConnected) {
+      setMotionGate({ relay: null, gateway: null, updatedAt: null, checking: false, error: null });
+      return;
+    }
+    void refreshMotionGate();
+    const interval = window.setInterval(() => void refreshMotionGate(), 10000);
+    return () => window.clearInterval(interval);
+  }, [state.socketConnected, refreshMotionGate]);
+
+  const handleGateChange = React.useCallback(async () => {
+    const fullyKnown = typeof motionGate.relay === "boolean" && typeof motionGate.gateway === "boolean";
+    const consistent = fullyKnown && motionGate.relay === motionGate.gateway;
+    const partiallyActive = motionGate.relay === true || motionGate.gateway === true;
+    if (!gateToken.trim() || (!consistent && !partiallyActive) || gateChangeBusyRef.current || gateStatusBusyRef.current) return;
+    const enabled = motionGate.relay === false && motionGate.gateway === false;
+    if (enabled && !window.confirm("开启运动门后，现有导航和速度指令会实际作用于机器人。请确认周边安全，并确认要继续开启。")) return;
+
+    gateChangeBusyRef.current = true;
+    setGateChanging(true);
+    setMotionGate((current) => ({ ...current, error: null }));
+    try {
+      let before: MotionGateReply;
+      try {
+        before = await connectionRef.current!.getMotionGateStatus();
+        setMotionGate({
+          relay: before.relay, gateway: before.gateway, updatedAt: Date.now(), checking: false,
+          error: before.ok ? null : before.error || "状态读取不完整。",
+        });
+      } catch (error) {
+        setMotionGate({
+          relay: null, gateway: null, updatedAt: null, checking: false,
+          error: `切换前无法核对实际状态，未执行切换：${error instanceof Error ? error.message : "状态未知。"}`,
+        });
+        return;
+      }
+      const stillSafeToEnable = enabled && before.ok && before.relay === false && before.gateway === false;
+      const stillSafeToDisable = !enabled && (before.relay === true || before.gateway === true);
+      if (!stillSafeToEnable && !stillSafeToDisable) {
+        setMotionGate((current) => ({
+          ...current,
+          error: `${before.ok ? "实际状态已变化" : before.error || "状态读取不完整"}，未执行切换；请确认当前状态后重试。`,
+        }));
+        return;
+      }
+      await connectionRef.current!.setMotionGate(enabled, gateToken);
+      try {
+        const confirmed = await connectionRef.current!.getMotionGateStatus();
+        setMotionGate({
+          relay: confirmed.relay, gateway: confirmed.gateway, updatedAt: Date.now(), checking: false,
+          error: confirmed.ok ? null : confirmed.error || "状态复核不完整；已显示可读到的 gate 状态。",
+        });
+      } catch (error) {
+        setMotionGate({
+          relay: null, gateway: null, updatedAt: null, checking: false,
+          error: `切换请求已回执，但状态复核失败：${error instanceof Error ? error.message : "状态未知。"}`,
+        });
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "运动门切换失败。";
+      try {
+        const actual = await connectionRef.current!.getMotionGateStatus();
+        setMotionGate({
+          relay: actual.relay, gateway: actual.gateway, updatedAt: Date.now(), checking: false,
+          error: `切换未确认：${message}${actual.ok ? "" : `；状态回读：${actual.error || "不完整"}`}`,
+        });
+      } catch (refreshError) {
+        setMotionGate({
+          relay: null, gateway: null, updatedAt: null, checking: false,
+          error: `${message}；重新读取状态也失败：${refreshError instanceof Error ? refreshError.message : "状态未知。"}`,
+        });
+      }
+    } finally {
+      gateChangeBusyRef.current = false;
+      setGateChanging(false);
+    }
+  }, [gateToken, motionGate.gateway, motionGate.relay]);
   const dataStatus = (available: boolean) => !state.socketConnected ? "DISCONNECTED" : available ? "DATA AVAILABLE" : "WAITING";
   const statusClass = (available: boolean) => !state.socketConnected ? "is-disconnected" : available ? "has-data" : "is-waiting";
+  const agentStatus = !state.socketConnected ? "未连接"
+    : !state.agentStateReady ? "等待状态"
+      : state.agentAvailable !== true ? "不可用"
+        : state.agentIdle === false ? "运行中"
+          : state.agentIdle === true ? "空闲" : "未知";
+  const responseDuration = state.agentIdle === true
+    ? latestResponseDuration(state.agentMessages) ?? state.agentResponseDurationSeconds
+    : state.agentResponseDurationSeconds;
 
   return (
     <div className="command-center">
@@ -137,15 +289,50 @@ export default function App(): React.ReactElement {
                 <h2>Keyboard</h2>
                 <KeyboardControlPanel onSendMoveCommand={handleSendMoveCommand} onStopMoveCommand={handleStopMoveCommand} />
               </section>
+              <section className="control-section motion-gate-section" aria-label="运动门">
+                <h2>运动门</h2>
+                <div className="motion-gate-status" aria-live="polite">
+                  <span>Relay <strong>{gateLabel(motionGate.relay)}</strong></span>
+                  <span>Gateway <strong>{gateLabel(motionGate.gateway)}</strong></span>
+                  <small>状态更新时间：{motionGate.updatedAt ? new Date(motionGate.updatedAt).toLocaleTimeString() : "未知"}</small>
+                </div>
+                <label className="sr-only" htmlFor="motion-gate-token">运动门密钥</label>
+                <input id="motion-gate-token" className="motion-gate-token" type="password" value={gateToken}
+                  onChange={(event) => setGateToken(event.target.value)} placeholder="输入运动门密钥" autoComplete="new-password" />
+                <button type="button" className="motion-gate-button" onClick={() => void handleGateChange()}
+                  disabled={!gateToken.trim() || gateChanging || motionGate.checking || gateStatusBusyRef.current ||
+                    !((typeof motionGate.relay === "boolean" && typeof motionGate.gateway === "boolean" && motionGate.relay === motionGate.gateway) ||
+                      motionGate.relay === true || motionGate.gateway === true)}>
+                  {gateChanging ? "切换中…" : motionGate.relay === false && motionGate.gateway === false ? "开启运动门" : motionGate.relay === true || motionGate.gateway === true ? "关闭运动门" : "运动门状态未知"}
+                </button>
+                {motionGate.checking && <small className="motion-gate-note" role="status">正在读取实际状态…</small>}
+                {motionGate.error && <small className="motion-gate-error" role="alert">{motionGate.error}</small>}
+              </section>
           </div>
+          <PromptEditor onUsePrompt={handleUsePrompt} />
         </aside>
 
         <main className="command-main">
           <div className="agent-card">
-            <div className="agent-card-heading"><div><h1>Agent &amp; Memory</h1><span>Dialogue and spatial memory</span></div></div>
+            <div className="agent-card-heading">
+              <svg className="agent-panel-logo" viewBox="0 0 40 40" role="img" aria-label="Robot Agent">
+                <g fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.7">
+                  <path d="M20 5v4M18.5 5h3" />
+                  <rect x="8" y="10" width="24" height="21" rx="7" />
+                  <path d="M13 18h.01M27 18h.01M15 24c1.3 1.5 2.9 2.2 5 2.2s3.7-.7 5-2.2M4.5 18v6M35.5 18v6M13 34h14" />
+                </g>
+              </svg>
+              <div className="agent-heading-copy"><h1>Agent &amp; Memory</h1><span>Dialogue and spatial memory</span></div>
+              <div className="agent-metadata" aria-label="Agent 状态信息">
+                <span><small>模型</small>{state.agentModel || "未知"}</span>
+                <span><small>状态</small>{agentStatus}</span>
+                <span><small>整轮耗时（含工具）</small>{formatDuration(responseDuration)}</span>
+              </div>
+            </div>
             <AgentMemoryPanel connected={state.socketConnected} agentVisible={state.agentPanelAgentVisible} memoryVisible={state.agentPanelMemoryVisible}
               agentEnabled={state.agentStateReady && state.agentAvailable === true} memoryEnabled={state.memoryAvailable === true}
-              agentIdle={state.agentIdle} messages={state.agentMessages} records={state.memoryRecords} locations={state.memoryLocations}
+              agentIdle={state.agentIdle} tab={agentTab} draft={agentDraft} onDraftChange={setAgentDraft} onTabChange={setAgentTab}
+              messages={state.agentMessages} records={state.memoryRecords} locations={state.memoryLocations}
               stats={state.memoryStats} onSendMessage={handleAgentSend} onRefreshMemory={handleMemoryRefresh} onSearchMemory={handleMemorySearch} />
           </div>
 

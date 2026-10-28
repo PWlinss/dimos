@@ -99,12 +99,14 @@ All goals use odom. Existing A* and guarded /dimos/cmd_vel perform physical navi
 do not call raw velocity, Sport actions, autonomous exploration or unlisted tools.
 """
 
+NX_AGENT_MODEL = "openai:" + os.getenv("QWEN_MODEL", "qwen3.8-omni-flash")
+
 unitree_go2_nx_closed_loop = (
     autoconnect(
         make_unitree_go2_nx_bridge("odom").disabled_modules(
             WavefrontFrontierExplorer, WebsocketVisModule, RerunBridgeModule
         ),
-        NXClosedLoopWebModule.blueprint(),
+        NXClosedLoopWebModule.blueprint(agent_model=NX_AGENT_MODEL),
         spatial_memory(
             new_memory=False,
             world_frame_id="odom",
@@ -118,7 +120,7 @@ unitree_go2_nx_closed_loop = (
         nx_closed_loop_navigation_skill(goal_frame_id="odom"),
         agent(
             system_prompt=NX_CLOSED_LOOP_SYSTEM_PROMPT,
-            model="openai:" + os.getenv("QWEN_MODEL", "qwen3.8-omni-flash"),
+            model=NX_AGENT_MODEL,
             model_kwargs={
                 "streaming": True,
                 "reasoning_effort": "none",

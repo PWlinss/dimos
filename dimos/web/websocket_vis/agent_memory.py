@@ -16,6 +16,8 @@
 
 import asyncio
 from collections.abc import Callable
+from dataclasses import dataclass
+import logging
 import time
 from typing import Any, Literal, Protocol, TypedDict
 import uuid
@@ -25,10 +27,14 @@ from reactivex.disposable import Disposable
 from typing_extensions import NotRequired
 
 from dimos.core.core import rpc
+from dimos.core.module import ModuleConfig
 from dimos.core.stream import In, Out
 from dimos.msgs.sensor_msgs import Image
 from dimos.spec.utils import Spec
+from dimos.web.websocket_vis.nx_motion_gate import NXMotionGate, authorize_gate_token
 from dimos.web.websocket_vis.websocket_vis_module import WebsocketVisModule
+
+_logger = logging.getLogger(__name__)
 
 
 class Position(TypedDict):
@@ -77,8 +83,15 @@ class ChatMessage(TypedDict):
     name: NotRequired[str]
 
 
+@dataclass
+class AgentMemoryWebConfig(ModuleConfig):
+    agent_model: str | None = None
+
+
 class NXAgentMemoryWebModule(WebsocketVisModule):
     """Add agent chat and bounded spatial-memory reads to the existing panel."""
+
+    default_config = AgentMemoryWebConfig
 
     agent: In[BaseMessage]
     agent_idle: In[bool]
@@ -91,7 +104,10 @@ class NXAgentMemoryWebModule(WebsocketVisModule):
         super().__init__(*args, **kwargs)
         self._chat_messages: list[ChatMessage] = []
         self._agent_idle: bool | None = None
+        self._last_response_duration_seconds: float | None = None
         self._last_camera_emit = 0.0
+        self._motion_gate = NXMotionGate()
+        self._gate_lock = asyncio.Lock()
 
     @rpc
     def start(self) -> None:
@@ -116,6 +132,10 @@ class NXAgentMemoryWebModule(WebsocketVisModule):
     def _on_agent_idle(self, idle: bool) -> None:
         with self.state_lock:
             self._agent_idle = bool(idle)
+            if idle:
+                self._last_response_duration_seconds = recent_response_duration_seconds(
+                    self._chat_messages
+                )
         self._emit("agent_idle", bool(idle))
 
     def _on_agent_message(self, message: BaseMessage) -> None:
@@ -142,12 +162,18 @@ class NXAgentMemoryWebModule(WebsocketVisModule):
         self.sio.on("agent_send", self._on_agent_send)
         self.sio.on("memory_snapshot", self._on_memory_snapshot)
         self.sio.on("memory_search", self._on_memory_search)
+        self.sio.on("gate_status", self._on_gate_status)
+        self.sio.on("gate_set", self._on_gate_set)
 
     def _connection_state(self) -> dict[str, Any]:
         return {
             "agent_available": self._agent_available(),
             "agent_idle": self._agent_idle,
             "agent_messages": list(self._chat_messages),
+            "agent_model": getattr(getattr(self, "config", None), "agent_model", None),
+            "agent_response_duration_seconds": getattr(
+                self, "_last_response_duration_seconds", None
+            ),
             "memory_available": getattr(self, "_memory", None) is not None,
         }
 
@@ -186,6 +212,43 @@ class NXAgentMemoryWebModule(WebsocketVisModule):
         if len(query) > 512:
             return {"ok": False, "error": "query must be at most 512 characters"}
         return await self._memory_call(lambda: self._memory.search_visualization(query.strip()))
+
+    async def _on_gate_status(self, _sid: str, _payload: Any = None) -> dict[str, Any]:
+        async with self._gate_lock:
+            return await asyncio.to_thread(self._motion_gate.status)
+
+    async def _on_gate_set(self, _sid: str, payload: Any) -> dict[str, Any]:
+        enabled = payload.get("enabled") if isinstance(payload, dict) else None
+        token = payload.get("token") if isinstance(payload, dict) else None
+        if not isinstance(enabled, bool):
+            _logger.info(
+                "NX motion gate set rejected: sid=%s enabled=invalid "
+                "relay=None gateway=None error=%s",
+                _sid,
+                "enabled must be a boolean",
+            )
+            return {
+                "ok": False,
+                "relay": None,
+                "gateway": None,
+                "error": "enabled must be a boolean",
+            }
+        if not authorize_gate_token(token):
+            _logger.info(
+                "NX motion gate set rejected: sid=%s enabled=%s "
+                "relay=None gateway=None error=%s",
+                _sid,
+                enabled,
+                "gate authorization failed",
+            )
+            return {
+                "ok": False,
+                "relay": None,
+                "gateway": None,
+                "error": "gate authorization failed",
+            }
+        async with self._gate_lock:
+            return await asyncio.to_thread(self._motion_gate.set, enabled, _sid)
 
     async def _memory_call(self, call: Callable[[], Any]) -> dict[str, Any]:
         memory = getattr(self, "_memory", None)
@@ -235,11 +298,41 @@ def serialize_chat_message(message: BaseMessage) -> ChatMessage:
     return item
 
 
+def recent_response_duration_seconds(messages: list[ChatMessage]) -> float | None:
+    """Return the latest completed human-to-text-AI round duration, if present."""
+    final_ai_indices = [
+        index
+        for index, message in enumerate(messages)
+        if message["role"] == "ai"
+        and not message["tool_calls"]
+        and message["content"].strip()
+    ]
+    if not final_ai_indices:
+        return None
+
+    final_index = final_ai_indices[-1]
+    final = messages[final_index]
+    previous_final_index = final_ai_indices[-2] if len(final_ai_indices) > 1 else -1
+    human_messages = [
+        message
+        for message in messages[previous_final_index + 1 : final_index]
+        if message["role"] == "human"
+        and not message["content"].startswith("This is the artefact for the '")
+    ]
+    if not human_messages:
+        return None
+
+    last_human = human_messages[-1]
+    return max(0.0, final["ts"] - last_human["ts"])
+
+
 __all__ = [
     "ChatMessage",
+    "AgentMemoryWebConfig",
     "MemoryRecord",
     "MemorySnapshot",
     "NXAgentMemoryWebModule",
     "SpatialVisualizationSpec",
     "serialize_chat_message",
+    "recent_response_duration_seconds",
 ]
