@@ -138,6 +138,14 @@ export default function App(): React.ReactElement {
         </aside>
 
         <main className="command-main">
+          <div className="agent-card">
+            <div className="agent-card-heading"><div><h1>Agent &amp; Memory</h1><span>Dialogue and spatial memory</span></div></div>
+            <AgentMemoryPanel connected={state.socketConnected} agentVisible={state.agentPanelAgentVisible} memoryVisible={state.agentPanelMemoryVisible}
+              agentEnabled={state.agentStateReady && state.agentAvailable === true} memoryEnabled={state.memoryAvailable === true}
+              agentIdle={state.agentIdle} messages={state.agentMessages} records={state.memoryRecords} locations={state.memoryLocations}
+              stats={state.memoryStats} onSendMessage={handleAgentSend} onRefreshMemory={handleMemoryRefresh} onSearchMemory={handleMemorySearch} />
+          </div>
+
           <div className="workspace-grid">
             <section className="view-card map-card" aria-label={isGpsMode ? "GPS map" : "Costmap"}>
               <header className="card-heading"><div><h1>{isGpsMode ? "GPS Map" : "Live Map"}</h1><span>{isGpsMode ? "Select a destination on the map" : "Click the map to set a navigation goal"}</span></div>
@@ -162,13 +170,6 @@ export default function App(): React.ReactElement {
             </section>
           </div>
 
-          <div className="agent-card">
-            <div className="agent-card-heading"><div><h1>Agent &amp; Memory</h1><span>Dialogue and spatial memory</span></div></div>
-            <AgentMemoryPanel connected={state.socketConnected} agentVisible={state.agentPanelAgentVisible} memoryVisible={state.agentPanelMemoryVisible}
-              agentEnabled={state.agentStateReady && state.agentAvailable === true} memoryEnabled={state.memoryAvailable === true}
-              agentIdle={state.agentIdle} messages={state.agentMessages} records={state.memoryRecords} locations={state.memoryLocations}
-              stats={state.memoryStats} onSendMessage={handleAgentSend} onRefreshMemory={handleMemoryRefresh} onSearchMemory={handleMemorySearch} />
-          </div>
         </main>
       </div>
     </div>

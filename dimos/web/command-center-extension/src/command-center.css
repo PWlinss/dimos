@@ -52,7 +52,6 @@
 .agent-card .agent-compose textarea, .agent-card .memory-search input { color: #334155; background: #fff; border-color: #d4dce3; }
 @media (max-width: 960px) {
   .control-sidebar { width: 218px; flex-basis: 218px; }
-  .workspace-grid { grid-template-columns: 1fr; grid-template-rows: minmax(210px, 1fr) minmax(190px, .85fr); }
 }
 @media (max-width: 620px) {
   .command-header { height: 56px; flex-basis: 56px; padding: 0 12px; }
@@ -65,7 +64,7 @@
   .control-section { flex: 0 0 170px; padding: 8px 0; border-bottom: 0; }
   .keyboard-section { flex-basis: 250px; }
   .command-main { padding: 8px; gap: 8px; overflow-y: auto; }
-  .workspace-grid { flex: 0 0 auto; height: min(68vh, 520px); grid-template-rows: minmax(180px, 1fr) minmax(160px, .8fr); gap: 8px; }
+  .workspace-grid { flex: 0 0 auto; height: min(68vh, 520px); grid-template-columns: 1fr; grid-template-rows: minmax(180px, 1fr) minmax(160px, .8fr); gap: 8px; }
   .agent-card { flex-basis: 240px; }
 }
 @media (max-height: 650px) and (min-width: 621px) {
