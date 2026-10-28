@@ -1,7 +1,7 @@
 :root { font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #1e293b; background: #f2f5f8; }
 .command-center { height: 100%; min-height: 0; display: flex; flex-direction: column; overflow: hidden; background: #f2f5f8; }
 .command-header { height: 66px; flex: 0 0 66px; display: flex; align-items: center; gap: 12px; padding: 0 22px; background: #fff; border-bottom: 1px solid #e1e7ed; }
-.brand-mark { width: 34px; height: 34px; display: grid; place-items: center; border-radius: 9px; color: white; background: #76b900; font-weight: 800; font-size: 17px; }
+.brand-mark { width: 42px; height: 42px; flex: 0 0 42px; object-fit: contain; }
 .brand-copy { display: flex; flex-direction: column; gap: 2px; }
 .brand-copy strong { font-size: 15px; letter-spacing: -.01em; }
 .brand-copy span, .card-heading span, .agent-card-heading span { color: #778493; font-size: 11px; }
@@ -28,7 +28,7 @@
 .command-button.is-active { color: #fff; border-color: #b73838; background: #c94444; }
 .keyboard-section > div > div:first-child { margin: 0 0 8px !important; color: #687786 !important; font-size: 11px !important; line-height: 1.6; }
 .command-main { display: flex; flex: 1; flex-direction: column; gap: 10px; min-width: 0; min-height: 0; padding: 12px; }
-.workspace-grid { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, .9fr); flex: 1 1 auto; gap: 10px; min-height: 250px; }
+.workspace-grid { display: grid; grid-template-columns: minmax(220px, .8fr) minmax(0, 1.2fr); flex: 1 1 auto; gap: 10px; min-height: 250px; }
 .view-card, .agent-card { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; border: 1px solid #dfe5ea; border-radius: 9px; background: #fff; box-shadow: 0 1px 3px #2331420a; }
 .card-heading, .agent-card-heading { height: 58px; flex: 0 0 58px; display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 0 15px; border-bottom: 1px solid #edf0f3; }
 .card-heading h1, .agent-card-heading h1 { margin: 0 0 3px; color: #283747; font-size: 13px; font-weight: 700; }
@@ -36,7 +36,14 @@
 .map-view > div { width: 100%; height: 100%; }
 .map-view svg { max-width: 100%; max-height: 100%; }
 .camera-view { display: grid; place-items: center; background: #111820; }
-.camera-view img { width: 100%; height: 100%; object-fit: contain; }
+.camera-view img { width: 100%; height: 100%; }
+.camera-view.is-filled img { object-fit: cover; }
+.camera-view.is-full img { object-fit: contain; }
+.camera-heading-actions { display: flex; align-items: center; gap: 10px; }
+.camera-fit-controls { display: flex; flex: 0 0 auto; gap: 2px; padding: 2px; border: 1px solid #d9e0e6; border-radius: 6px; background: #f4f6f8; }
+.camera-fit-controls button { padding: 4px 7px; border: 0; border-radius: 4px; background: transparent; color: #667382; cursor: pointer; font: inherit; font-size: 10px; font-weight: 600; white-space: nowrap; }
+.camera-fit-controls button[aria-pressed="true"] { background: #fff; color: #334155; box-shadow: 0 1px 2px #23314220; }
+.camera-fit-controls button:focus-visible { outline: 2px solid #76b900; outline-offset: 1px; }
 .camera-placeholder { display: flex; flex-direction: column; align-items: center; gap: 10px; color: #a7b1bc; font-size: 12px; }
 .camera-placeholder-icon { display: grid; place-items: center; width: 42px; height: 42px; border: 1px solid #48535e; border-radius: 50%; color: #778592; font-size: 19px; }
 .agent-card { flex: 0 0 min(34vh, 290px); }
@@ -66,6 +73,8 @@
   .command-main { padding: 8px; gap: 8px; overflow-y: auto; }
   .workspace-grid { flex: 0 0 auto; height: min(68vh, 520px); grid-template-columns: 1fr; grid-template-rows: minmax(180px, 1fr) minmax(160px, .8fr); gap: 8px; }
   .agent-card { flex-basis: 240px; }
+  .camera-heading-actions { gap: 6px; }
+  .camera-fit-controls button { padding: 4px 5px; }
 }
 @media (max-height: 650px) and (min-width: 621px) {
   .command-main { overflow-y: auto; }

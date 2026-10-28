@@ -1,4 +1,6 @@
+/// <reference types="vite/client" />
 import * as React from "react";
+import brandLogo from "./go2-navigation-logo.png";
 
 import Connection from "./Connection";
 import ExplorePanel from "./ExplorePanel";
@@ -61,6 +63,7 @@ const initialState: AppState = {
 export default function App(): React.ReactElement {
   const [state, dispatch] = React.useReducer(appReducer, initialState);
   const [isGpsMode, setIsGpsMode] = React.useState(false);
+  const [cameraFit, setCameraFit] = React.useState<"fill" | "full">("fill");
   const [sidebarCollapsed, setSidebarCollapsed] = React.useState(false);
   const connectionRef = React.useRef<Connection | null>(null);
 
@@ -97,7 +100,7 @@ export default function App(): React.ReactElement {
   return (
     <div className="command-center">
       <header className="command-header">
-        <div className="brand-mark" aria-hidden="true">D</div>
+        <img className="brand-mark" src={brandLogo} alt="" />
         <div className="brand-copy"><strong>Command Center</strong><span>Robot operations</span></div>
         <div className="header-status" role="status">
           <span className={`status-dot ${state.socketConnected ? "is-online" : ""}`} />
@@ -161,9 +164,15 @@ export default function App(): React.ReactElement {
 
             <section className="view-card camera-card" aria-label="Go2 live camera">
               <header className="card-heading"><div><h1>Live Camera</h1><span>Robot video feed</span></div>
-                <span className={`view-status ${statusClass(state.cameraFrame !== null)}`}><i /> {dataStatus(state.cameraFrame !== null)}</span>
+                <div className="camera-heading-actions">
+                  <div className="camera-fit-controls" role="group" aria-label="Camera image display">
+                    <button type="button" aria-pressed={cameraFit === "fill"} onClick={() => setCameraFit("fill")}>Fill</button>
+                    <button type="button" aria-pressed={cameraFit === "full"} onClick={() => setCameraFit("full")}>Full image</button>
+                  </div>
+                  <span className={`view-status ${statusClass(state.cameraFrame !== null)}`}><i /> {dataStatus(state.cameraFrame !== null)}</span>
+                </div>
               </header>
-              <div className="camera-view">
+              <div className={`camera-view ${cameraFit === "fill" ? "is-filled" : "is-full"}`}>
                 {state.cameraFrame ? <img src={state.cameraFrame.src} alt="Live Go2 camera" /> :
                   <div className="camera-placeholder"><span className="camera-placeholder-icon">▣</span><span>Waiting for camera feed</span></div>}
               </div>
