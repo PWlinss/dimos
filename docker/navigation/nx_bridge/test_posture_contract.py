@@ -56,6 +56,7 @@ def test_gateway_drops_when_disabled_and_rate_limits_enabled_posture_requests():
         _malformed_packets=0,
         _dropped_disabled=0,
         _enabled=False,
+        _avoid_service_enabled=False,
         _last_posture_request_time=0.0,
         _publish_posture=published.append,
         get_logger=lambda: SimpleNamespace(warning=lambda _message: None),

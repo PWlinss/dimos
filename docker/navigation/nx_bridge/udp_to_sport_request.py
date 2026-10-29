@@ -13,17 +13,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Convert loopback UDP velocity and allowlisted posture commands to Sport requests."""
+"""Convert loopback UDP commands to guarded Unitree Sport or avoid requests."""
 
 import json
+import os
 import socket
 import time
-from typing import Any
+from typing import Any, Dict, Optional, Tuple
 
 import rclpy
 from rcl_interfaces.msg import SetParametersResult
 from rclpy.node import Node
-from unitree_api.msg import Request
+from unitree_api.msg import Request, Response
 
 from posture_contract import posture_api_id
 
@@ -31,6 +32,8 @@ from posture_contract import posture_api_id
 MOVE_API_ID = 1008
 STOP_MOVE_API_ID = 1003
 POSTURE_COMMAND_INTERVAL_SEC = 2.0
+AVOID_SERVICE_API_IDS = {"switch_get": 1002, "move": 1003, "use_remote_command": 1004}
+AVOID_SERVICE_TIMEOUT_SEC = 3.0
 
 
 class UdpToSportRequest(Node):
@@ -46,6 +49,11 @@ class UdpToSportRequest(Node):
         self.declare_parameter("max_angular_z", 1.2)
         self.declare_parameter("command_timeout_sec", 0.5)
         self.declare_parameter("stats_interval_sec", 2.0)
+        self.declare_parameter(
+            "avoid_service_enabled",
+            os.getenv("DIMOS_NX_AVOID_SERVICE_ENABLED", "false").lower() == "true",
+        )
+        self.declare_parameter("control_mode", os.getenv("DIMOS_NX_CONTROL_MODE", "sport"))
 
         initial_enabled = self.get_parameter("enabled").value
         if not isinstance(initial_enabled, bool):
@@ -56,6 +64,14 @@ class UdpToSportRequest(Node):
         self._max_angular_z = self.get_parameter("max_angular_z").value
         self._command_timeout_sec = self.get_parameter("command_timeout_sec").value
         self._stats_interval_sec = self.get_parameter("stats_interval_sec").value
+        self._avoid_service_enabled = self.get_parameter("avoid_service_enabled").value
+        self._control_mode = self.get_parameter("control_mode").value
+        if not isinstance(self._avoid_service_enabled, bool):
+            raise TypeError("avoid_service_enabled must be a boolean")
+        if self._control_mode not in ("sport", "obstacles_avoid"):
+            raise ValueError("control_mode must be 'sport' or 'obstacles_avoid'")
+        if self._control_mode == "obstacles_avoid" and not self._avoid_service_enabled:
+            raise ValueError("obstacles_avoid control_mode requires avoid_service_enabled")
         self._last_command_time = None
         self._udp_packets = 0
         self._malformed_packets = 0
@@ -65,6 +81,10 @@ class UdpToSportRequest(Node):
         self._timeout_stops = 0
         self._posture_requests = 0
         self._last_posture_request_time = 0.0
+        self._pending_avoid_requests: Dict[int, Tuple[str, float, Optional[bool]]] = {}
+        self._avoid_switch_enabled: Optional[bool] = None
+        self._avoid_remote_command_enabled: Optional[bool] = None
+        self._avoid_not_ready_drops = 0
 
         udp_host = self.get_parameter("udp_host").value
         udp_port = self.get_parameter("udp_port").value
@@ -72,16 +92,28 @@ class UdpToSportRequest(Node):
         self._socket.bind((udp_host, udp_port))
         self._socket.setblocking(False)
         self._publisher = self.create_publisher(Request, "/api/sport/request", 10)
+        self._avoid_publisher = None
+        if self._avoid_service_enabled:
+            self._avoid_publisher = self.create_publisher(
+                Request, "/api/obstacles_avoid/request", 10
+            )
+            self._avoid_response_sub = self.create_subscription(
+                Response,
+                "/api/obstacles_avoid/response",
+                self._on_avoid_response,
+                10,
+            )
         self._poll_timer = self.create_timer(0.02, self._poll_udp)
         self._timeout_timer = self.create_timer(0.05, self._check_timeout)
         self._stats_timer = self.create_timer(self._stats_interval_sec, self._log_stats)
+        self._avoid_timeout_timer = self.create_timer(0.1, self._check_avoid_request_timeouts)
         self.add_on_set_parameters_callback(self._on_parameters)
         self.get_logger().info(
             f"Go2 Sport gateway started: enabled={self._enabled} udp={udp_host}:{udp_port}"
         )
 
     def _on_parameters(self, parameters: Any) -> SetParametersResult:
-        protected = {"udp_host", "udp_port"}
+        protected = {"udp_host", "udp_port", "avoid_service_enabled", "control_mode"}
         if any(parameter.name in protected for parameter in parameters):
             return SetParametersResult(
                 successful=False,
@@ -113,7 +145,10 @@ class UdpToSportRequest(Node):
 
         if was_enabled and not self._enabled:
             self._last_command_time = None
-            self._publish_stop()
+            if self._control_mode == "obstacles_avoid":
+                self._stop_avoid_control()
+            else:
+                self._publish_stop()
 
         return SetParametersResult(successful=True)
 
@@ -135,22 +170,60 @@ class UdpToSportRequest(Node):
             return
 
         if isinstance(command, dict) and "action" in command:
-            api_id = posture_api_id(command)
-            if api_id is None:
-                self._malformed_packets += 1
-                self.get_logger().warning("Discarded invalid posture command")
-                return
             if not self._enabled:
                 self._dropped_disabled += 1
                 return
-            now = time.monotonic()
-            if now - self._last_posture_request_time < POSTURE_COMMAND_INTERVAL_SEC:
-                self._malformed_packets += 1
-                self.get_logger().warning("Discarded rate-limited posture command")
+            api_id = posture_api_id(command)
+            if api_id is not None:
+                now = time.monotonic()
+                if now - self._last_posture_request_time < POSTURE_COMMAND_INTERVAL_SEC:
+                    self._malformed_packets += 1
+                    self.get_logger().warning("Discarded rate-limited posture command")
+                    return
+                self._publish_posture(api_id)
+                self._last_posture_request_time = now
                 return
-            self._publish_posture(api_id)
-            self._last_posture_request_time = now
-            return
+
+            if not self._avoid_service_enabled:
+                self._malformed_packets += 1
+                self.get_logger().warning("Discarded avoid-service command: service is disabled")
+                return
+            is_release = (
+                command.get("action") == "avoid_remote_command"
+                and command.get("enabled") is False
+            )
+            if not is_release and any(
+                action != "move" for action, _, _ in self._pending_avoid_requests.values()
+            ):
+                self._avoid_not_ready_drops += 1
+                return
+            if command == {"action": "avoid_switch_get"}:
+                self._avoid_switch_enabled = None
+                self._publish_avoid_request(
+                    AVOID_SERVICE_API_IDS["switch_get"], "{}", "switch_get", no_reply=False
+                )
+                return
+            if self._control_mode != "obstacles_avoid":
+                self._malformed_packets += 1
+                self.get_logger().warning(
+                    "Discarded remote-command action: control_mode is not obstacles_avoid"
+                )
+                return
+            if (
+                set(command) == {"action", "enabled"}
+                and command.get("action") == "avoid_remote_command"
+                and isinstance(command.get("enabled"), bool)
+            ):
+                if not command["enabled"]:
+                    self._stop_avoid_control()
+                else:
+                    self._set_avoid_remote_command(True)
+                return
+
+            if "action" in command:
+                self._malformed_packets += 1
+                self.get_logger().warning("Discarded invalid posture or avoid-service command")
+                return
 
         try:
             x = self._clamp(float(command["x"]), self._max_linear_x)
@@ -165,10 +238,18 @@ class UdpToSportRequest(Node):
             self._dropped_disabled += 1
             return
 
-        self._last_command_time = self.get_clock().now()
+        now = self.get_clock().now()
         if x == 0.0 and y == 0.0 and yaw == 0.0:
-            self._publish_stop()
+            self._last_command_time = now
+            self._publish_motion_stop()
+        elif self._control_mode == "obstacles_avoid":
+            if self._avoid_switch_enabled is True and self._avoid_remote_command_enabled is True:
+                self._last_command_time = now
+                self._publish_avoid_move(x, y, yaw)
+            else:
+                self._avoid_not_ready_drops += 1
         else:
+            self._last_command_time = now
             self._publish_move(x, y, yaw)
 
     def _check_timeout(self) -> None:
@@ -179,7 +260,10 @@ class UdpToSportRequest(Node):
         if elapsed > self._command_timeout_sec:
             self._last_command_time = None
             self._timeout_stops += 1
-            self._publish_stop()
+            if self._control_mode == "obstacles_avoid":
+                self._stop_avoid_control()
+            else:
+                self._publish_stop()
 
     def _publish_move(self, x: float, y: float, yaw: float) -> None:
         request = Request()
@@ -203,6 +287,155 @@ class UdpToSportRequest(Node):
         self._publisher.publish(request)
         self._posture_requests += 1
 
+    def _publish_avoid_request(
+        self,
+        api_id: int,
+        parameter: str,
+        action: str,
+        *,
+        no_reply: bool,
+        remote_command_enabled: Optional[bool] = None,
+    ) -> int:
+        request = Request()
+        request_id = time.monotonic_ns()
+        request.header.identity.id = request_id
+        request.header.identity.api_id = api_id
+        request.header.lease.id = 0
+        request.header.policy.priority = 0
+        request.header.policy.noreply = no_reply
+        request.parameter = parameter
+        try:
+            self._avoid_publisher.publish(request)
+        except Exception as exc:
+            if action == "switch_get":
+                self._avoid_switch_enabled = None
+            elif action == "use_remote_command":
+                self._avoid_remote_command_enabled = None
+            self.get_logger().warning(f"Avoid service {action} publish failed: {exc}")
+            if self._control_mode == "obstacles_avoid" and action != "move":
+                self._publish_avoid_move(0.0, 0.0, 0.0)
+                if action == "switch_get" or remote_command_enabled is True:
+                    self._set_avoid_remote_command(False)
+            return -1
+        if not no_reply:
+            if action == "use_remote_command":
+                self._avoid_remote_command_enabled = None
+            self._pending_avoid_requests[request_id] = (
+                action,
+                time.monotonic(),
+                remote_command_enabled,
+            )
+        return request_id
+
+    def _set_avoid_remote_command(self, enabled: bool) -> None:
+        self._publish_avoid_request(
+            AVOID_SERVICE_API_IDS["use_remote_command"],
+            json.dumps(
+                {"is_remote_commands_from_api": enabled},
+                separators=(",", ":"),
+            ),
+            "use_remote_command",
+            no_reply=False,
+            remote_command_enabled=enabled,
+        )
+
+    def _publish_avoid_move(self, x: float, y: float, yaw: float) -> None:
+        # Unitree's ObstaclesAvoidClient.Move uses mode=0 and a no-reply request.
+        result = self._publish_avoid_request(
+            AVOID_SERVICE_API_IDS["move"],
+            json.dumps({"x": x, "y": y, "yaw": yaw, "mode": 0}, separators=(",", ":")),
+            "move",
+            no_reply=True,
+        )
+        if result >= 0:
+            self._move_requests += 1
+        else:
+            self._avoid_remote_command_enabled = None
+
+    def _publish_motion_stop(self) -> None:
+        if self._control_mode == "obstacles_avoid":
+            self._publish_avoid_move(0.0, 0.0, 0.0)
+        else:
+            self._publish_stop()
+
+    def _stop_avoid_control(self) -> None:
+        # Fail closed locally first, then best-effort stop and relinquish API input.
+        self._avoid_remote_command_enabled = None
+        self._pending_avoid_requests = {
+            request_id: pending
+            for request_id, pending in self._pending_avoid_requests.items()
+            if pending[0] == "move"
+        }
+        self._publish_avoid_move(0.0, 0.0, 0.0)
+        self._set_avoid_remote_command(False)
+
+    def _on_avoid_response(self, response: Response) -> None:
+        request_id = response.header.identity.id
+        pending = self._pending_avoid_requests.pop(request_id, None)
+        if pending is None:
+            return
+        action, _, requested_remote_enabled = pending
+        status = response.header.status.code
+        if status != 0:
+            if action == "switch_get":
+                self._avoid_switch_enabled = None
+            elif action == "use_remote_command":
+                self._avoid_remote_command_enabled = None
+            if self._control_mode == "obstacles_avoid" and (
+                action == "switch_get" or requested_remote_enabled is True
+            ):
+                self._stop_avoid_control()
+            elif self._control_mode == "obstacles_avoid":
+                self._publish_avoid_move(0.0, 0.0, 0.0)
+            self.get_logger().warning(
+                f"Avoid service {action} failed: status={status} request_id={request_id}"
+            )
+            return
+        if action == "switch_get":
+            try:
+                enabled = json.loads(response.data)["enable"]
+                if not isinstance(enabled, bool):
+                    raise ValueError("enable is not boolean")
+            except (TypeError, ValueError, KeyError, json.JSONDecodeError) as exc:
+                self._avoid_switch_enabled = None
+                if self._control_mode == "obstacles_avoid":
+                    self._stop_avoid_control()
+                self.get_logger().warning(f"Avoid service switch_get returned invalid data: {exc}")
+                return
+            self._avoid_switch_enabled = enabled
+            self.get_logger().info(f"Avoid service switch_get: enabled={enabled}")
+            if not enabled and self._control_mode == "obstacles_avoid":
+                self._stop_avoid_control()
+        else:
+            self._avoid_remote_command_enabled = requested_remote_enabled
+            self.get_logger().info(
+                f"Avoid service {action} acknowledged: enabled={requested_remote_enabled}; "
+                "physical remote ownership is not confirmed"
+            )
+
+    def _check_avoid_request_timeouts(self) -> None:
+        now = time.monotonic()
+        expired = [
+            request_id
+            for request_id, (_, sent_at, _) in self._pending_avoid_requests.items()
+            if now - sent_at > AVOID_SERVICE_TIMEOUT_SEC
+        ]
+        for request_id in expired:
+            action, _, requested_remote_enabled = self._pending_avoid_requests.pop(request_id)
+            if action == "switch_get":
+                self._avoid_switch_enabled = None
+                if self._control_mode == "obstacles_avoid":
+                    self._stop_avoid_control()
+            elif action == "use_remote_command":
+                self._avoid_remote_command_enabled = None
+                if requested_remote_enabled is True:
+                    self._stop_avoid_control()
+                else:
+                    self._publish_avoid_move(0.0, 0.0, 0.0)
+            self.get_logger().warning(
+                f"Avoid service {action} timed out: request_id={request_id}"
+            )
+
     def _log_stats(self) -> None:
         self.get_logger().info(
             "sport gateway stats: "
@@ -212,6 +445,9 @@ class UdpToSportRequest(Node):
             f"move_requests={self._move_requests} "
             f"stop_requests={self._stop_requests} "
             f"posture_requests={self._posture_requests} "
+            f"avoid_switch={self._avoid_switch_enabled} "
+            f"avoid_remote_command={self._avoid_remote_command_enabled} "
+            f"avoid_not_ready_drops={self._avoid_not_ready_drops} "
             f"timeout_stops={self._timeout_stops}"
         )
 
@@ -221,7 +457,10 @@ class UdpToSportRequest(Node):
 
     def destroy_node(self) -> bool:
         if self._enabled:
-            self._publish_stop()
+            if self._control_mode == "obstacles_avoid":
+                self._stop_avoid_control()
+            else:
+                self._publish_motion_stop()
         self._socket.close()
         return super().destroy_node()
 

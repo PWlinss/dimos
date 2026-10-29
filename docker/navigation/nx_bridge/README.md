@@ -173,5 +173,32 @@ ros2 param set /udp_to_sport_request enabled false
 ros2 param set /nx_cmd_vel_relay enabled false
 ```
 
+The robot-bus gateway can opt into Unitree's native obstacle-avoid API without
+changing the default Sport path. Export these variables in the launcher
+environment before starting the gateway:
+
+```bash
+export DIMOS_NX_AVOID_SERVICE_ENABLED=true
+export DIMOS_NX_CONTROL_MODE=obstacles_avoid
+```
+
+Startup only creates the API publishers/subscriber and does not query or change robot state. With
+both existing gates open, explicitly send `{"action":"avoid_switch_get"}`
+and then `{"action":"avoid_remote_command","enabled":true}` over its
+loopback UDP socket. Non-zero `Move` requests remain blocked until SwitchGet
+reports `enable=true` and the remote-command request receives a matching
+success response. The gateway uses native `/api/obstacles_avoid/request` and
+`/response`, API IDs 1002/1003/1004; request/response handling is asynchronous.
+
+On command timeout, gate disable, or shutdown, the gateway sends avoid `Move`
+zero before requesting `UseRemoteCommandFromApi(false)`. The timeout/error path
+locks out further non-zero commands until the operator explicitly queries and
+enables the control source again. A successful `false` response only confirms
+API acceptance. [Unitree SDK issue #184](https://github.com/unitreerobotics/unitree_sdk2_python/issues/184)
+reports that the API returned `0` while physical remote control still failed to
+return. Confirm handover manually before relying on the
+remote, and treat lost responses as unknown state. The gateway does not issue
+`SwitchSet`, auto-enable avoidance, or auto-resume movement.
+
 Keep `/dimos/cmd_vel` isolated until the navigation chain and this explicit
 two-gate control validation are ready for supervised hardware testing.
