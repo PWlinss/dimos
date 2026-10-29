@@ -1,4 +1,5 @@
 from threading import RLock
+import json
 from types import SimpleNamespace
 
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
@@ -11,6 +12,7 @@ from dimos.web.websocket_vis.agent_memory import (
     recent_response_duration_seconds,
     serialize_chat_message,
 )
+from dimos.web.websocket_vis.posture_state import read_posture_state
 from dimos.web.websocket_vis.websocket_vis_module import WebsocketVisModule
 
 
@@ -259,6 +261,175 @@ def test_spatial_memory_visual_apis_are_bounded_read_only_and_locked() -> None:
     assert len(results) == 3 and results[0]["similarity"] == 1.0
     assert memory.vector_db.queried == [("blue sofa", 3)]
     assert lock.active is False
+
+
+def test_posture_status_reads_only_fresh_recognized_mode(tmp_path) -> None:
+    path = tmp_path / "sport-mode.json"
+    path.write_text(
+        json.dumps({
+            "mode": 10,
+            "body_height": 0.075,
+            "boot_id": "test-boot",
+            "source_stamp": {"sec": 1_800_000_000, "nanosec": 1},
+            "received_monotonic": 9.5,
+        }),
+        encoding="utf-8",
+    )
+
+    assert read_posture_state(
+        str(path), now_monotonic=10.0, current_boot_id="test-boot"
+    ) == {"ok": True, "state": "estimated_lying", "mode": 10, "body_height": 0.075}
+    assert read_posture_state(
+        str(path), now_monotonic=10.0, current_boot_id="new-boot"
+    ) == {
+        "ok": False,
+        "state": "unknown",
+        "error": "SportModeState mode snapshot belongs to another boot or boot ID is unavailable",
+    }
+    assert read_posture_state(
+        str(path), now_monotonic=11.0, current_boot_id="test-boot"
+    ) == {
+        "ok": False,
+        "state": "unknown",
+        "error": "SportModeState mode snapshot is stale",
+    }
+
+    path.write_text(
+        json.dumps({
+            "mode": 4,
+            "body_height": 0.18,
+            "boot_id": "test-boot",
+            "source_stamp": {"sec": 1_800_000_000, "nanosec": 1},
+            "received_monotonic": 10.0,
+        }),
+        encoding="utf-8",
+    )
+    assert read_posture_state(
+        str(path), now_monotonic=10.1, current_boot_id="test-boot"
+    )["state"] == "unknown"
+
+
+def test_posture_status_returns_unknown_without_real_mode_snapshot(monkeypatch, tmp_path) -> None:
+    import dimos.web.websocket_vis.agent_memory as agent_memory
+
+    monkeypatch.setattr(
+        agent_memory,
+        "read_posture_state",
+        lambda: read_posture_state(
+            str(tmp_path / "missing.json"), current_boot_id="test-boot"
+        ),
+    )
+    result = _run(
+        NXAgentMemoryWebModule._on_posture_status(SimpleNamespace(), "sid")
+    )
+
+    assert result == {
+        "ok": False,
+        "state": "unknown",
+        "error": "SportModeState mode snapshot is unavailable",
+    }
+
+
+def test_posture_set_requires_exact_action_token_and_both_gates(monkeypatch) -> None:
+    import dimos.web.websocket_vis.agent_memory as agent_memory
+
+    monkeypatch.setenv("DIMOS_GATE_TOKEN", "test-token")
+    submitted: list[str] = []
+    monkeypatch.setattr(
+        agent_memory, "_send_posture_request", lambda action: submitted.append(action) or True
+    )
+
+    class Gates:
+        def __init__(self, status):
+            self.value = status
+            self.calls = 0
+
+        def status(self):
+            self.calls += 1
+            return self.value
+
+    gates = Gates({"ok": True, "relay": False, "gateway": True})
+    fake = SimpleNamespace(
+        _motion_gate=gates,
+        _gate_lock=__import__("asyncio").Lock(),
+        _last_posture_command_at=0.0,
+    )
+
+    invalid = _run(
+        NXAgentMemoryWebModule._on_posture_set(
+            fake, "sid", {"action": "stand", "token": "wrong"}
+        )
+    )
+    malformed = _run(
+        NXAgentMemoryWebModule._on_posture_set(
+            fake, "sid", {"action": "stand; sit", "token": "test-token"}
+        )
+    )
+    closed = _run(
+        NXAgentMemoryWebModule._on_posture_set(
+            fake, "sid", {"action": "sit", "token": "test-token"}
+        )
+    )
+
+    assert invalid == {"ok": False, "state": "unknown", "error": "gate authorization failed"}
+    assert malformed["ok"] is False and "action" in malformed["error"]
+    assert closed["ok"] is False and "both motion gates" in closed["error"]
+    assert gates.calls == 1
+    assert submitted == []
+
+
+def test_posture_set_reports_submission_without_claiming_execution(monkeypatch) -> None:
+    import dimos.web.websocket_vis.agent_memory as agent_memory
+
+    monkeypatch.setenv("DIMOS_GATE_TOKEN", "test-token")
+    submitted: list[str] = []
+    monkeypatch.setattr(
+        agent_memory, "_send_posture_request", lambda action: submitted.append(action) or True
+    )
+    fake = SimpleNamespace(
+        _motion_gate=SimpleNamespace(
+            status=lambda: {"ok": True, "relay": True, "gateway": True}
+        ),
+        _gate_lock=__import__("asyncio").Lock(),
+        _last_posture_command_at=0.0,
+    )
+
+    result = _run(
+        NXAgentMemoryWebModule._on_posture_set(
+            fake, "sid", {"action": "sit", "token": "test-token"}
+        )
+    )
+
+    assert result["ok"] is True
+    assert result["state"] == "unknown"
+    assert "execution" in result["error"] and "unconfirmed" in result["error"]
+    assert submitted == ["sit"]
+
+
+def test_posture_udp_packet_uses_only_local_gateway_and_allowlisted_action(monkeypatch) -> None:
+    import dimos.web.websocket_vis.agent_memory as agent_memory
+
+    class FakeSocket:
+        packet: bytes | None = None
+        destination: tuple[str, int] | None = None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def sendto(self, packet: bytes, destination: tuple[str, int]) -> int:
+            self.packet = packet
+            self.destination = destination
+            return len(packet)
+
+    fake_socket = FakeSocket()
+    monkeypatch.setattr(agent_memory.socket, "socket", lambda *_args: fake_socket)
+
+    assert agent_memory._send_posture_request("sit") is True
+    assert fake_socket.destination == ("127.0.0.1", 39101)
+    assert json.loads(fake_socket.packet or b"") == {"action": "sit"}
 
 
 def _run(coro):

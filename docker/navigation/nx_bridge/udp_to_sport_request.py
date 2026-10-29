@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Convert local guarded UDP commands into the two Go2 Sport API movement requests."""
+"""Convert loopback UDP velocity and allowlisted posture commands to Sport requests."""
 
 import json
 import socket
@@ -25,9 +25,12 @@ from rcl_interfaces.msg import SetParametersResult
 from rclpy.node import Node
 from unitree_api.msg import Request
 
+from posture_contract import posture_api_id
+
 
 MOVE_API_ID = 1008
 STOP_MOVE_API_ID = 1003
+POSTURE_COMMAND_INTERVAL_SEC = 2.0
 
 
 class UdpToSportRequest(Node):
@@ -60,6 +63,8 @@ class UdpToSportRequest(Node):
         self._move_requests = 0
         self._stop_requests = 0
         self._timeout_stops = 0
+        self._posture_requests = 0
+        self._last_posture_request_time = 0.0
 
         udp_host = self.get_parameter("udp_host").value
         udp_port = self.get_parameter("udp_port").value
@@ -124,10 +129,34 @@ class UdpToSportRequest(Node):
         self._udp_packets += 1
         try:
             command = json.loads(payload.decode())
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self._malformed_packets += 1
+            self.get_logger().warning("Discarded malformed local command packet")
+            return
+
+        if isinstance(command, dict) and "action" in command:
+            api_id = posture_api_id(command)
+            if api_id is None:
+                self._malformed_packets += 1
+                self.get_logger().warning("Discarded invalid posture command")
+                return
+            if not self._enabled:
+                self._dropped_disabled += 1
+                return
+            now = time.monotonic()
+            if now - self._last_posture_request_time < POSTURE_COMMAND_INTERVAL_SEC:
+                self._malformed_packets += 1
+                self.get_logger().warning("Discarded rate-limited posture command")
+                return
+            self._publish_posture(api_id)
+            self._last_posture_request_time = now
+            return
+
+        try:
             x = self._clamp(float(command["x"]), self._max_linear_x)
             y = self._clamp(float(command["y"]), self._max_linear_y)
             yaw = self._clamp(float(command["yaw"]), self._max_angular_z)
-        except (KeyError, TypeError, UnicodeDecodeError, ValueError, json.JSONDecodeError):
+        except (KeyError, TypeError, ValueError):
             self._malformed_packets += 1
             self.get_logger().warning("Discarded malformed local velocity packet")
             return
@@ -167,6 +196,13 @@ class UdpToSportRequest(Node):
         self._publisher.publish(request)
         self._stop_requests += 1
 
+    def _publish_posture(self, api_id: int) -> None:
+        request = Request()
+        request.header.identity.id = int(time.monotonic_ns() & 0x7FFFFFFF)
+        request.header.identity.api_id = api_id
+        self._publisher.publish(request)
+        self._posture_requests += 1
+
     def _log_stats(self) -> None:
         self.get_logger().info(
             "sport gateway stats: "
@@ -175,6 +211,7 @@ class UdpToSportRequest(Node):
             f"dropped_disabled={self._dropped_disabled} "
             f"move_requests={self._move_requests} "
             f"stop_requests={self._stop_requests} "
+            f"posture_requests={self._posture_requests} "
             f"timeout_stops={self._timeout_stops}"
         )
 

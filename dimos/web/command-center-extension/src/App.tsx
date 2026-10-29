@@ -82,6 +82,35 @@ function gateLabel(value: boolean | null): string {
   return value === null ? "未知" : value ? "开启" : "关闭";
 }
 
+function postureLabel(state: string | null): string {
+  if (!state) return "未知";
+  const labels: Record<string, string> = {
+    stand: "空闲（姿态未知）",
+    estimated_lying: "估计趴卧",
+    estimated_standing: "估计站立",
+    idle: "空闲（姿态未知）",
+    balance_stand: "平衡站立模式",
+    pose: "姿态控制",
+    locomotion: "运动中",
+    lying: "趴卧模式",
+    joint_lock: "关节锁定",
+    damping: "阻尼模式",
+    recovery_stand: "恢复站立模式",
+    sit: "坐姿模式",
+    unknown: "未知",
+  };
+  return labels[state] || `未知（${state}）`;
+}
+
+function sportModeLabel(mode: number | null): string {
+  if (mode === null) return "未知";
+  const labels: Record<number, string> = {
+    0: "空闲", 1: "平衡站立", 2: "姿态控制", 3: "运动中", 5: "趴卧模式",
+    6: "关节锁定", 7: "阻尼模式", 8: "恢复站立", 10: "坐姿模式",
+  };
+  return labels[mode] || `未知（${mode}）`;
+}
+
 const initialState: AppState = {
   costmap: null, robotPose: null, gpsLocation: null, gpsTravelGoalPoints: null, path: null, cameraFrame: null,
   socketConnected: false, agentAvailable: null, agentStateReady: false, memoryAvailable: null,
@@ -97,19 +126,76 @@ export default function App(): React.ReactElement {
   const [sidebarCollapsed, setSidebarCollapsed] = React.useState(false);
   const [agentDraft, setAgentDraft] = React.useState("");
   const [agentTab, setAgentTab] = React.useState<"chat" | "memory">("chat");
+  const [sceneName, setSceneName] = React.useState("");
+  const [scenes, setScenes] = React.useState<string[]>([]);
+  const [selectedScene, setSelectedScene] = React.useState("");
+  const [sceneBusy, setSceneBusy] = React.useState(false);
+  const [sceneError, setSceneError] = React.useState<string | null>(null);
+  const [sceneNotice, setSceneNotice] = React.useState<string | null>(null);
   const [motionGate, setMotionGate] = React.useState<MotionGateStatus & { updatedAt: number | null; checking: boolean; error: string | null }>({
     relay: null, gateway: null, updatedAt: null, checking: false, error: null,
   });
   const [gateToken, setGateToken] = React.useState("");
   const [gateChanging, setGateChanging] = React.useState(false);
+  const [posture, setPosture] = React.useState<{ state: string | null; mode: number | null; updatedAt: number | null; checking: boolean; changing: boolean; error: string | null }>({
+    state: null, mode: null, updatedAt: null, checking: false, changing: false, error: null,
+  });
   const connectionRef = React.useRef<Connection | null>(null);
   const gateStatusBusyRef = React.useRef(false);
   const gateChangeBusyRef = React.useRef(false);
+  const postureBusyRef = React.useRef(false);
+  const [postureSubmission, setPostureSubmission] = React.useState<string | null>(null);
 
   React.useEffect(() => {
     connectionRef.current = new Connection(dispatch);
     return () => connectionRef.current?.disconnect();
   }, []);
+
+  React.useEffect(() => {
+    if (!state.socketConnected) return;
+    void connectionRef.current!.listScenes().then((reply) => {
+      setScenes(Array.isArray(reply.scenes) ? reply.scenes : []);
+      setSelectedScene(typeof reply.selected === "string" ? reply.selected : "");
+      setSceneError(null);
+    }).catch((error: unknown) => setSceneError(error instanceof Error ? error.message : "读取场景列表失败。"));
+  }, [state.socketConnected]);
+
+  const handleSceneSave = React.useCallback(async () => {
+    const name = sceneName.trim();
+    if (!name || sceneBusy) return;
+    setSceneBusy(true);
+    setSceneError(null);
+    setSceneNotice(null);
+    try {
+      const reply = await connectionRef.current!.saveScene(name);
+      if (Array.isArray(reply.scenes)) setScenes(reply.scenes);
+      setSceneName("");
+      setSceneNotice(`已保存场景“${name}”。`);
+    } catch (error) {
+      setSceneError(error instanceof Error ? error.message : "保存场景失败。");
+    } finally {
+      setSceneBusy(false);
+    }
+  }, [sceneBusy, sceneName]);
+
+  const handleSceneSelect = React.useCallback(async (name: string) => {
+    if (!name || sceneBusy) return;
+    setSceneBusy(true);
+    setSceneError(null);
+    setSceneNotice(null);
+    try {
+      const reply = await connectionRef.current!.selectScene(name);
+      setSelectedScene(typeof reply.selected === "string" ? reply.selected : name);
+      if (Array.isArray(reply.scenes)) setScenes(reply.scenes);
+      setSceneNotice(name === "__new__"
+        ? "已选择新建空白场景；重启后生效，启动时不会加载旧地图或记忆。"
+        : `已选择“${name}”作为下次启动场景；重启后生效。`);
+    } catch (error) {
+      setSceneError(error instanceof Error ? error.message : "选择场景失败。");
+    } finally {
+      setSceneBusy(false);
+    }
+  }, [sceneBusy]);
 
   const handleWorldClick = React.useCallback((worldX: number, worldY: number) => connectionRef.current?.worldClick(worldX, worldY), []);
   const handleStartExplore = React.useCallback(() => connectionRef.current?.startExplore(), []);
@@ -170,6 +256,53 @@ export default function App(): React.ReactElement {
     const interval = window.setInterval(() => void refreshMotionGate(), 10000);
     return () => window.clearInterval(interval);
   }, [state.socketConnected, refreshMotionGate]);
+
+  const refreshPosture = React.useCallback(async () => {
+    if (!state.socketConnected || postureBusyRef.current) {
+      if (!state.socketConnected) setPosture((current) => ({ ...current, state: null, updatedAt: null, checking: false }));
+      return;
+    }
+    setPosture((current) => ({ ...current, checking: true, error: null }));
+    try {
+      const response = await connectionRef.current!.getPostureStatus();
+      setPosture((current) => ({ ...current, state: response.state, mode: response.mode ?? null, updatedAt: Date.now(), checking: false, error: response.ok ? null : response.error || "姿态状态读取不完整。" }));
+    } catch (error) {
+      setPosture((current) => ({ ...current, state: null, updatedAt: null, checking: false, error: error instanceof Error ? error.message : "读取姿态状态失败。" }));
+    }
+  }, [state.socketConnected]);
+
+  React.useEffect(() => {
+    if (!state.socketConnected) {
+      setPosture((current) => ({ ...current, state: null, updatedAt: null, checking: false }));
+      return;
+    }
+    void refreshPosture();
+    const interval = window.setInterval(() => void refreshPosture(), 5000);
+    return () => window.clearInterval(interval);
+  }, [state.socketConnected, refreshPosture]);
+
+  const handlePostureChange = React.useCallback(async (action: "stand" | "sit") => {
+    if (!gateToken.trim() || postureBusyRef.current) return;
+    const label = action === "stand" ? "站立" : "趴下";
+    if (!window.confirm(`即将使机器人${label}。请确认机器人周边安全，并确认继续。`)) return;
+    postureBusyRef.current = true;
+    setPostureSubmission(null);
+    setPosture((current) => ({ ...current, changing: true, error: null }));
+    try {
+      await connectionRef.current!.setPosture(action, gateToken);
+      setPostureSubmission(`${label}命令已提交；执行情况尚未确认，请观察姿态状态。`);
+      try {
+        const actual = await connectionRef.current!.getPostureStatus();
+        setPosture((current) => ({ ...current, state: actual.state, mode: actual.mode ?? null, updatedAt: Date.now(), changing: false, error: actual.ok ? null : actual.error || "命令已回执；状态复核不完整。" }));
+      } catch (error) {
+        setPosture((current) => ({ ...current, state: null, updatedAt: null, changing: false, error: `命令已回执，但无法确认实际姿态：${error instanceof Error ? error.message : "状态未知。"}` }));
+      }
+    } catch (error) {
+      setPosture((current) => ({ ...current, state: null, updatedAt: null, changing: false, error: error instanceof Error ? error.message : `${label}命令失败；实际姿态未知。` }));
+    } finally {
+      postureBusyRef.current = false;
+    }
+  }, [gateToken, refreshPosture]);
 
   const handleGateChange = React.useCallback(async () => {
     const fullyKnown = typeof motionGate.relay === "boolean" && typeof motionGate.gateway === "boolean";
@@ -271,6 +404,26 @@ export default function App(): React.ReactElement {
             </button>
           </div>
           <div className="sidebar-content" aria-hidden={sidebarCollapsed} hidden={sidebarCollapsed}>
+              <section className="control-section scene-section" aria-label="场景资产">
+                <h2>场景资产</h2>
+                <label className="sr-only" htmlFor="scene-name">新场景名称</label>
+                <input id="scene-name" className="scene-input" value={sceneName} maxLength={64}
+                  onChange={(event) => setSceneName(event.target.value)} placeholder="输入场景名称" />
+                <button type="button" className="scene-button" onClick={() => void handleSceneSave()}
+                  disabled={!sceneName.trim() || !state.socketConnected || sceneBusy}>保存当前场景</button>
+                <label className="scene-label" htmlFor="scene-select">下次启动使用</label>
+                <select id="scene-select" className="scene-select" value={selectedScene}
+                  onChange={(event) => void handleSceneSelect(event.target.value)} disabled={!state.socketConnected || sceneBusy}>
+                  <option value="">{scenes.length ? "选择已有场景" : "暂无已保存场景"}</option>
+                  <option value="__new__">新建空白场景</option>
+                  {scenes.map((scene) => <option key={scene} value={scene}>{scene}</option>)}
+                </select>
+                <small className="scene-note">选择需重启后生效；空白场景不会加载旧地图或记忆。恢复时机器人需位于原建图启动位置，朝向也需一致。</small>
+                <small className="scene-note">保存快照前请确保机器人静止。地图与记忆分别生成快照，不构成同一事务。</small>
+                {sceneBusy && <small className="scene-note" role="status">场景操作中…</small>}
+                {sceneNotice && <small className="scene-note" role="status">{sceneNotice}</small>}
+                {sceneError && <small className="motion-gate-error" role="alert">{sceneError}</small>}
+              </section>
               <section className="control-section">
                 <h2>Navigation</h2>
                 <div className="control-stack">
@@ -307,6 +460,22 @@ export default function App(): React.ReactElement {
                 </button>
                 {motionGate.checking && <small className="motion-gate-note" role="status">正在读取实际状态…</small>}
                 {motionGate.error && <small className="motion-gate-error" role="alert">{motionGate.error}</small>}
+              </section>
+              <section className="control-section posture-section" aria-label="机器人姿态">
+                <h2>姿态控制</h2>
+                <div className="posture-status" aria-live="polite">
+                  <span>姿态估计 <strong>{postureLabel(posture.state)}</strong></span>
+                  <span>运动模式 <strong>{sportModeLabel(posture.mode)}</strong></span>
+                  <small>更新时间：{posture.updatedAt ? new Date(posture.updatedAt).toLocaleTimeString() : "未知"}</small>
+                </div>
+                <div className="posture-buttons">
+                  <button type="button" onClick={() => void handlePostureChange("stand")} disabled={!gateToken.trim() || posture.changing || !state.socketConnected || motionGate.relay !== true || motionGate.gateway !== true}>站立</button>
+                  <button type="button" onClick={() => void handlePostureChange("sit")} disabled={!gateToken.trim() || posture.changing || !state.socketConnected || motionGate.relay !== true || motionGate.gateway !== true}>趴下</button>
+                </div>
+                {(motionGate.relay !== true || motionGate.gateway !== true) && <small className="motion-gate-note">需先同时开启 Relay 和 Gateway。</small>}
+                {(posture.checking || posture.changing) && <small className="motion-gate-note" role="status">{posture.changing ? "姿态切换中…" : "正在读取姿态…"}</small>}
+                {postureSubmission && <small className="motion-gate-note" role="status">{postureSubmission}</small>}
+                {posture.error && <small className="motion-gate-error" role="alert">{posture.error}</small>}
               </section>
           </div>
           <PromptEditor onUsePrompt={handleUsePrompt} />

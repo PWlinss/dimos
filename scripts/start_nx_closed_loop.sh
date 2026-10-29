@@ -42,6 +42,11 @@ export DIMOS_NX_PLANNER_LINEAR_SPEED="${DIMOS_NX_PLANNER_LINEAR_SPEED:-0.4}"
 export DIMOS_NX_PLANNER_ANGULAR_SPEED="${DIMOS_NX_PLANNER_ANGULAR_SPEED:-0.55}"
 
 if [[ "${ACTION}" == start ]]; then
+  scene_paths="$("${CLI}" -m dimos.mapping.nx_scenes)" || { echo "场景加载准备失败" >&2; exit 1; }
+  if [[ -n "${scene_paths}" ]]; then
+    export DIMOS_NX_SCENE_MAP="${scene_paths%%$'\n'*}"
+    export DIMOS_NX_SCENE_MEMORY="${scene_paths#*$'\n'}"
+  fi
   [[ -f "${DIMOS_CLIP_MODEL_PATH}" ]] || { echo "CLIP model missing: ${DIMOS_CLIP_MODEL_PATH}" >&2; exit 1; }
   [[ -f "${DIMOS_WORKTREE}/dimos/web/command-center-extension/dist-standalone/index.html" ]] || { echo "Command Center build missing." >&2; exit 1; }
   [[ -r "${QWEN_ENV_FILE}" ]] || { echo "Qwen env file missing: ${QWEN_ENV_FILE}" >&2; exit 1; }

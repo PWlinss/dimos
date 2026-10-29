@@ -110,6 +110,40 @@ export default class Connection {
     });
   }
 
+  listScenes(): Promise<SceneReply> {
+    return this.requestScene("scene_list", {});
+  }
+
+  saveScene(name: string): Promise<SceneReply> {
+    return this.requestScene("scene_save", { name });
+  }
+
+  selectScene(name: string): Promise<SceneReply> {
+    return this.requestScene("scene_select", { name });
+  }
+
+  private requestScene(event: "scene_list" | "scene_save" | "scene_select", payload: Record<string, string>): Promise<SceneReply> {
+    return new Promise((resolve, reject) => {
+      if (!this.socket.connected) {
+        reject(new Error("连接已断开，请重新连接后重试。"));
+        return;
+      }
+      const timeout = window.setTimeout(() => reject(new Error("场景请求超时，请检查场景列表后再重试。")), event === "scene_save" ? 180000 : 12000);
+      this.socket.emit(event, payload, (response: SceneReply) => {
+        window.clearTimeout(timeout);
+        if (typeof response?.ok !== "boolean") {
+          reject(new Error("场景回执格式无效。"));
+          return;
+        }
+        if (!response.ok) {
+          reject(new Error(response.error || "场景请求失败。"));
+          return;
+        }
+        resolve(response);
+      });
+    });
+  }
+
   worldClick(worldX: number, worldY: number): void {
     this.socket.emit("click", [worldX, worldY]);
   }
@@ -162,6 +196,35 @@ export default class Connection {
     return this.requestMotionGate("gate_set", { enabled, token }).then((response) => {
       if (!response.ok) throw new Error(response.error || "运动门切换失败；正在重新读取实际状态。");
       return { relay: response.relay, gateway: response.gateway };
+    });
+  }
+
+  getPostureStatus(): Promise<{ ok: boolean; state: string; mode?: number; error?: string }> {
+    return this.requestPosture("posture_status");
+  }
+
+  setPosture(action: "stand" | "sit", token: string): Promise<{ ok: boolean; state: string; mode?: number; error?: string }> {
+    return this.requestPosture("posture_set", { action, token }).then((response) => {
+      if (!response.ok) throw new Error(response.error || "姿态切换失败。");
+      return response;
+    });
+  }
+
+  private requestPosture(event: "posture_status" | "posture_set", payload: unknown = {}): Promise<{ ok: boolean; state: string; mode?: number; error?: string }> {
+    return new Promise((resolve, reject) => {
+      if (!this.socket.connected) {
+        reject(new Error("连接已断开，请重新连接后重试。"));
+        return;
+      }
+      const timeout = window.setTimeout(() => reject(new Error("姿态请求超时；状态未知，请检查连接后重试。")), event === "posture_set" ? 60000 : 20000);
+      this.socket.emit(event, payload, (response: { ok?: boolean; state?: string; mode?: number; error?: string }) => {
+        window.clearTimeout(timeout);
+        if (typeof response?.ok !== "boolean" || typeof response.state !== "string") {
+          reject(new Error("姿态回执格式无效；状态未知。"));
+          return;
+        }
+        resolve({ ok: response.ok, state: response.state, ...(typeof response.mode === "number" ? { mode: response.mode } : {}), ...(response.error ? { error: response.error } : {}) });
+      });
     });
   }
 
@@ -227,3 +290,5 @@ export default class Connection {
     this.socket.disconnect();
   }
 }
+
+export type SceneReply = { ok: boolean; error?: string; scenes?: string[]; selected?: string | null };

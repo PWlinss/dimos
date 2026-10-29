@@ -36,8 +36,12 @@ bash ./scripts/nx_local_sensors.sh stop
 
 It sources the Foxy, CycloneDDS, and Unitree overlays listed in the script and
 uses `/home/unitree/cyclonedds_ws/cyclonedds.xml`. Its PID files and logs are
-kept under `.local/nx-local-sensors/`. It does not start a DimOS blueprint,
-navigation, planner, or any movement-control node.
+kept under `.local/nx-local-sensors/`. The local sensor adapter also writes the
+latest native `SportModeState.mode` and source timestamp atomically to
+`/tmp/dimos_nx_sport_mode.json` for the WebSocket posture-status reader. The
+snapshot includes the host boot ID and local monotonic receipt time; readers
+must reject missing, stale, or prior-boot snapshots. This workflow does not
+start a DimOS blueprint, navigation, planner, or movement-control node.
 
 Suggested contracts:
 
@@ -126,9 +130,13 @@ Pusai /dimos/cmd_vel
   -> Go2 /api/sport/request
 ```
 
-The gateway never sends `StandUp`, `RecoveryStand`, or `BalanceStand`. It only
-sends `MOVE` while receiving non-zero guarded commands, and `STOPMOVE` on a
-zero command, timeout, or explicit disable.
+The gateway sends `MOVE` while receiving non-zero guarded commands and
+`STOPMOVE` on a zero command, timeout, or explicit disable. It also accepts only
+loopback posture packets with the exact `{"action":"stand"}` or
+`{"action":"sit"}` shape, maps them to `StandUp` or `StandDown`, and drops
+them unless its existing `enabled` gate is open. This path does not report
+whether the robot completed the posture; the UI must use fresh native mode
+feedback or show `unknown`.
 
 Do not start `unitree_driver`, `unitree_control`, or `go2_twist_bridge_py` for
 this chain. The first two contain automatic stand-up behavior and the latter

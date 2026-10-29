@@ -13,6 +13,10 @@
 # limitations under the License.
 
 from dataclasses import dataclass
+import os
+from pathlib import Path
+import tempfile
+import threading
 import time
 
 import numpy as np
@@ -43,6 +47,7 @@ class Config(ModuleConfig):
     block_count: int = 2_000_000
     device: str = "CUDA:0"
     carve_columns: bool = True
+    load_path: str = ""
 
 
 class VoxelGridMapper(Module):
@@ -78,10 +83,24 @@ class VoxelGridMapper(Module):
         self._voxel_hashmap = self.vbg.hashmap()
         self._key_dtype = self._voxel_hashmap.key_tensor().dtype
         self._latest_frame_ts: float = 0.0
+        self._map_lock = threading.RLock()
+        self._has_received_frame = False
+
+    def __getstate__(self):  # type: ignore[no-untyped-def]
+        state = super().__getstate__()
+        state.pop("_map_lock", None)
+        return state
+
+    def __setstate__(self, state) -> None:  # type: ignore[no-untyped-def]
+        super().__setstate__(state)
+        self._map_lock = threading.RLock()
 
     @rpc
     def start(self) -> None:
         super().start()
+
+        if self.config.load_path:
+            self.load_map(self.config.load_path)
 
         # Subject to trigger publishing, with backpressure to drop if busy
         self._publish_trigger: Subject[None] = Subject()
@@ -105,11 +124,11 @@ class VoxelGridMapper(Module):
     @rpc
     def stop(self) -> None:
         super().stop()
-        # Free tensor-tracked objects eagerly so Open3D does not report them as leaks.
-        self.get_global_pointcloud.invalidate_cache(self)
-        self.get_global_pointcloud2.invalidate_cache(self)
-        self.vbg = None
-        self._voxel_hashmap = None
+        with self._map_lock:
+            self.get_global_pointcloud.invalidate_cache(self)
+            self.get_global_pointcloud2.invalidate_cache(self)
+            self.vbg = None
+            self._voxel_hashmap = None
 
     def _on_frame(self, frame: PointCloud2) -> None:
         self.add_frame(frame)
@@ -121,34 +140,110 @@ class VoxelGridMapper(Module):
         self.global_map.publish(pc)
 
     def size(self) -> int:
-        return self._voxel_hashmap.size()  # type: ignore[no-any-return]
+        with self._map_lock:
+            return self._voxel_hashmap.size()  # type: ignore[no-any-return]
 
     def __len__(self) -> int:
         return self.size()
 
     # @timed()  # TODO: fix thread leak in timed decorator
     def add_frame(self, frame: PointCloud2) -> None:
-        # Track latest frame timestamp for proper latency measurement
-        if hasattr(frame, "ts") and frame.ts:
-            self._latest_frame_ts = frame.ts
+        with self._map_lock:
+            self._has_received_frame = True
+            if hasattr(frame, "ts") and frame.ts:
+                self._latest_frame_ts = frame.ts
 
-        # we are potentially moving into CUDA here
-        pcd = ensure_tensor_pcd(frame.pointcloud, self._dev)
+            pcd = ensure_tensor_pcd(frame.pointcloud, self._dev)
+            if pcd.is_empty():
+                return
 
-        if pcd.is_empty():
-            return
+            pts = pcd.point["positions"].to(self._dev, o3c.float32)
+            vox = (pts / self.config.voxel_size).floor().to(self._key_dtype)
+            keys_Nx3 = vox.contiguous()
 
-        pts = pcd.point["positions"].to(self._dev, o3c.float32)
-        vox = (pts / self.config.voxel_size).floor().to(self._key_dtype)
-        keys_Nx3 = vox.contiguous()
+            if self.config.carve_columns:
+                self._carve_and_insert(keys_Nx3)
+            else:
+                self._voxel_hashmap.activate(keys_Nx3)
 
-        if self.config.carve_columns:
-            self._carve_and_insert(keys_Nx3)
-        else:
-            self._voxel_hashmap.activate(keys_Nx3)
+            self._invalidate_map_cache()
 
+    def _invalidate_map_cache(self) -> None:
         self.get_global_pointcloud.invalidate_cache(self)  # type: ignore[attr-defined]
         self.get_global_pointcloud2.invalidate_cache(self)  # type: ignore[attr-defined]
+
+    def _active_keys(self) -> np.ndarray:
+        indices = self._voxel_hashmap.active_buf_indices()
+        return self._voxel_hashmap.key_tensor()[indices].cpu().numpy().copy()
+
+    @rpc
+    def save_map(self, path: str) -> str:
+        """Atomically save voxel keys and map frame metadata to a compressed NPZ file."""
+        with self._map_lock:
+            keys = self._active_keys()
+            if keys.shape[0] == 0:
+                raise ValueError("Cannot save an empty voxel map")
+            target = Path(path)
+            temp_path: str | None = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    dir=target.parent or Path("."),
+                    prefix=f".{target.name}.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as temp_file:
+                    temp_path = temp_file.name
+                    np.savez_compressed(
+                        temp_file,
+                        keys=keys,
+                        frame_id=np.asarray(self.config.frame_id),
+                        voxel_size=np.asarray(self.config.voxel_size, dtype=np.float64),
+                    )
+                os.replace(temp_path, target)
+            except Exception:
+                if temp_path and os.path.exists(temp_path):
+                    os.unlink(temp_path)
+                raise
+        return f"Saved {len(keys)} voxels to {target}"
+
+    @rpc
+    def load_map(self, path: str) -> str:
+        """Load a voxel map before any point-cloud frame has been received."""
+        with self._map_lock:
+            if self._has_received_frame or self.size() != 0:
+                raise RuntimeError("A voxel map can only be loaded into an empty mapper")
+            with np.load(path, allow_pickle=False) as data:
+                if set(data.files) != {"keys", "frame_id", "voxel_size"}:
+                    raise ValueError("Invalid voxel map archive")
+                keys = data["keys"]
+                frame_id = str(data["frame_id"].item())
+                voxel_size = float(data["voxel_size"].item())
+
+            if frame_id != self.config.frame_id:
+                raise ValueError(
+                    f"Map frame mismatch: file={frame_id!r}, mapper={self.config.frame_id!r}"
+                )
+            if not np.isclose(voxel_size, self.config.voxel_size, rtol=0, atol=1e-12):
+                raise ValueError(
+                    f"Map voxel_size mismatch: file={voxel_size}, mapper={self.config.voxel_size}"
+                )
+            dtype = np.dtype(np.int32 if "Int32" in str(self._key_dtype) else np.int64)
+            if (
+                keys.ndim != 2
+                or keys.shape[1] != 3
+                or keys.shape[0] == 0
+                or keys.shape[0] > self.config.block_count
+                or not np.issubdtype(keys.dtype, np.integer)
+                or np.any(keys < np.iinfo(dtype).min)
+                or np.any(keys > np.iinfo(dtype).max)
+            ):
+                raise ValueError("Invalid voxel key array")
+
+            tensor_keys = o3c.Tensor(keys.astype(dtype, copy=False), self._key_dtype, self._dev)
+            self._voxel_hashmap.activate(tensor_keys)
+            self._latest_frame_ts = 0.0
+            self._invalidate_map_cache()
+            return f"Loaded {keys.shape[0]} voxels from {path}"
 
     def _carve_and_insert(self, new_keys: o3c.Tensor) -> None:
         """Column carving: remove all existing voxels sharing (X,Y) with new_keys, then insert."""
@@ -194,21 +289,22 @@ class VoxelGridMapper(Module):
     # returns PointCloud2 message (ready to send off down the pipeline)
     @simple_mcache
     def get_global_pointcloud2(self) -> PointCloud2:
-        return PointCloud2(
-            # we are potentially moving out of CUDA here
-            ensure_legacy_pcd(self.get_global_pointcloud()),
-            frame_id=self.frame_id,
-            ts=self._latest_frame_ts if self._latest_frame_ts else time.time(),
-        )
+        with self._map_lock:
+            return PointCloud2(
+                ensure_legacy_pcd(self.get_global_pointcloud()),
+                frame_id=self.frame_id,
+                ts=self._latest_frame_ts if self._latest_frame_ts else time.time(),
+            )
 
     @simple_mcache
     # @timed()
     def get_global_pointcloud(self) -> o3d.t.geometry.PointCloud:
-        voxel_coords, _ = self.vbg.voxel_coordinates_and_flattened_indices()
-        pts = voxel_coords + (self.config.voxel_size * 0.5)
-        out = o3d.t.geometry.PointCloud(device=self._dev)
-        out.point["positions"] = pts
-        return out
+        with self._map_lock:
+            voxel_coords, _ = self.vbg.voxel_coordinates_and_flattened_indices()
+            pts = voxel_coords + (self.config.voxel_size * 0.5)
+            out = o3d.t.geometry.PointCloud(device=self._dev)
+            out.point["positions"] = pts
+            return out
 
 
 def ensure_tensor_pcd(

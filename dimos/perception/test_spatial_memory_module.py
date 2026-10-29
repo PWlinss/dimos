@@ -243,6 +243,61 @@ def test_spatial_memory_repeated_stop_preserves_saved_images(tmp_path, monkeypat
     assert loaded.get("frame-1") is not None
 
 
+def test_spatial_memory_snapshot_rebuilds_chroma_and_visual_memory(tmp_path) -> None:
+    import chromadb
+    from chromadb.config import Settings
+
+    source_path = tmp_path / "source-db"
+    source_client = chromadb.PersistentClient(
+        path=str(source_path), settings=Settings(anonymized_telemetry=False)
+    )
+    images_collection = source_client.get_or_create_collection("spatial_memory")
+    images_collection.add(
+        ids=["frame-1"],
+        embeddings=[[0.1, 0.2]],
+        metadatas=[{"pos_x": 1.0, "timestamp": 10.0}],
+    )
+    locations_collection = source_client.get_or_create_collection("spatial_memory_locations")
+    locations_collection.add(
+        ids=["location-1"],
+        embeddings=[[0.3, 0.4]],
+        documents=["door"],
+        metadatas=[{"pos_x": 2.0}],
+    )
+    visual_memory = VisualMemory(output_dir=str(tmp_path))
+    visual_memory.add("frame-1", np.zeros((8, 8, 3), dtype=np.uint8))
+
+    memory = SpatialMemory.__new__(SpatialMemory)
+    memory.db_path = str(source_path)
+    memory._visual_memory = visual_memory
+    memory.visual_memory_path = str(tmp_path / "source-visual.pkl")
+    memory.vector_db = SimpleNamespace(client=source_client, collection_name="spatial_memory")
+    memory._process_lock = RLock()
+
+    destination = tmp_path / "snapshot"
+    assert memory.snapshot_memory(str(destination)) is True
+
+    snapshot_client = chromadb.PersistentClient(
+        path=str(destination / "chromadb_data"),
+        settings=Settings(anonymized_telemetry=False),
+    )
+    assert snapshot_client.get_collection("spatial_memory").get()["ids"] == ["frame-1"]
+    location = snapshot_client.get_collection("spatial_memory_locations").get()
+    assert location["ids"] == ["location-1"]
+    assert location["documents"] == ["door"]
+    loaded_images = VisualMemory.load(
+        str(destination / "visual_memory.pkl"), output_dir=str(destination)
+    )
+    assert loaded_images.count() == 1
+    assert loaded_images.get("frame-1") is not None
+    assert memory.snapshot_memory(str(destination)) is False
+
+    visual_memory.images = {"orphan-image": "not-used"}
+    inconsistent_destination = tmp_path / "inconsistent-snapshot"
+    assert memory.snapshot_memory(str(inconsistent_destination)) is False
+    assert not inconsistent_destination.exists()
+
+
 def test_spatial_vector_query_uses_spatial_memory_position_metadata() -> None:
     class FakeCollection:
         def get(self):

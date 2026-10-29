@@ -16,6 +16,7 @@ from collections.abc import Callable, Generator
 import time
 
 import numpy as np
+import open3d.core as o3c  # type: ignore[import-untyped]
 import pytest
 
 from dimos.core.transport import LCMTransport
@@ -32,6 +33,50 @@ def mapper() -> Generator[VoxelGridMapper, None, None]:
     mapper = VoxelGridMapper()
     yield mapper
     mapper.stop()
+
+
+def test_voxel_map_save_load_roundtrip(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    source = VoxelGridMapper(device="CPU:0")
+    target = VoxelGridMapper(device="CPU:0")
+    keys = np.array([[-4, 2, 7], [0, 1, 2], [8, -3, 5]], dtype=np.int32)
+    source._voxel_hashmap.activate(o3c.Tensor(keys, o3c.int32, source._dev))
+    path = tmp_path / "map.npz"
+    try:
+        source.save_map(str(path))
+        target.load_map(str(path))
+        assert {tuple(row) for row in source._active_keys()} == {
+            tuple(row) for row in target._active_keys()
+        }
+        assert target.size() == len(keys)
+    finally:
+        source.stop()
+        target.stop()
+
+
+def test_voxel_map_rejects_empty_snapshot(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    mapper = VoxelGridMapper(device="CPU:0")
+    try:
+        with pytest.raises(ValueError, match="empty"):
+            mapper.save_map(str(tmp_path / "empty.npz"))
+    finally:
+        mapper.stop()
+
+
+@pytest.mark.parametrize("field,value", [("frame_id", "map"), ("voxel_size", 0.1)])
+def test_voxel_map_rejects_metadata_mismatch(tmp_path, field: str, value: object) -> None:
+    source = VoxelGridMapper(device="CPU:0")
+    target = VoxelGridMapper(device="CPU:0")
+    keys = np.array([[1, 2, 3]], dtype=np.int32)
+    source._voxel_hashmap.activate(o3c.Tensor(keys, o3c.int32, source._dev))
+    path = tmp_path / "map.npz"
+    try:
+        source.save_map(str(path))
+        setattr(target.config, field, value)
+        with pytest.raises(ValueError, match="mismatch"):
+            target.load_map(str(path))
+    finally:
+        source.stop()
+        target.stop()
 
 
 class Go2MapperMoment(Go2Moment):

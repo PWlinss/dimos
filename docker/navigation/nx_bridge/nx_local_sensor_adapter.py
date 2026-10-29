@@ -2,6 +2,7 @@
 """Map native Go2 sensor timestamps to NX wall time for local DimOS consumers."""
 
 import copy
+import os
 import time
 
 import rclpy
@@ -15,6 +16,8 @@ from unitree_go.msg import SportModeState
 from robot_clock_sync import (
     ClockCalibrator,
     SourceStampGuard,
+    _read_boot_id,
+    atomic_write_snapshot,
     map_stamp,
     read_snapshot,
     validate_positive_finite,
@@ -22,6 +25,8 @@ from robot_clock_sync import (
 
 
 _DEFAULT_SNAPSHOT = "/tmp/dimos_nx_local_adapter_clock.json"
+_DEFAULT_SPORT_MODE_FILE = "/tmp/dimos_nx_sport_mode.json"
+_SPORT_MODE_WRITE_INTERVAL_SEC = 0.2
 
 
 class NxLocalSensorAdapter(Node):
@@ -43,12 +48,18 @@ class NxLocalSensorAdapter(Node):
         self._max_source_age_sec = validate_positive_finite(
             self.get_parameter("max_source_age_sec").value, "max_source_age_sec"
         )
+        self._sport_mode_path = os.environ.get(
+            "DIMOS_NX_SPORT_MODE_FILE", _DEFAULT_SPORT_MODE_FILE
+        )
+        if not self._sport_mode_path:
+            raise ValueError("DIMOS_NX_SPORT_MODE_FILE must not be empty")
 
         # This private snapshot belongs only to this local adapter process.
         self._calibrator = ClockCalibrator(self._snapshot_path)
         self._cloud_guard = SourceStampGuard()
         self._pose_guard = SourceStampGuard()
         self._last_drop_log = 0.0
+        self._last_sport_mode_write = 0.0
 
         cloud_input_qos = QoSProfile(depth=5)
         cloud_input_qos.reliability = ReliabilityPolicy.BEST_EFFORT
@@ -91,9 +102,41 @@ class NxLocalSensorAdapter(Node):
 
     def _on_sport_state(self, message: SportModeState) -> None:
         try:
-            self._calibrator.observe(int(message.stamp.sec), int(message.stamp.nanosec))
+            sec = int(message.stamp.sec)
+            nanosec = int(message.stamp.nanosec)
+            mode = int(message.mode)
+            if mode < 0:
+                raise ValueError("negative SportModeState mode")
+            self._calibrator.observe(sec, nanosec)
         except (AttributeError, TypeError, ValueError) as error:
             self._warn_drop(f"ignored invalid SportModeState clock sample: {error}")
+            return
+
+        now = time.monotonic()
+        if (
+            self._last_sport_mode_write
+            and now - self._last_sport_mode_write < _SPORT_MODE_WRITE_INTERVAL_SEC
+        ):
+            return
+        boot_id = _read_boot_id()
+        if not boot_id:
+            self._warn_drop("ignored SportModeState mode without a readable host boot ID")
+            return
+        try:
+            atomic_write_snapshot(
+                self._sport_mode_path,
+                {
+                    "mode": mode,
+                    "body_height": float(message.body_height),
+                    "boot_id": boot_id,
+                    "source_stamp": {"sec": sec, "nanosec": nanosec},
+                    "received_monotonic": now,
+                },
+            )
+        except OSError as error:
+            self._warn_drop(f"failed to write SportModeState mode snapshot: {error}")
+            return
+        self._last_sport_mode_write = now
 
     def _mapped_stamp(self, message, guard: SourceStampGuard) -> Time:
         sec = int(message.header.stamp.sec)

@@ -1,0 +1,93 @@
+"""Immutable NX scene snapshots and selection for the next startup."""
+
+import json
+import os
+from pathlib import Path
+import shutil
+import tempfile
+import time
+
+from dimos.constants import DIMOS_PROJECT_ROOT
+
+SCENE_ROOT = DIMOS_PROJECT_ROOT / "assets" / "output" / "nx_scenes"
+
+
+def _name(value: object) -> str:
+    if not isinstance(value, str) or not value.strip() or len(value) > 64:
+        raise ValueError("场景名称须为 1–64 个字符")
+    value = value.strip()
+    if value in (".", "..") or value.startswith(".") or any(c in value for c in '/\\\0') or any(ord(c) < 32 for c in value):
+        raise ValueError("场景名称不能包含路径分隔符或以点开头")
+    return value
+
+
+def list_scenes(root: Path = SCENE_ROOT) -> dict:
+    root.mkdir(parents=True, exist_ok=True)
+    scenes = sorted(p.name for p in root.iterdir() if p.is_dir() and not p.name.startswith('.') and (p / 'manifest.json').is_file())
+    selected_file = root / '.selected'
+    selected = selected_file.read_text(encoding='utf-8').strip() if selected_file.exists() else None
+    return {'ok': True, 'scenes': scenes, 'selected': selected}
+
+
+def select_scene(name: object, root: Path = SCENE_ROOT) -> dict:
+    name = _name(name)
+    if name != '__new__' and name not in list_scenes(root)['scenes']:
+        raise ValueError('场景不存在')
+    fd, tmp = tempfile.mkstemp(prefix='.selection-', dir=root)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            f.write(name)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, root / '.selected')
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    return list_scenes(root)
+
+
+def save_scene(name: object, mapper, memory, root: Path = SCENE_ROOT) -> dict:
+    name = _name(name)
+    if name == '__new__':
+        raise ValueError('场景名称不可使用保留名称')
+    root.mkdir(parents=True, exist_ok=True)
+    target = root / name
+    if target.exists():
+        raise ValueError('场景名称已存在，请使用新名称')
+    stage = Path(tempfile.mkdtemp(prefix='.scene-', dir=root))
+    try:
+        mapper.save_map(str(stage / 'map.npz'))
+        if not memory.snapshot_memory(str(stage / 'memory')):
+            raise RuntimeError('空间记忆快照失败')
+        (stage / 'manifest.json').write_text(json.dumps({'version': 1, 'frame': 'odom', 'created': time.time()}, ensure_ascii=False), encoding='utf-8')
+        if target.exists():
+            raise ValueError('场景名称已存在')
+        os.rename(stage, target)
+    finally:
+        if stage.exists():
+            shutil.rmtree(stage)
+    return list_scenes(root)
+
+
+def prepare_selected(root: Path = SCENE_ROOT) -> tuple[str, str] | None:
+    selected = list_scenes(root)['selected']
+    if not selected:
+        return None
+    selected = _name(selected)
+    runtime_root = root / '.runtime'
+    runtime_root.mkdir(exist_ok=True)
+    runtime = Path(tempfile.mkdtemp(prefix='run-', dir=runtime_root))
+    if selected == '__new__':
+        (runtime / 'memory').mkdir()
+        return '', str(runtime / 'memory')
+    scene = root / selected
+    if not (scene / 'manifest.json').is_file() or not (scene / 'map.npz').is_file() or not (scene / 'memory' / 'visual_memory.pkl').is_file():
+        raise RuntimeError('选中的场景不完整，拒绝启动')
+    shutil.copytree(scene / 'memory', runtime / 'memory')
+    return str(scene / 'map.npz'), str(runtime / 'memory')
+
+
+if __name__ == '__main__':
+    paths = prepare_selected()
+    if paths:
+        print(*paths, sep='\n')

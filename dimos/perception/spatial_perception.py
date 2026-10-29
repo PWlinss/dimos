@@ -19,6 +19,9 @@ Spatial Memory module for creating a semantic map of the environment.
 from datetime import datetime
 import base64
 import os
+from pathlib import Path
+import shutil
+import tempfile
 from threading import RLock
 import time
 from typing import TYPE_CHECKING, Any, Optional
@@ -419,12 +422,121 @@ class SpatialMemory(Module):
         """
         if self._visual_memory is not None and self.visual_memory_path is not None:
             try:
-                saved_path = self._visual_memory.save(self.visual_memory_path)
+                with self._process_lock:
+                    saved_path = self._visual_memory.save(self.visual_memory_path)
                 logger.info(f"Saved {self._visual_memory.count()} images to {saved_path}")
                 return True
             except Exception as e:
                 logger.error(f"Failed to save visual memory: {e}")
         return False
+
+    @rpc
+    def snapshot_memory(self, destination: str) -> bool:
+        """Export a consistent, independently loadable snapshot of spatial memory."""
+        if not destination or self.db_path is None or self._visual_memory is None:
+            return False
+
+        target = Path(destination).resolve()
+        db_path = Path(self.db_path).resolve()
+        try:
+            target.relative_to(db_path)
+            return False
+        except ValueError:
+            pass
+        try:
+            db_path.relative_to(target)
+            return False
+        except ValueError:
+            pass
+
+        if target.exists() and (not target.is_dir() or any(target.iterdir())):
+            return False
+        target.parent.mkdir(parents=True, exist_ok=True)
+        staging = Path(tempfile.mkdtemp(prefix=f".{target.name}.snapshot-", dir=target.parent))
+        try:
+            with self._process_lock:
+                import chromadb
+                from chromadb.config import Settings
+
+                client = chromadb.PersistentClient(
+                    path=str(staging / "chromadb_data"),
+                    settings=Settings(anonymized_telemetry=False),
+                )
+                image_vector_ids: set[str] = set()
+                found_image_collection = False
+                for listed in self.vector_db.client.list_collections():
+                    name = listed if isinstance(listed, str) else listed.name
+                    source = self.vector_db.client.get_collection(name=name)
+                    metadata = source.metadata
+                    copied = client.get_or_create_collection(name=name, metadata=metadata)
+                    is_image_collection = name == self.vector_db.collection_name
+                    if is_image_collection:
+                        found_image_collection = True
+                    offset = 0
+                    while True:
+                        rows = source.get(
+                            limit=500,
+                            offset=offset,
+                            include=["embeddings", "metadatas", "documents"],
+                        )
+                        ids = rows.get("ids", []) or []
+                        if not ids:
+                            break
+                        if is_image_collection:
+                            image_vector_ids.update(ids)
+                        columns = {
+                            key: rows.get(key)
+                            for key in ("embeddings", "metadatas", "documents")
+                        }
+                        groups: dict[tuple[bool, ...], list[int]] = {}
+                        for index in range(len(ids)):
+                            present = tuple(
+                                values is not None and values[index] is not None
+                                for values in columns.values()
+                            )
+                            groups.setdefault(present, []).append(index)
+                        for present, indices in groups.items():
+                            kwargs: dict[str, Any] = {"ids": [ids[i] for i in indices]}
+                            for (key, values), include in zip(columns.items(), present, strict=True):
+                                if include:
+                                    selected = [values[i] for i in indices]
+                                    kwargs[key] = [
+                                        value.tolist() if hasattr(value, "tolist") else value
+                                        for value in selected
+                                    ]
+                            copied.add(**kwargs)
+                        offset += len(ids)
+
+                if not found_image_collection:
+                    raise ValueError(
+                        f"image collection {self.vector_db.collection_name!r} is missing"
+                    )
+                image_ids = set(self._visual_memory.images)
+                missing_images = image_vector_ids - image_ids
+                orphan_images = image_ids - image_vector_ids
+                if missing_images or orphan_images:
+                    raise ValueError(
+                        "image/vector ID mismatch: "
+                        f"{len(missing_images)} vector(s) lack images "
+                        f"{sorted(missing_images)[:3]}; "
+                        f"{len(orphan_images)} image(s) lack vectors "
+                        f"{sorted(orphan_images)[:3]}"
+                    )
+
+                images = VisualMemory(output_dir=str(staging))
+                images.images = self._visual_memory.images.copy()
+                saved_path = images.save("visual_memory.pkl")
+                if not saved_path or not Path(saved_path).is_file():
+                    raise OSError("visual-memory pickle was not written")
+
+            if target.exists():
+                target.rmdir()
+            os.replace(staging, target)
+            return True
+        except Exception as exc:
+            logger.error("Failed to snapshot spatial memory to %s: %s", target, exc)
+            shutil.rmtree(staging, ignore_errors=True)
+            return False
 
     def process_stream(self, combined_stream: Observable) -> Observable:  # type: ignore[type-arg]
         """
@@ -492,9 +604,10 @@ class SpatialMemory(Module):
                 "frame_id": frame_id,
             }
 
-            self.vector_db.add_image_vector(
-                vector_id=frame_id, image=frame, embedding=frame_embedding, metadata=metadata
-            )
+            with self._process_lock:
+                self.vector_db.add_image_vector(
+                    vector_id=frame_id, image=frame, embedding=frame_embedding, metadata=metadata
+                )
 
             self.last_position = position_v3
             self.last_record_time = current_time
@@ -756,7 +869,8 @@ class SpatialMemory(Module):
     @rpc
     def tag_location(self, robot_location: RobotLocation) -> bool:
         try:
-            self.vector_db.tag_location(robot_location)
+            with self._process_lock:
+                self.vector_db.tag_location(robot_location)
         except Exception:
             return False
         return True

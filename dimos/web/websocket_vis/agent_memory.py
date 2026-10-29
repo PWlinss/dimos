@@ -17,7 +17,9 @@
 import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
+import json
 import logging
+import socket
 import time
 from typing import Any, Literal, Protocol, TypedDict
 import uuid
@@ -32,9 +34,12 @@ from dimos.core.stream import In, Out
 from dimos.msgs.sensor_msgs import Image
 from dimos.spec.utils import Spec
 from dimos.web.websocket_vis.nx_motion_gate import NXMotionGate, authorize_gate_token
+from dimos.web.websocket_vis.posture_state import read_posture_state
 from dimos.web.websocket_vis.websocket_vis_module import WebsocketVisModule
 
 _logger = logging.getLogger(__name__)
+_POSTURE_UDP_ADDRESS = ("127.0.0.1", 39101)
+_POSTURE_ACTION_INTERVAL_SEC = 2.0
 
 
 class Position(TypedDict):
@@ -108,6 +113,7 @@ class NXAgentMemoryWebModule(WebsocketVisModule):
         self._last_camera_emit = 0.0
         self._motion_gate = NXMotionGate()
         self._gate_lock = asyncio.Lock()
+        self._last_posture_command_at = 0.0
 
     @rpc
     def start(self) -> None:
@@ -164,6 +170,8 @@ class NXAgentMemoryWebModule(WebsocketVisModule):
         self.sio.on("memory_search", self._on_memory_search)
         self.sio.on("gate_status", self._on_gate_status)
         self.sio.on("gate_set", self._on_gate_set)
+        self.sio.on("posture_status", self._on_posture_status)
+        self.sio.on("posture_set", self._on_posture_set)
 
     def _connection_state(self) -> dict[str, Any]:
         return {
@@ -250,6 +258,66 @@ class NXAgentMemoryWebModule(WebsocketVisModule):
         async with self._gate_lock:
             return await asyncio.to_thread(self._motion_gate.set, enabled, _sid)
 
+    async def _on_posture_status(
+        self, _sid: str, _payload: Any = None
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(read_posture_state)
+
+    async def _on_posture_set(self, _sid: str, payload: Any) -> dict[str, Any]:
+        action = payload.get("action") if isinstance(payload, dict) else None
+        token = payload.get("token") if isinstance(payload, dict) else None
+        if action not in ("stand", "sit"):
+            return {
+                "ok": False,
+                "state": "unknown",
+                "error": "action must be 'stand' or 'sit'",
+            }
+        if not authorize_gate_token(token):
+            return {"ok": False, "state": "unknown", "error": "gate authorization failed"}
+
+        async with self._gate_lock:
+            gates = await asyncio.to_thread(self._motion_gate.status)
+            if not gates.get("ok"):
+                return {
+                    "ok": False,
+                    "state": "unknown",
+                    "error": gates.get("error") or "motion gate status is unavailable",
+                }
+            if gates.get("relay") is not True or gates.get("gateway") is not True:
+                return {
+                    "ok": False,
+                    "state": "unknown",
+                    "error": "both motion gates must be enabled; action was not submitted",
+                }
+
+            now = time.monotonic()
+            if now - self._last_posture_command_at < _POSTURE_ACTION_INTERVAL_SEC:
+                return {
+                    "ok": False,
+                    "state": "unknown",
+                    "error": "posture command rate limited; action was not submitted",
+                }
+            try:
+                submitted = await asyncio.to_thread(_send_posture_request, action)
+            except OSError as exc:
+                return {
+                    "ok": False,
+                    "state": "unknown",
+                    "error": f"local gateway submission failed: {type(exc).__name__}",
+                }
+            if not submitted:
+                return {
+                    "ok": False,
+                    "state": "unknown",
+                    "error": "local gateway submission failed; action was not confirmed",
+                }
+            self._last_posture_command_at = now
+            return {
+                "ok": True,
+                "state": "unknown",
+                "error": "submitted to the local gateway; execution and actual posture are unconfirmed",
+            }
+
     async def _memory_call(self, call: Callable[[], Any]) -> dict[str, Any]:
         memory = getattr(self, "_memory", None)
         if memory is None:
@@ -258,6 +326,12 @@ class NXAgentMemoryWebModule(WebsocketVisModule):
             return {"ok": True, "data": await asyncio.to_thread(call)}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
+
+
+def _send_posture_request(action: str) -> bool:
+    payload = json.dumps({"action": action}, separators=(",", ":")).encode()
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+        return client.sendto(payload, _POSTURE_UDP_ADDRESS) == len(payload)
 
 
 def _text_content(content: Any) -> str:
