@@ -13,6 +13,7 @@
 # limitations under the License.
 
 from collections.abc import Callable, Generator
+import threading
 import time
 
 import numpy as np
@@ -60,6 +61,39 @@ def test_voxel_map_rejects_empty_snapshot(tmp_path) -> None:  # type: ignore[no-
             mapper.save_map(str(tmp_path / "empty.npz"))
     finally:
         mapper.stop()
+
+
+def test_cached_getter_takes_map_lock_before_cache_lock(mapper: VoxelGridMapper) -> None:
+    underlying_lock = threading.RLock()
+    map_lock_attempted = threading.Event()
+
+    class LockProbe:
+        def __enter__(self):  # type: ignore[no-untyped-def]
+            map_lock_attempted.set()
+            underlying_lock.acquire()
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            underlying_lock.release()
+
+    cache_lock = threading.Lock()
+    mapper._map_lock = LockProbe()  # type: ignore[assignment]
+    mapper._lock__get_global_pointcloud2_cached = cache_lock
+
+    underlying_lock.acquire()
+    getter = threading.Thread(target=mapper.get_global_pointcloud2)
+    getter.start()
+    cache_was_unlocked = False
+    try:
+        assert map_lock_attempted.wait(timeout=1)
+        cache_was_unlocked = cache_lock.acquire(blocking=False)
+        if cache_was_unlocked:
+            cache_lock.release()
+    finally:
+        underlying_lock.release()
+    getter.join(timeout=2)
+    assert not getter.is_alive(), "cached getter did not finish after map lock release"
+    assert cache_was_unlocked, "getter held a cache lock while waiting for the map lock"
 
 
 @pytest.mark.parametrize("field,value", [("frame_id", "map"), ("voxel_size", 0.1)])

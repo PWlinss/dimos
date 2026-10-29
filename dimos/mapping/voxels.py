@@ -125,8 +125,7 @@ class VoxelGridMapper(Module):
     def stop(self) -> None:
         super().stop()
         with self._map_lock:
-            self.get_global_pointcloud.invalidate_cache(self)
-            self.get_global_pointcloud2.invalidate_cache(self)
+            self._invalidate_map_cache()
             self.vbg = None
             self._voxel_hashmap = None
 
@@ -169,8 +168,8 @@ class VoxelGridMapper(Module):
             self._invalidate_map_cache()
 
     def _invalidate_map_cache(self) -> None:
-        self.get_global_pointcloud.invalidate_cache(self)  # type: ignore[attr-defined]
-        self.get_global_pointcloud2.invalidate_cache(self)  # type: ignore[attr-defined]
+        self._get_global_pointcloud_cached.invalidate_cache(self)  # type: ignore[attr-defined]
+        self._get_global_pointcloud2_cached.invalidate_cache(self)  # type: ignore[attr-defined]
 
     def _active_keys(self) -> np.ndarray:
         indices = self._voxel_hashmap.active_buf_indices()
@@ -287,24 +286,30 @@ class VoxelGridMapper(Module):
         self._voxel_hashmap.activate(new_keys)
 
     # returns PointCloud2 message (ready to send off down the pipeline)
-    @simple_mcache
     def get_global_pointcloud2(self) -> PointCloud2:
         with self._map_lock:
-            return PointCloud2(
-                ensure_legacy_pcd(self.get_global_pointcloud()),
-                frame_id=self.frame_id,
-                ts=self._latest_frame_ts if self._latest_frame_ts else time.time(),
-            )
+            return self._get_global_pointcloud2_cached()
+
+    @simple_mcache
+    def _get_global_pointcloud2_cached(self) -> PointCloud2:
+        return PointCloud2(
+            ensure_legacy_pcd(self.get_global_pointcloud()),
+            frame_id=self.frame_id,
+            ts=self._latest_frame_ts if self._latest_frame_ts else time.time(),
+        )
+
+    def get_global_pointcloud(self) -> o3d.t.geometry.PointCloud:
+        with self._map_lock:
+            return self._get_global_pointcloud_cached()
 
     @simple_mcache
     # @timed()
-    def get_global_pointcloud(self) -> o3d.t.geometry.PointCloud:
-        with self._map_lock:
-            voxel_coords, _ = self.vbg.voxel_coordinates_and_flattened_indices()
-            pts = voxel_coords + (self.config.voxel_size * 0.5)
-            out = o3d.t.geometry.PointCloud(device=self._dev)
-            out.point["positions"] = pts
-            return out
+    def _get_global_pointcloud_cached(self) -> o3d.t.geometry.PointCloud:
+        voxel_coords, _ = self.vbg.voxel_coordinates_and_flattened_indices()
+        pts = voxel_coords + (self.config.voxel_size * 0.5)
+        out = o3d.t.geometry.PointCloud(device=self._dev)
+        out.point["positions"] = pts
+        return out
 
 
 def ensure_tensor_pcd(
