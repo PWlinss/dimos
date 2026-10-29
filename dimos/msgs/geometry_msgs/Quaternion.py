@@ -77,13 +77,8 @@ class Quaternion(LCMQuaternion):  # type: ignore[misc]
         self.w = sequence[3]
 
     @dispatch  # type: ignore[no-redef]
-    def __init__(self, quaternion: Quaternion) -> None:
-        """Initialize from another Quaternion (copy constructor)."""
-        self.x, self.y, self.z, self.w = quaternion.x, quaternion.y, quaternion.z, quaternion.w
-
-    @dispatch  # type: ignore[no-redef]
     def __init__(self, lcm_quaternion: LCMQuaternion) -> None:
-        """Initialize from an LCM Quaternion."""
+        """Initialize from an LCM-compatible Quaternion."""
         self.x, self.y, self.z, self.w = (
             lcm_quaternion.x,
             lcm_quaternion.y,

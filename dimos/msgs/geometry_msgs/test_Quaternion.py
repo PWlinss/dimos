@@ -118,7 +118,7 @@ def test_quaternion_numpy_init() -> None:
 
 
 def test_quaternion_copy_init() -> None:
-    """Test initialization from another Quaternion (copy constructor)."""
+    """Test initialization from another Quaternion through the LCM-compatible overload."""
     original = Quaternion(0.1, 0.2, 0.3, 0.4)
     copy = Quaternion(original)
 
