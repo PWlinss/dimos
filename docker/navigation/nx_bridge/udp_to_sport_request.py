@@ -16,6 +16,7 @@
 """Convert loopback UDP commands to guarded Unitree Sport or avoid requests."""
 
 import json
+import math
 import os
 import socket
 import time
@@ -34,6 +35,10 @@ STOP_MOVE_API_ID = 1003
 POSTURE_COMMAND_INTERVAL_SEC = 2.0
 AVOID_SERVICE_API_IDS = {"switch_get": 1002, "move": 1003, "use_remote_command": 1004}
 AVOID_SERVICE_TIMEOUT_SEC = 3.0
+AVOID_SWITCH_VERIFY_INTERVAL_SEC = 0.5
+AVOID_SWITCH_VERIFY_RETRY_INTERVAL_SEC = 0.5
+AVOID_SWITCH_VERIFY_MAX_RETRIES = 2
+AVOID_SWITCH_MAX_AGE_SEC = 1.5
 
 
 class UdpToSportRequest(Node):
@@ -85,6 +90,17 @@ class UdpToSportRequest(Node):
         self._avoid_switch_enabled: Optional[bool] = None
         self._avoid_remote_command_enabled: Optional[bool] = None
         self._avoid_not_ready_drops = 0
+        self._avoid_auto_arm = os.getenv("DIMOS_NX_AVOID_AUTO_ARM", "false").lower() == "true"
+        self._avoid_auto_state = "idle"
+        self._avoid_auto_fault = False
+        self._avoid_auto_pending = set()
+        self._avoid_auto_generation = 0
+        self._avoid_auto_last_command = 0.0
+        self._avoid_auto_command_seq = 0
+        self._avoid_auto_armed_seq = 0
+        self._avoid_auto_last_switch_check = 0.0
+        self._avoid_auto_verify_retries = 0
+        self._avoid_auto_release_unconfirmed = False
 
         udp_host = self.get_parameter("udp_host").value
         udp_port = self.get_parameter("udp_port").value
@@ -146,9 +162,21 @@ class UdpToSportRequest(Node):
         if was_enabled and not self._enabled:
             self._last_command_time = None
             if self._control_mode == "obstacles_avoid":
-                self._stop_avoid_control()
+                if self._avoid_auto_arm:
+                    self._avoid_auto_cancel(force=True)
+                else:
+                    self._stop_avoid_control()
             else:
                 self._publish_stop()
+        elif not was_enabled and self._enabled and self._avoid_auto_arm:
+            if self._avoid_auto_release_unconfirmed:
+                self._avoid_auto_fault = True
+                self._avoid_auto_state = "fault"
+            else:
+                self._avoid_auto_fault = False
+                if self._avoid_auto_state != "release_pending":
+                    self._avoid_auto_state = "idle"
+            self._avoid_auto_generation += 1
 
         return SetParametersResult(successful=True)
 
@@ -215,7 +243,10 @@ class UdpToSportRequest(Node):
                 and isinstance(command.get("enabled"), bool)
             ):
                 if not command["enabled"]:
-                    self._stop_avoid_control()
+                    if self._avoid_auto_arm:
+                        self._avoid_auto_cancel()
+                    else:
+                        self._stop_avoid_control()
                 else:
                     self._set_avoid_remote_command(True)
                 return
@@ -226,9 +257,12 @@ class UdpToSportRequest(Node):
                 return
 
         try:
-            x = self._clamp(float(command["x"]), self._max_linear_x)
-            y = self._clamp(float(command["y"]), self._max_linear_y)
-            yaw = self._clamp(float(command["yaw"]), self._max_angular_z)
+            x, y, yaw = (float(command[key]) for key in ("x", "y", "yaw"))
+            if not all(map(math.isfinite, (x, y, yaw))):
+                raise ValueError("velocity must be finite")
+            x = self._clamp(x, self._max_linear_x)
+            y = self._clamp(y, self._max_linear_y)
+            yaw = self._clamp(yaw, self._max_angular_z)
         except (KeyError, TypeError, ValueError):
             self._malformed_packets += 1
             self.get_logger().warning("Discarded malformed local velocity packet")
@@ -240,9 +274,30 @@ class UdpToSportRequest(Node):
 
         now = self.get_clock().now()
         if x == 0.0 and y == 0.0 and yaw == 0.0:
-            self._last_command_time = now
-            self._publish_motion_stop()
+            if self._avoid_auto_arm and self._control_mode == "obstacles_avoid":
+                self._last_command_time = None
+                self._avoid_auto_cancel()
+            else:
+                self._last_command_time = now
+                self._publish_motion_stop()
         elif self._control_mode == "obstacles_avoid":
+            if self._avoid_auto_arm:
+                self._avoid_auto_last_command = time.monotonic()
+                self._avoid_auto_command_seq += 1
+                if self._avoid_auto_fault:
+                    self._avoid_not_ready_drops += 1
+                elif self._avoid_auto_state == "armed":
+                    if time.monotonic() - self._avoid_auto_last_switch_check > AVOID_SWITCH_MAX_AGE_SEC:
+                        self._avoid_auto_fail("avoidance switch confirmation expired")
+                        self._avoid_not_ready_drops += 1
+                    else:
+                        self._last_command_time = now
+                        self._publish_avoid_move(x, y, yaw)
+                elif self._avoid_auto_state == "idle":
+                    self._avoid_auto_begin()
+                else:
+                    self._avoid_not_ready_drops += 1
+                return
             if self._avoid_switch_enabled is True and self._avoid_remote_command_enabled is True:
                 self._last_command_time = now
                 self._publish_avoid_move(x, y, yaw)
@@ -253,6 +308,29 @@ class UdpToSportRequest(Node):
             self._publish_move(x, y, yaw)
 
     def _check_timeout(self) -> None:
+        if (self._avoid_auto_arm and self._control_mode == "obstacles_avoid"
+                and self._avoid_auto_state in ("switch_pending", "remote_pending", "armed", "verify_pending")
+                and self._avoid_auto_last_command
+                and time.monotonic() - self._avoid_auto_last_command > self._command_timeout_sec):
+            self._last_command_time = None
+            self._timeout_stops += 1
+            self._avoid_auto_cancel()
+            return
+        if (self._avoid_auto_arm and self._control_mode == "obstacles_avoid"
+                and self._avoid_auto_state == "armed"
+                and time.monotonic() - self._avoid_auto_last_switch_check >= AVOID_SWITCH_VERIFY_INTERVAL_SEC):
+            self._avoid_auto_state = "verify_pending"
+            self._avoid_auto_verify_retries = 0
+            self._last_command_time = None
+            request_id = self._publish_avoid_request(
+                AVOID_SERVICE_API_IDS["switch_get"], "{}", "switch_get", no_reply=False
+            )
+            if request_id < 0:
+                self._avoid_auto_fail("switch_get publish failed during verification")
+            else:
+                self._avoid_auto_pending.add(request_id)
+            self._publish_avoid_move(0.0, 0.0, 0.0)
+            return
         if not self._enabled or self._last_command_time is None:
             return
 
@@ -261,7 +339,10 @@ class UdpToSportRequest(Node):
             self._last_command_time = None
             self._timeout_stops += 1
             if self._control_mode == "obstacles_avoid":
-                self._stop_avoid_control()
+                if self._avoid_auto_arm:
+                    self._avoid_auto_cancel()
+                else:
+                    self._stop_avoid_control()
             else:
                 self._publish_stop()
 
@@ -327,8 +408,8 @@ class UdpToSportRequest(Node):
             )
         return request_id
 
-    def _set_avoid_remote_command(self, enabled: bool) -> None:
-        self._publish_avoid_request(
+    def _set_avoid_remote_command(self, enabled: bool) -> int:
+        return self._publish_avoid_request(
             AVOID_SERVICE_API_IDS["use_remote_command"],
             json.dumps(
                 {"is_remote_commands_from_api": enabled},
@@ -338,6 +419,60 @@ class UdpToSportRequest(Node):
             no_reply=False,
             remote_command_enabled=enabled,
         )
+
+    def _avoid_auto_begin(self) -> None:
+        if self._avoid_auto_fault or not self._enabled or not self._avoid_auto_arm:
+            return
+        self._avoid_auto_state = "switch_pending"
+        request_id = self._publish_avoid_request(
+            AVOID_SERVICE_API_IDS["switch_get"], "{}", "switch_get", no_reply=False
+        )
+        if request_id < 0:
+            self._avoid_auto_fail("switch_get publish failed")
+        else:
+            self._avoid_auto_pending.add(request_id)
+
+    def _avoid_auto_interrupt(self) -> None:
+        if not self._avoid_auto_arm:
+            return
+        self._avoid_auto_generation += 1
+        self._avoid_auto_pending.clear()
+        self._pending_avoid_requests.clear()
+        self._avoid_auto_verify_retries = 0
+        if not self._avoid_auto_fault:
+            self._avoid_auto_state = "idle"
+
+    def _avoid_auto_cancel(self, *, force: bool = False) -> None:
+        if not self._avoid_auto_arm:
+            return
+        if not force and self._avoid_auto_state in ("idle", "release_pending", "fault"):
+            return
+        self._avoid_auto_interrupt()
+        self._publish_avoid_move(0.0, 0.0, 0.0)
+        if self._avoid_auto_fault:
+            return
+        self._avoid_auto_state = "release_pending"
+        self._avoid_auto_release_unconfirmed = True
+        request_id = self._set_avoid_remote_command(False)
+        if request_id < 0:
+            self._avoid_auto_fail("release publish failed", release=False)
+        else:
+            self._avoid_auto_pending.add(request_id)
+
+    def _avoid_auto_fail(self, reason: str, *, release: bool = True) -> None:
+        self._avoid_auto_fault = True
+        self._avoid_auto_state = "fault"
+        self._avoid_auto_generation += 1
+        self._avoid_auto_pending.clear()
+        self._pending_avoid_requests.clear()
+        self._avoid_remote_command_enabled = None
+        self._publish_avoid_move(0.0, 0.0, 0.0)
+        if release:
+            self._avoid_auto_release_unconfirmed = True
+            request_id = self._set_avoid_remote_command(False)
+            if request_id >= 0:
+                self._avoid_auto_pending.add(request_id)
+        self.get_logger().warning(f"Avoid auto-arm latched fault: {reason}")
 
     def _publish_avoid_move(self, x: float, y: float, yaw: float) -> None:
         # Unitree's ObstaclesAvoidClient.Move uses mode=0 and a no-reply request.
@@ -374,9 +509,18 @@ class UdpToSportRequest(Node):
         pending = self._pending_avoid_requests.pop(request_id, None)
         if pending is None:
             return
+        auto_request = request_id in self._avoid_auto_pending
+        if auto_request:
+            self._avoid_auto_pending.discard(request_id)
         action, _, requested_remote_enabled = pending
         status = response.header.status.code
         if status != 0:
+            if auto_request:
+                self._avoid_auto_fail(
+                    f"{action} status={status}",
+                    release=not (action == "use_remote_command" and requested_remote_enabled is False),
+                )
+                return
             if action == "switch_get":
                 self._avoid_switch_enabled = None
             elif action == "use_remote_command":
@@ -398,30 +542,110 @@ class UdpToSportRequest(Node):
                     raise ValueError("enable is not boolean")
             except (TypeError, ValueError, KeyError, json.JSONDecodeError) as exc:
                 self._avoid_switch_enabled = None
-                if self._control_mode == "obstacles_avoid":
+                if auto_request:
+                    self._avoid_auto_fail(f"invalid switch_get data: {exc}")
+                elif self._control_mode == "obstacles_avoid":
                     self._stop_avoid_control()
                 self.get_logger().warning(f"Avoid service switch_get returned invalid data: {exc}")
                 return
             self._avoid_switch_enabled = enabled
             self.get_logger().info(f"Avoid service switch_get: enabled={enabled}")
             if not enabled and self._control_mode == "obstacles_avoid":
+                if auto_request:
+                    self._avoid_auto_fail("avoidance switch is off")
+                    return
                 self._stop_avoid_control()
+            if auto_request and enabled and self._avoid_auto_state == "verify_pending":
+                if (not self._enabled or not self._avoid_auto_last_command
+                        or time.monotonic() - self._avoid_auto_last_command > self._command_timeout_sec):
+                    self._avoid_auto_cancel()
+                    return
+                self._avoid_auto_last_switch_check = time.monotonic()
+                self._avoid_auto_verify_retries = 0
+                self._avoid_auto_state = "armed"
+                self._avoid_auto_armed_seq = self._avoid_auto_command_seq
+                return
+            if auto_request and enabled:
+                if (time.monotonic() - self._avoid_auto_last_command > self._command_timeout_sec
+                        or self._avoid_auto_state != "switch_pending"):
+                    self._avoid_auto_cancel()
+                    return
+                self._avoid_auto_state = "remote_pending"
+                next_id = self._publish_avoid_request(
+                    AVOID_SERVICE_API_IDS["use_remote_command"],
+                    json.dumps({"is_remote_commands_from_api": True}, separators=(",", ":")),
+                    "use_remote_command", no_reply=False, remote_command_enabled=True
+                )
+                if next_id < 0:
+                    self._avoid_auto_fail("use_remote_command publish failed")
+                else:
+                    self._avoid_auto_pending.add(next_id)
         else:
             self._avoid_remote_command_enabled = requested_remote_enabled
+            if (auto_request and action == "use_remote_command"
+                    and requested_remote_enabled is False):
+                self._avoid_auto_release_unconfirmed = False
+                if self._avoid_auto_state == "release_pending":
+                    self._avoid_auto_state = "idle"
+                return
             self.get_logger().info(
                 f"Avoid service {action} acknowledged: enabled={requested_remote_enabled}; "
                 "physical remote ownership is not confirmed"
             )
+            if auto_request and action == "use_remote_command" and requested_remote_enabled is True:
+                if (self._avoid_auto_state != "remote_pending" or
+                        time.monotonic() - self._avoid_auto_last_command > self._command_timeout_sec):
+                    self._avoid_auto_cancel()
+                else:
+                    self._avoid_auto_state = "armed"
+                    self._avoid_auto_last_switch_check = time.monotonic()
+                    self._avoid_auto_armed_seq = self._avoid_auto_command_seq
 
     def _check_avoid_request_timeouts(self) -> None:
         now = time.monotonic()
         expired = [
             request_id
-            for request_id, (_, sent_at, _) in self._pending_avoid_requests.items()
-            if now - sent_at > AVOID_SERVICE_TIMEOUT_SEC
+            for request_id, (action, sent_at, _) in self._pending_avoid_requests.items()
+            if now - sent_at > (
+                AVOID_SWITCH_VERIFY_RETRY_INTERVAL_SEC
+                if (action == "switch_get" and request_id in self._avoid_auto_pending
+                    and self._avoid_auto_state == "verify_pending")
+                else AVOID_SERVICE_TIMEOUT_SEC
+            )
         ]
         for request_id in expired:
-            action, _, requested_remote_enabled = self._pending_avoid_requests.pop(request_id)
+            pending = self._pending_avoid_requests.pop(request_id, None)
+            if pending is None:
+                continue
+            action, _, requested_remote_enabled = pending
+            auto_request = request_id in self._avoid_auto_pending
+            self._avoid_auto_pending.discard(request_id)
+            if auto_request:
+                if action == "switch_get" and self._avoid_auto_state == "verify_pending":
+                    if (not self._enabled or not self._avoid_auto_last_command
+                            or now - self._avoid_auto_last_command > self._command_timeout_sec):
+                        self._avoid_auto_cancel()
+                        continue
+                    if self._avoid_auto_verify_retries < AVOID_SWITCH_VERIFY_MAX_RETRIES:
+                        self._avoid_auto_verify_retries += 1
+                        retry_id = self._publish_avoid_request(
+                            AVOID_SERVICE_API_IDS["switch_get"], "{}", "switch_get", no_reply=False
+                        )
+                        if retry_id >= 0:
+                            self._avoid_auto_pending.add(retry_id)
+                            self.get_logger().warning(
+                                "Avoid SwitchGet verification timed out; "
+                                f"retry={self._avoid_auto_verify_retries}/"
+                                f"{AVOID_SWITCH_VERIFY_MAX_RETRIES} request_id={retry_id}"
+                            )
+                            continue
+                        self._avoid_auto_fail("switch_get verification retry publish failed")
+                        continue
+                self._avoid_auto_fail(
+                    f"{action} timeout",
+                    release=not (action == "use_remote_command" and requested_remote_enabled is False),
+                )
+                continue
             if action == "switch_get":
                 self._avoid_switch_enabled = None
                 if self._control_mode == "obstacles_avoid":
@@ -447,6 +671,9 @@ class UdpToSportRequest(Node):
             f"posture_requests={self._posture_requests} "
             f"avoid_switch={self._avoid_switch_enabled} "
             f"avoid_remote_command={self._avoid_remote_command_enabled} "
+            f"avoid_auto_arm={self._avoid_auto_arm} "
+            f"avoid_auto_state={self._avoid_auto_state} "
+            f"avoid_auto_fault={self._avoid_auto_fault} "
             f"avoid_not_ready_drops={self._avoid_not_ready_drops} "
             f"timeout_stops={self._timeout_stops}"
         )
