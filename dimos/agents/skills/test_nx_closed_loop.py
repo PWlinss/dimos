@@ -251,6 +251,56 @@ def test_stale_frame_fails_terminally_and_stop_cancels_task() -> None:
     assert "no active navigation task" in skill.finish_navigation_task()
 
 
+def test_observe_is_task_scoped_new_frame_only_and_bounded() -> None:
+    skill = _skill(
+        memory_rows=[
+            {"metadata": {"pos_x": 1, "pos_y": 0, "coordinate_frame": "odom"}, "similarity": 0.9}
+        ]
+    )
+    skill._on_color_image(FakeImage())  # type: ignore[arg-type]
+    _candidate_id(skill.navigate_with_text("chair"))
+    assert "no new camera image" in skill.observe()
+
+    skill._on_color_image(FakeImage())  # type: ignore[arg-type]
+    assert isinstance(skill.observe(), FakeImage)
+    assert "observation limit reached" in skill.observe()
+
+
+def test_cancel_during_post_result_image_wait_suppresses_result_callback() -> None:
+    skill = _skill(
+        nav=FakeNavigation(reached=True),
+        memory_rows=[
+            {"metadata": {"pos_x": 1, "pos_y": 0, "coordinate_frame": "odom"}, "similarity": 0.9}
+        ],
+        image_timeout=0.2,
+    )
+    candidate_id = _candidate_id(skill.navigate_with_text("chair"))
+    assert "started" in skill.navigate_to_candidate(candidate_id)
+    time.sleep(0.03)  # Let the worker reach its post-result image wait.
+    assert "cancelled the active task" in skill.stop_navigation()
+    skill._on_color_image(FakeImage())  # type: ignore[arg-type]
+    time.sleep(0.05)
+    assert not skill._agent_spec.messages
+
+
+def test_segment_timeout_without_camera_image_reports_one_terminal_failure() -> None:
+    skill = _skill(
+        nav=FakeNavigation(reached=False),
+        memory_rows=[
+            {"metadata": {"pos_x": 1, "pos_y": 0, "coordinate_frame": "odom"}, "similarity": 0.9}
+        ],
+        image_timeout=0.03,
+    )
+    skill._segment_timeout_sec = 0.03
+    candidate_id = _candidate_id(skill.navigate_with_text("chair"))
+    assert "started" in skill.navigate_to_candidate(candidate_id)
+    assert skill._agent_spec.event.wait(1.0)
+    assert len(skill._agent_spec.messages) == 1
+    text = skill._agent_spec.messages[0].content[0]["text"]
+    assert "status=failed: timed-out; no fresh post-result camera image" in text
+    assert "can_continue=False" in text
+
+
 def test_idle_before_arrived_signal_accepts_fresh_odom_at_segment_goal() -> None:
     nav = ArrivedIdleRaceNavigation()
     skill = _skill(

@@ -72,10 +72,14 @@ class _Task:
     active: bool = True
     segment_active: bool = False
     cancel: threading.Event | None = None
+    observe_calls: int = 0
+    last_observed_image_received_monotonic: float | None = None
 
 
 class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
     """Bounded, observation-driven navigation over historical robot poses."""
+
+    _max_observations_per_task = 2
 
     _spatial_memory: SpatialMemorySpec
     _navigation_spec: NavigationSpec
@@ -502,10 +506,14 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         image = self._wait_for_post_result_image(result_time, cancel)
         if image is None:
             with self._task_lock:
-                current_task = self._task is task and not cancel.is_set()
+                current_task = (
+                    self._task is task
+                    and not cancel.is_set()
+                    and time.monotonic() < task.deadline
+                )
                 if current_task:
                     task.active = False
-                    result = "failed: no fresh post-result camera image"
+                    result = f"failed: {result}; no fresh post-result camera image"
                     message = self._result_text(task, step, result, pose, False)
                     self._send_agent_message(message, None)
                     task.segment_active = False
@@ -514,7 +522,11 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             return
         full_reached = bool(result == "arrived" and full)
         with self._task_lock:
-            current_task = self._task is task and not cancel.is_set()
+            current_task = (
+                self._task is task
+                and not cancel.is_set()
+                and time.monotonic() < task.deadline
+            )
             if current_task:
                 message = self._result_text(task, step, result, pose, full_reached)
                 self._send_agent_message(message, image)
@@ -577,16 +589,30 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
 
     @skill
     def observe(self) -> Image | str:
-        """Return a fresh camera observation for the active task when available."""
-        image = self._latest_image
-        received = self._latest_image_received_monotonic
-        if (
-            image is None
-            or received is None
-            or time.monotonic() - received > self._image_timeout_sec
-        ):
-            return "Error: no camera image is available."
-        return image
+        """Return one new camera frame, with a small per-task call limit."""
+        with self._task_lock:
+            task = self._task
+            if task is None or not task.active or time.monotonic() >= task.deadline:
+                return "Error: no active navigation task."
+            if task.cancel is not None and task.cancel.is_set():
+                return "Error: the navigation task was cancelled."
+            if task.segment_active:
+                return "Error: wait for the navigation segment result before observing."
+            if task.observe_calls >= self._max_observations_per_task:
+                return "Error: per-task observation limit reached; do not retry."
+            task.observe_calls += 1
+            image = self._latest_image
+            received = self._latest_image_received_monotonic
+            if (
+                image is None
+                or received is None
+                or received <= task.started
+                or received <= (task.last_observed_image_received_monotonic or 0.0)
+                or time.monotonic() - received > self._image_timeout_sec
+            ):
+                return "Error: no new camera image is available; do not retry."
+            task.last_observed_image_received_monotonic = received
+            return image
 
     @skill
     def finish_navigation_task(self, reason: str = "", success: bool = False) -> str:
