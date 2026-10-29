@@ -18,6 +18,7 @@ Spatial Memory module for creating a semantic map of the environment.
 
 from datetime import datetime
 import base64
+import json
 import os
 from pathlib import Path
 import shutil
@@ -514,13 +515,22 @@ class SpatialMemory(Module):
                 image_ids = set(self._visual_memory.images)
                 missing_images = image_vector_ids - image_ids
                 orphan_images = image_ids - image_vector_ids
+                integrity = {
+                    "schema_version": 1,
+                    "vector_count": len(image_vector_ids),
+                    "image_count": len(image_ids),
+                    "missing_image_count": len(missing_images),
+                    "missing_image_ids": sorted(missing_images),
+                    "orphan_image_count": len(orphan_images),
+                    "orphan_image_ids": sorted(orphan_images),
+                    "complete": not missing_images and not orphan_images,
+                }
                 if missing_images or orphan_images:
-                    raise ValueError(
-                        "image/vector ID mismatch: "
-                        f"{len(missing_images)} vector(s) lack images "
-                        f"{sorted(missing_images)[:3]}; "
-                        f"{len(orphan_images)} image(s) lack vectors "
-                        f"{sorted(orphan_images)[:3]}"
+                    logger.warning(
+                        "Snapshot preserves inconsistent image/vector IDs: %s vectors lack images; "
+                        "%s images lack vectors",
+                        len(missing_images),
+                        len(orphan_images),
                     )
 
                 images = VisualMemory(output_dir=str(staging))
@@ -528,6 +538,11 @@ class SpatialMemory(Module):
                 saved_path = images.save("visual_memory.pkl")
                 if not saved_path or not Path(saved_path).is_file():
                     raise OSError("visual-memory pickle was not written")
+                report_path = staging / "asset_memory_integrity.json"
+                report_path.write_text(
+                    json.dumps(integrity, ensure_ascii=False, indent=2) + "\n",
+                    encoding="utf-8",
+                )
 
             if target.exists():
                 target.rmdir()

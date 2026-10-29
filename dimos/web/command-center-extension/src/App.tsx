@@ -170,7 +170,7 @@ export default function App(): React.ReactElement {
       const reply = await connectionRef.current!.saveScene(name);
       if (Array.isArray(reply.scenes)) setScenes(reply.scenes);
       setSceneName("");
-      setSceneNotice(`已保存场景“${name}”。`);
+      setSceneNotice(`已保存场景“${name}”。${reply.warning || ""}`);
     } catch (error) {
       setSceneError(error instanceof Error ? error.message : "保存场景失败。");
     } finally {
@@ -189,7 +189,7 @@ export default function App(): React.ReactElement {
       if (Array.isArray(reply.scenes)) setScenes(reply.scenes);
       setSceneNotice(name === "__new__"
         ? "已选择新建空白场景；重启后生效，启动时不会加载旧地图或记忆。"
-        : `已选择“${name}”作为下次启动场景；重启后生效。`);
+        : `已选择“${name}”作为下次启动场景；重启后生效。${reply.warning || ""}`);
     } catch (error) {
       setSceneError(error instanceof Error ? error.message : "选择场景失败。");
     } finally {

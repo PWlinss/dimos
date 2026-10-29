@@ -43,7 +43,14 @@ def select_scene(name: object, root: Path = SCENE_ROOT) -> dict:
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
-    return list_scenes(root)
+    result = list_scenes(root)
+    report_path = root / name / 'memory' / 'asset_memory_integrity.json'
+    if name != '__new__' and report_path.exists():
+        report = json.loads(report_path.read_text(encoding='utf-8'))
+        if report.get('missing_image_count', 0) or report.get('orphan_image_count', 0):
+            result['warning'] = (f"此场景有 {report.get('missing_image_count', 0)} 条向量缺少图片，"
+                                 f"{report.get('orphan_image_count', 0)} 张图片缺少向量。")
+    return result
 
 
 def save_scene(name: object, mapper, memory, root: Path = SCENE_ROOT) -> dict:
@@ -59,6 +66,8 @@ def save_scene(name: object, mapper, memory, root: Path = SCENE_ROOT) -> dict:
         mapper.save_map(str(stage / 'map.npz'))
         if not memory.snapshot_memory(str(stage / 'memory')):
             raise RuntimeError('空间记忆快照失败')
+        integrity = stage / 'memory' / 'asset_memory_integrity.json'
+        report = json.loads(integrity.read_text(encoding='utf-8')) if integrity.exists() else {}
         (stage / 'manifest.json').write_text(json.dumps({'version': 1, 'frame': 'odom', 'created': time.time()}, ensure_ascii=False), encoding='utf-8')
         if target.exists():
             raise ValueError('场景名称已存在')
@@ -66,7 +75,11 @@ def save_scene(name: object, mapper, memory, root: Path = SCENE_ROOT) -> dict:
     finally:
         if stage.exists():
             shutil.rmtree(stage)
-    return list_scenes(root)
+    result = list_scenes(root)
+    if report.get('missing_image_count', 0) or report.get('orphan_image_count', 0):
+        result['warning'] = (f"原有记忆存在 {report.get('missing_image_count', 0)} 条向量缺少图片，"
+                             f"{report.get('orphan_image_count', 0)} 张图片缺少向量；已保留全部现有数据。")
+    return result
 
 
 def prepare_selected(root: Path = SCENE_ROOT) -> tuple[str, str] | None:

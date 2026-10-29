@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import asyncio
+import json
 import os
 from threading import RLock
 import time
@@ -292,10 +293,33 @@ def test_spatial_memory_snapshot_rebuilds_chroma_and_visual_memory(tmp_path) -> 
     assert loaded_images.get("frame-1") is not None
     assert memory.snapshot_memory(str(destination)) is False
 
-    visual_memory.images = {"orphan-image": "not-used"}
+    visual_memory.images.pop("frame-1")
+    visual_memory.add("orphan-image", np.ones((8, 8, 3), dtype=np.uint8))
     inconsistent_destination = tmp_path / "inconsistent-snapshot"
-    assert memory.snapshot_memory(str(inconsistent_destination)) is False
-    assert not inconsistent_destination.exists()
+    assert memory.snapshot_memory(str(inconsistent_destination)) is True
+    inconsistent_client = chromadb.PersistentClient(
+        path=str(inconsistent_destination / "chromadb_data"),
+        settings=Settings(anonymized_telemetry=False),
+    )
+    assert inconsistent_client.get_collection("spatial_memory").get()["ids"] == ["frame-1"]
+    inconsistent_images = VisualMemory.load(
+        str(inconsistent_destination / "visual_memory.pkl"),
+        output_dir=str(inconsistent_destination),
+    )
+    assert set(inconsistent_images.images) == {"orphan-image"}
+    report = json.loads(
+        (inconsistent_destination / "asset_memory_integrity.json").read_text(encoding="utf-8")
+    )
+    assert report == {
+        "schema_version": 1,
+        "vector_count": 1,
+        "image_count": 1,
+        "missing_image_count": 1,
+        "missing_image_ids": ["frame-1"],
+        "orphan_image_count": 1,
+        "orphan_image_ids": ["orphan-image"],
+        "complete": False,
+    }
 
 
 def test_spatial_vector_query_uses_spatial_memory_position_metadata() -> None:

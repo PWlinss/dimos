@@ -291,4 +291,4 @@ export default class Connection {
   }
 }
 
-export type SceneReply = { ok: boolean; error?: string; scenes?: string[]; selected?: string | null };
+export type SceneReply = { ok: boolean; error?: string; warning?: string; scenes?: string[]; selected?: string | null };
