@@ -95,6 +95,7 @@ export interface FullStateData {
   gps_location?: LatLon;
   gps_travel_goal_points?: LatLon[];
   path?: EncodedPath;
+  navigation_task_supported?: boolean;
   agent_available?: boolean;
   memory_available?: boolean;
   agent_idle?: boolean | null;
@@ -155,6 +156,24 @@ export interface MemorySnapshot {
   locations: MemoryLocation[];
 }
 
+export interface NavigationSnapshot {
+  task_id: string | null;
+  goal: string | null;
+  phase: string;
+  active: boolean;
+  source: string | null;
+  candidate_id: string | null;
+  segment_id: string | number | null;
+  steps: number;
+  max_steps: number;
+  deadline_in: number | null;
+  last_result: unknown;
+  recovery_reason: string | null;
+  verification: unknown;
+  observation_id: string | null;
+  attempts: unknown;
+}
+
 export interface MotionGateStatus {
   relay: boolean | null;
   gateway: boolean | null;
@@ -186,6 +205,7 @@ export interface AppState {
   path: Path | null;
   cameraFrame: CameraFrame | null;
   socketConnected: boolean;
+  navigationTaskSupported: boolean | null;
   agentAvailable: boolean | null;
   agentStateReady: boolean;
   memoryAvailable: boolean | null;

@@ -11,7 +11,7 @@ import VisualizerWrapper from "./components/VisualizerWrapper";
 import LeafletMap from "./components/LeafletMap";
 import AgentMemoryPanel from "./AgentMemoryPanel";
 import PromptEditor from "./PromptEditor";
-import { AppAction, AppState, ChatMessage, LatLon, MemoryRecord, MotionGateReply, MotionGateStatus } from "./types";
+import { AppAction, AppState, ChatMessage, LatLon, MemoryRecord, MotionGateReply, MotionGateStatus, NavigationSnapshot } from "./types";
 import "./command-center.css";
 
 function appReducer(state: AppState, action: AppAction): AppState {
@@ -30,7 +30,7 @@ function appReducer(state: AppState, action: AppAction): AppState {
     case "RESET_AGENT_CONNECTION":
       return action.payload
         ? { ...state, socketConnected: true }
-        : { ...state, socketConnected: false, agentAvailable: null, memoryAvailable: null, agentStateReady: false,
+        : { ...state, socketConnected: false, navigationTaskSupported: null, agentAvailable: null, memoryAvailable: null, agentStateReady: false,
           agentIdle: null, agentModel: null, agentResponseDurationSeconds: null };
     case "SET_MEMORY":
       return { ...state, memoryRecords: action.payload.records, memoryLocations: action.payload.locations, memoryStats: action.payload.stats };
@@ -78,6 +78,10 @@ function formatDuration(seconds: number | null): string {
   return `${minutes} 分 ${Math.floor(seconds % 60)} 秒`;
 }
 
+function navigationValue(value: unknown): string {
+  return value == null ? "--" : typeof value === "string" ? value : JSON.stringify(value);
+}
+
 function gateLabel(value: boolean | null): string {
   return value === null ? "未知" : value ? "开启" : "关闭";
 }
@@ -113,7 +117,7 @@ function sportModeLabel(mode: number | null): string {
 
 const initialState: AppState = {
   costmap: null, robotPose: null, gpsLocation: null, gpsTravelGoalPoints: null, path: null, cameraFrame: null,
-  socketConnected: false, agentAvailable: null, agentStateReady: false, memoryAvailable: null,
+  socketConnected: false, navigationTaskSupported: null, agentAvailable: null, agentStateReady: false, memoryAvailable: null,
   agentPanelSeen: false, agentPanelAgentVisible: false, agentPanelMemoryVisible: false, agentIdle: null,
   agentMessages: [], agentModel: null, agentResponseDurationSeconds: null,
   memoryRecords: [], memoryLocations: [], memoryStats: {},
@@ -121,6 +125,7 @@ const initialState: AppState = {
 
 export default function App(): React.ReactElement {
   const [state, dispatch] = React.useReducer(appReducer, initialState);
+  const [navigation, setNavigation] = React.useState<NavigationSnapshot | null>(null);
   const [isGpsMode, setIsGpsMode] = React.useState(false);
   const [cameraFit, setCameraFit] = React.useState<"fill" | "full">("fill");
   const [sidebarCollapsed, setSidebarCollapsed] = React.useState(false);
@@ -150,6 +155,26 @@ export default function App(): React.ReactElement {
     connectionRef.current = new Connection(dispatch);
     return () => connectionRef.current?.disconnect();
   }, []);
+
+  React.useEffect(() => {
+    if (!state.socketConnected) {
+      setNavigation(null);
+      return;
+    }
+    let cancelled = false;
+    let timer: number;
+    const refresh = async () => {
+      try {
+        const snapshot = await connectionRef.current!.fetchNavigationSnapshot();
+        if (!cancelled) setNavigation(snapshot);
+      } catch {
+        if (!cancelled) setNavigation(null);
+      }
+      if (!cancelled) timer = window.setTimeout(() => void refresh(), 2000);
+    };
+    void refresh();
+    return () => { cancelled = true; window.clearTimeout(timer); };
+  }, [state.socketConnected]);
 
   React.useEffect(() => {
     if (!state.socketConnected) return;
@@ -207,8 +232,11 @@ export default function App(): React.ReactElement {
   const handleStopMoveCommand = React.useCallback(() => connectionRef.current?.stopMoveCommand(), []);
   const handleReturnHome = React.useCallback(() => connectionRef.current?.worldClick(0, 0), []);
   const handleStop = React.useCallback(() => {
-    if (state.robotPose) connectionRef.current?.worldClick(state.robotPose.coords[0]!, state.robotPose.coords[1]!);
-  }, [state.robotPose]);
+    connectionRef.current?.stopExplore();
+    if (state.navigationTaskSupported === false && state.robotPose) {
+      connectionRef.current?.worldClick(state.robotPose.coords[0]!, state.robotPose.coords[1]!);
+    }
+  }, [state.navigationTaskSupported, state.robotPose]);
   const handleAgentSend = React.useCallback((text: string) => connectionRef.current!.sendAgentMessage(text), []);
   const handleUsePrompt = React.useCallback((prompt: string) => {
     setAgentDraft((draft) => draft.trim() ? `${draft.trim()}\n\n${prompt}` : prompt);
@@ -423,6 +451,20 @@ export default function App(): React.ReactElement {
                 {sceneBusy && <small className="scene-note" role="status">场景操作中…</small>}
                 {sceneNotice && <small className="scene-note" role="status">{sceneNotice}</small>}
                 {sceneError && <small className="motion-gate-error" role="alert">{sceneError}</small>}
+              </section>
+              <section className="control-section navigation-task" aria-label="导航任务状态">
+                <h2>导航任务</h2>
+                {!navigation ? <span>未连接</span> : !navigation.task_id ? <span>无活动任务</span> : <div aria-live="polite">
+                  <div>阶段：{navigation.phase} {navigation.active ? "（进行中）" : "（已结束）"}</div>
+                  <div>目标：{navigation.goal || "--"}</div>
+                  <div>任务：{navigation.task_id}</div>
+                  <div>来源：{navigation.source || "--"} · 候选：{navigation.candidate_id || "--"}</div>
+                  <div>执行段：{navigation.segment_id ?? "--"} · 步数：{navigation.steps}/{navigation.max_steps}</div>
+                  <div>观察：{navigation.observation_id || "--"}</div>
+                  <div>结果：{navigationValue(navigation.last_result)}</div>
+                  <div>恢复原因：{navigation.recovery_reason || "--"}</div>
+                  <div>完成核验：{navigationValue(navigation.verification)}</div>
+                </div>}
               </section>
               <section className="control-section">
                 <h2>Navigation</h2>

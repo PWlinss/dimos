@@ -88,3 +88,64 @@ def test_model_fixture_takes_precedence_over_model_kwargs(monkeypatch: pytest.Mo
 
     assert _capture_model(monkeypatch, agent) == [fixture_model]
     agent.stop()
+
+
+def test_task_image_is_returned_as_correlated_tool_message(monkeypatch: pytest.MonkeyPatch) -> None:
+    from langchain_core.messages import ToolMessage
+    from dimos.agents import agent as agent_module
+    from dimos.core.module import SkillInfo
+
+    payload = {
+        "__dimos_tool_image__": True,
+        "text": "task_id=t observation_id=o",
+        "image": [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,ZmFrZQ=="}}],
+    }
+    monkeypatch.setattr(agent_module, "RpcCall", lambda *args: lambda **kwargs: payload)
+    instance = Agent()
+    tool = agent_module._skill_to_tool(
+        instance, SkillInfo("Fake", "observe", '{"type":"object","properties":{}}'), object()
+    )
+    result = tool.invoke({"type": "tool_call", "name": "observe", "args": {}, "id": "call-123"})
+    assert isinstance(result, ToolMessage)
+    assert result.tool_call_id == "call-123"
+    assert "observation_id=o" in result.content[0]["text"]
+    assert result.content[1]["type"] == "image_url"
+    assert instance._message_queue.empty()
+    instance.stop()
+
+
+def test_new_human_resets_context_and_old_task_callback_is_dropped() -> None:
+    from langchain_core.messages import HumanMessage
+    from types import SimpleNamespace
+
+    agent = Agent(reset_history_on_human_input=True)
+    agent.agent_idle = SimpleNamespace(publish=lambda _: None)
+    agent.agent = SimpleNamespace(publish=lambda _: None)
+    seen: list[list[Any]] = []
+
+    class Graph:
+        def stream(self, state: dict[str, Any], stream_mode: str) -> list[Any]:
+            seen.append(list(state["messages"]))
+            return []
+
+    graph = Graph()
+    agent._history = [HumanMessage(content="old context")]
+    agent._input_generation = 2
+    agent._process_message(
+        graph, HumanMessage(content="new goal", additional_kwargs={"dimos_user_input": True})
+    )
+    assert [message.content for message in seen[0]] == ["new goal"]
+    agent._process_message(
+        graph,
+        HumanMessage(
+            content="old result",
+            additional_kwargs={
+                "dimos_navigation_generation": 1,
+                "dimos_navigation_task_id": "old",
+                "dimos_navigation_segment_id": "segment",
+            },
+        ),
+    )
+    assert len(seen) == 1
+    assert all(message.content != "old result" for message in agent._history)
+    agent.stop()

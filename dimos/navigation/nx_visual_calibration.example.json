@@ -1,0 +1,10 @@
+{
+  "verified": false,
+  "model": "pinhole",
+  "width": 0,
+  "height": 0,
+  "K": [],
+  "D": [],
+  "base_from_optical": [],
+  "ground_z_base": 0.0
+}

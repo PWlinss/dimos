@@ -12,9 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import re
 import threading
 import time
+
+import pytest
 from typing import Any
 
 from dimos.agents.skills.nx_closed_loop import NXClosedLoopNavigationSkillContainer
@@ -22,7 +25,16 @@ from dimos.msgs.geometry_msgs import PoseStamped, Quaternion, Vector3
 from dimos.navigation.base import NavigationState
 
 
+@pytest.fixture(autouse=True)
+def _scene(monkeypatch: Any, tmp_path: Any) -> None:
+    monkeypatch.setenv("DIMOS_NX_SCENE_MEMORY", "/tmp/test-scene")
+    monkeypatch.setenv("DIMOS_NX_NAVIGATION_LOG_DIR", str(tmp_path / "navlogs"))
+
+
 class FakeImage:
+    def __init__(self, ts: float | None = None) -> None:
+        self.ts = time.time() if ts is None else ts
+
     def agent_encode(self) -> list[dict[str, Any]]:
         return [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,ZmFrZQ=="}}]
 
@@ -68,11 +80,7 @@ class ArrivedIdleRaceNavigation(FakeNavigation):
 
     def get_state(self) -> NavigationState:
         self.state_calls += 1
-        return (
-            NavigationState.FOLLOWING_PATH
-            if self.state_calls == 1
-            else NavigationState.IDLE
-        )
+        return NavigationState.FOLLOWING_PATH if self.state_calls == 1 else NavigationState.IDLE
 
 
 class FakeAgent:
@@ -122,7 +130,13 @@ def _skill(
         setattr(skill, "_latest_odom", goal),
         setattr(skill, "_latest_odom_received_monotonic", time.monotonic()),
     )
-    skill._spatial_memory.query_by_text = lambda query, limit=5: memory_rows or []  # type: ignore[method-assign]
+    rows = memory_rows or []
+    for i, row in enumerate(rows):
+        row.setdefault("id", str(i))
+    skill._spatial_memory.query_by_text = lambda query, limit=5: rows  # type: ignore[method-assign]
+    skill._spatial_memory.search_visualization = lambda query: [
+        {"id": row["id"], "thumbnail": "data:image/jpeg;base64,ZmFrZQ=="} for row in rows
+    ]  # type: ignore[method-assign]
     handlers = {
         "SpatialMemory.tag_location": lambda location: True,
     }
@@ -138,8 +152,10 @@ def _feed_images(skill: NXClosedLoopNavigationSkillContainer, stop: threading.Ev
         time.sleep(0.005)
 
 
-def _candidate_id(message: str) -> str:
-    match = re.search(r"\n([0-9a-f]{32}):", message)
+def _candidate_id(message: Any) -> str:
+    if isinstance(message, dict):
+        message = message["text"]
+    match = re.search(r"(?:^|\n)([0-9a-f]{32}):", message)
     assert match
     return match.group(1)
 
@@ -168,53 +184,54 @@ def test_exact_tag_retrieval_does_not_move_and_precedes_clip() -> None:
     assert not nav.goals
 
 
-def test_two_bounded_segments_report_post_result_images_and_full_candidate() -> None:
+def test_full_planner_goal_is_not_a_straight_line_intermediate() -> None:
     nav = FakeNavigation(reached=True)
     skill = _skill(
         memory_rows=[
-            {
-                "metadata": {
-                    "pos_x": 3.5,
-                    "pos_y": 0,
-                    "pos_z": 0,
-                    "rot_z": 0,
-                    "coordinate_frame": "odom",
-                },
-                "similarity": 0.9,
-            }
+            {"metadata": {"pos_x": 3.5, "pos_y": 0, "coordinate_frame": "odom"}, "similarity": 0.9}
         ],
         nav=nav,
     )
-    result = skill.navigate_with_text("the desk")
-    candidate_id = _candidate_id(result)
-    stop_images = threading.Event()
-    image_thread = threading.Thread(target=_feed_images, args=(skill, stop_images), daemon=True)
-    image_thread.start()
+    candidate_id = _candidate_id(skill.navigate_with_text("desk"))
+    stop = threading.Event()
+    thread = threading.Thread(target=_feed_images, args=(skill, stop), daemon=True)
+    thread.start()
     try:
         assert "started" in skill.navigate_to_candidate(candidate_id)
         assert skill._agent_spec.event.wait(1.0)
-        first = skill._agent_spec.messages[-1]
-        assert "full_candidate_reached=False" in first.content[0]["text"]
-        assert f"candidate_id={candidate_id}" in first.content[0]["text"]
-        assert "Do not wait for user input" in first.content[0]["text"]
-        assert len(first.content) == 2
-
-        skill._latest_odom = PoseStamped(
-            frame_id="odom", position=Vector3(2.0, 0.0, 0.0), orientation=Quaternion()
-        )
-        skill._latest_odom_received_monotonic = time.monotonic()
-        skill._agent_spec.event.clear()
-        assert "started" in skill.navigate_to_candidate(candidate_id)
-        assert skill._agent_spec.event.wait(1.0)
-        second = skill._agent_spec.messages[-1]
-        assert "full_candidate_reached=True" in second.content[0]["text"]
-        assert f"candidate_id={candidate_id}" in second.content[0]["text"]
-        assert len(nav.goals) == 2
-        assert abs(nav.goals[0].position.x - 2.0) < 1e-6
-        assert abs(nav.goals[1].position.x - 3.5) < 1e-6
+        assert nav.goals[0].position.x == 3.5
+        assert "full_candidate_reached=True" in skill._agent_spec.messages[-1].content[0]["text"]
+        assert skill.get_navigation_snapshot()["last_result"]["status"] == "arrived"
     finally:
-        stop_images.set()
-        image_thread.join(timeout=1.0)
+        stop.set()
+        thread.join(timeout=1)
+
+
+def test_start_uses_fresh_image_without_memory_or_motion() -> None:
+    skill = _skill()
+    skill._spatial_memory.get_visualization_snapshot = lambda: pytest.fail("unexpected search")
+    stop = threading.Event()
+    thread = threading.Thread(target=_feed_images, args=(skill, stop), daemon=True)
+    thread.start()
+    try:
+        result = skill.start_navigation_task("refrigerator")
+        assert result["__dimos_tool_image__"]
+        assert skill._task.observation_id in result["text"]
+        assert not skill._navigation_spec.goals
+        assert skill.get_navigation_snapshot()["phase"] == "observing"
+    finally:
+        stop.set()
+        thread.join(timeout=1)
+
+
+def test_object_cannot_finish_by_agent_assertion_alone() -> None:
+    skill = _skill()
+    skill._task = skill._new_task("chair")
+    assert "geometric arrival" in skill.finish_navigation_task(success=True)
+    skill._task.last_result = {"status": "arrived", "observation_id": "frame"}
+    skill._task.observation_id = "frame"
+    skill._task.observation = FakeImage()
+    assert "visual observation target" in skill.finish_navigation_task(success=True)
 
 
 def test_stale_frame_fails_terminally_and_stop_cancels_task() -> None:
@@ -262,7 +279,7 @@ def test_observe_is_task_scoped_new_frame_only_and_bounded() -> None:
     assert "no new camera image" in skill.observe()
 
     skill._on_color_image(FakeImage())  # type: ignore[arg-type]
-    assert isinstance(skill.observe(), FakeImage)
+    assert skill.observe()["__dimos_tool_image__"]
     assert "observation limit reached" in skill.observe()
 
 
@@ -425,3 +442,191 @@ def test_step_budget_and_segment_timeout_are_terminal() -> None:
     finally:
         stop_images.set()
         image_thread.join(timeout=1.0)
+
+
+def test_deadline_sends_one_terminal_callback_without_motion() -> None:
+    skill = _skill()
+    skill._task_timeout_sec = 0.04
+    task = skill._new_task("chair")
+    assert skill._agent_spec.event.wait(1)
+    time.sleep(0.04)
+    assert len(skill._agent_spec.messages) == 1
+    assert "deadline expired" in skill._agent_spec.messages[0].content[0]["text"]
+    assert not task.active
+    assert skill.get_navigation_snapshot()["phase"] == "failed"
+
+
+def test_no_progress_recovers_once_with_new_goal_and_original_budget() -> None:
+    nav = FakeNavigation(reached=False)
+    skill = _skill(
+        memory_rows=[
+            {"metadata": {"pos_x": 1, "pos_y": 0, "coordinate_frame": "odom"}, "similarity": 0.9}
+        ],
+        nav=nav,
+    )
+    nav.on_goal = None
+    skill._segment_timeout_sec = 1
+    skill._turn_grace_sec = 0.01
+    skill._no_progress_sec = 0.01
+    candidate_id = _candidate_id(skill.navigate_with_text("chair"))
+    stop = threading.Event()
+    thread = threading.Thread(target=_feed_images, args=(skill, stop), daemon=True)
+    thread.start()
+    try:
+        assert "started" in skill.navigate_to_candidate(candidate_id)
+        assert skill._agent_spec.event.wait(1)
+        assert skill._task.active and skill._task.phase == "recovering"
+        assert "cannot be retried" in skill.navigate_to_candidate(candidate_id)
+        alternative = skill._add_candidate(
+            skill._task, "visual", 1.0, {"pos_x": 0, "pos_y": 1, "coordinate_frame": "odom"}
+        )
+        skill._agent_spec.event.clear()
+        assert "started" in skill.navigate_to_candidate(alternative.candidate_id)
+        assert skill._agent_spec.event.wait(1)
+        assert not skill._task.active
+        assert skill._task.steps == 2 and skill._task.recoveries == 1
+    finally:
+        stop.set()
+        thread.join(timeout=1)
+
+
+def test_independent_confirmation_requires_distance_and_verifier() -> None:
+    skill = _skill()
+    task = skill._new_task("chair")
+    task.source = "visual"
+    task.visual_target = (1.0, 0.0, 1.0)
+    task.observation = FakeImage()
+    task.observation_id = "fresh"
+    task.last_observed_image_received_monotonic = time.monotonic()
+    task.last_result = {"status": "arrived", "observation_id": "fresh"}
+    skill._verify_object = lambda _: "uncertain"
+    assert "not confirmed" in skill.finish_navigation_task(success=True)
+    assert skill.get_navigation_snapshot()["verification"] == "uncertain"
+    skill._on_human_input("another task")
+    task = skill._new_task("chair")
+    task.source = "visual"
+    task.visual_target = (3.0, 0.0, 1.0)
+    task.observation = FakeImage()
+    task.observation_id = "fresh"
+    task.last_observed_image_received_monotonic = time.monotonic()
+    task.last_result = {"status": "arrived", "observation_id": "fresh"}
+    skill._verify_object = lambda _: pytest.fail("distance must be checked first")
+    assert "distance" in skill.finish_navigation_task(success=True)
+
+
+def test_terminal_ledger_once_per_task_and_session(tmp_path: Any) -> None:
+    first = _skill()
+    task = first._new_task("chair")
+    task.attempts.append({"status": "arrived", "observation_id": "frame"})
+    first.stop_navigation()
+    first.stop_navigation()
+    second = _skill()
+    other = second._new_task("table")
+    second.stop_navigation()
+    paths = list((tmp_path / "navlogs").rglob("*.jsonl"))
+    assert len(paths) == 2
+    records = [
+        json.loads(line) for path in paths for line in path.read_text(encoding="utf-8").splitlines()
+    ]
+    assert {r["task_id"] for r in records} == {task.task_id, other.task_id}
+    assert len({r["scene_id"] for r in records}) == 1
+    assert len({r["session_id"] for r in records}) == 2
+    assert (
+        next(r for r in records if r["task_id"] == task.task_id)["attempts"][0]["observation_id"]
+        == "frame"
+    )
+    assert all("base64" not in json.dumps(record) for record in records)
+
+
+def test_place_confirmation_rechecks_current_odom() -> None:
+    skill = _skill()
+    task = skill._new_task("home")
+    candidate = skill._add_candidate(
+        task, "saved_location", 1.0, {"pos_x": 1, "pos_y": 0, "coordinate_frame": "odom"}
+    )
+    task.goal_type = "place"
+    task.candidate_id = candidate.candidate_id
+    task.source = "saved_location"
+    task.last_result = {"status": "arrived"}
+    assert "fresh odometry" in skill.finish_navigation_task(success=True)
+    skill._on_odom(
+        PoseStamped(frame_id="odom", position=Vector3(1, 0, 0), orientation=Quaternion())
+    )
+    assert "geometric_confirmed" in skill.finish_navigation_task(success=True)
+
+
+def test_detour_travelled_distance_bounds_segment() -> None:
+    nav = FakeNavigation(reached=False)
+    skill = _skill(
+        memory_rows=[
+            {"metadata": {"pos_x": 3, "pos_y": 0, "coordinate_frame": "odom"}, "similarity": 0.9}
+        ],
+        nav=nav,
+    )
+    nav.on_goal = None
+    skill._max_segment_distance = 1.8
+    skill._segment_timeout_sec = 2
+    candidate_id = _candidate_id(skill.navigate_with_text("chair"))
+    stop = threading.Event()
+    thread = threading.Thread(target=_feed_images, args=(skill, stop), daemon=True)
+    thread.start()
+    try:
+        assert "started" in skill.navigate_to_candidate(candidate_id)
+        skill._on_odom(
+            PoseStamped(frame_id="odom", position=Vector3(0, 1.1, 0), orientation=Quaternion())
+        )
+        skill._on_odom(
+            PoseStamped(frame_id="odom", position=Vector3(0, 0.2, 0), orientation=Quaternion())
+        )
+        assert skill._agent_spec.event.wait(1)
+        result = skill._task.last_result
+        assert result["status"] == "partial"
+        assert result["travelled_distance"] >= 1.8
+        assert result["displacement"] < 0.3
+        assert result["path_progress"] is None
+    finally:
+        stop.set()
+        thread.join(timeout=1)
+
+
+def test_last_partial_segment_immediately_exhausts_task_budget() -> None:
+    nav = FakeNavigation(reached=False)
+    skill = _skill(
+        memory_rows=[
+            {"metadata": {"pos_x": 3, "pos_y": 0, "coordinate_frame": "odom"}, "similarity": 0.9}
+        ],
+        nav=nav,
+    )
+    nav.on_goal = None
+    skill._max_steps = 1
+    skill._max_segment_distance = 0.5
+    skill._segment_timeout_sec = 1
+    candidate_id = _candidate_id(skill.navigate_with_text("chair"))
+    stop = threading.Event()
+    thread = threading.Thread(target=_feed_images, args=(skill, stop), daemon=True)
+    thread.start()
+    try:
+        assert "started" in skill.navigate_to_candidate(candidate_id)
+        skill._on_odom(
+            PoseStamped(frame_id="odom", position=Vector3(0.6, 0, 0), orientation=Quaternion())
+        )
+        assert skill._agent_spec.event.wait(1)
+        assert not skill._task.active
+        assert skill._task.phase == "failed"
+        assert "step budget exhausted" in skill._task.last_result["status"]
+        assert len(skill._agent_spec.messages) == 1
+    finally:
+        stop.set()
+        thread.join(timeout=1)
+
+
+def test_old_camera_frame_delivered_late_is_not_new_observation() -> None:
+    skill = _skill(image_timeout=0.08)
+    task = skill._new_task("chair")
+    task.observation = FakeImage(time.time() - 2.0)
+    old = FakeImage(task.observation.ts)
+    result_time = time.monotonic()
+    skill._on_color_image(old)
+    assert skill._wait_for_post_result_image(result_time, threading.Event()) is None
+    skill._on_color_image(FakeImage(time.time() + 10.0))
+    assert skill._wait_for_post_result_image(result_time, threading.Event()) is None

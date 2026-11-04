@@ -12,8 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import hashlib
+import json
+import logging
 import math
+import os
+from pathlib import Path
 import threading
 import time
 from typing import Any, Protocol
@@ -38,7 +43,21 @@ from dimos.types.robot_location import RobotLocation
 class SpatialMemorySpec(Spec, Protocol):
     def get_visualization_snapshot(self) -> dict[str, Any]: ...
     def query_by_text(self, text: str, limit: int = 5) -> list[dict[str, Any]]: ...
+    def search_visualization(self, query: str) -> list[dict[str, Any]]: ...
     def query_tagged_location(self, query: str) -> RobotLocation | None: ...
+
+
+class VisualGoalSpec(Spec, Protocol):
+    def locate_visual_goal(
+        self,
+        observation_id: str,
+        u: float,
+        v: float,
+        image_ts: float,
+        image_width: int,
+        image_height: int,
+        capture_pose: dict[str, Any],
+    ) -> dict[str, Any]: ...
 
 
 class NavigationSpec(Spec, Protocol):
@@ -74,16 +93,42 @@ class _Task:
     cancel: threading.Event | None = None
     observe_calls: int = 0
     last_observed_image_received_monotonic: float | None = None
+    phase: str = "observing"
+    goal_type: str = "object"
+    observation_id: str | None = None
+    observation: Any = None
+    observation_pose: dict[str, Any] | None = None
+    last_result: dict[str, Any] = field(default_factory=dict)
+    attempts: list[dict[str, Any]] = field(default_factory=list)
+    verification: str = "not_checked"
+    segment_id: str | None = None
+    source: str | None = None
+    failed_candidates: list[str] = field(default_factory=list)
+    segment_start: tuple[float, float] = (0.0, 0.0)
+    segment_start_sample: float | None = None
+    last_motion_xy: tuple[float, float] = (0.0, 0.0)
+    last_motion_ts: float = 0.0
+    travelled_distance: float = 0.0
+    failed_positions: list[tuple[float, float]] = field(default_factory=list)
+    recoveries: int = 0
+    visual_target: tuple[float, float, float] | None = None
+    scene_id: str = "session"
+    session_id: str = ""
+    input_generation: int = 0
+    ledger_written: bool = False
 
 
 class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
     """Bounded, observation-driven navigation over historical robot poses."""
 
     _max_observations_per_task = 2
+    _turn_grace_sec = 12.0
+    _no_progress_sec = 8.0
 
     _spatial_memory: SpatialMemorySpec
     _navigation_spec: NavigationSpec
     _agent_spec: AgentSpec
+    _visual_goal: VisualGoalSpec
     human_input: In[str]
 
     def __init__(
@@ -95,6 +140,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         segment_timeout_sec: float = 45.0,
         task_timeout_sec: float = 180.0,
         image_timeout_sec: float = 3.0,
+        verifier_model: str = "openai:qwen3.8-omni-flash",
     ) -> None:
         if max_steps <= 0:
             raise ValueError("max_steps must be positive")
@@ -121,6 +167,9 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         self._segment_timeout_sec = segment_timeout_sec
         self._task_timeout_sec = task_timeout_sec
         self._image_timeout_sec = image_timeout_sec
+        self._verifier_model = verifier_model
+        self._session_tags: dict[str, dict[str, Any]] = {}
+        self._session_id = uuid.uuid4().hex
         self._task_lock = threading.RLock()
         self._task: _Task | None = None
         self._candidates: dict[str, _Candidate] = {}
@@ -131,20 +180,9 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
     def _valid_task(self) -> _Task | None:
         with self._task_lock:
             task = self._task
-            if task is None or not task.active:
+            if task is None or not task.active or time.monotonic() >= task.deadline:
                 return None
-            if time.monotonic() >= task.deadline:
-                task.active = False
-                if task.cancel:
-                    task.cancel.set()
-                if task.segment_active and self._task is task:
-                    try:
-                        self._navigation_spec.cancel_goal()
-                    except Exception:
-                        pass
-            else:
-                return task
-        return None
+            return task
 
     def _new_task(self, query: str) -> _Task | None:
         with self._task_lock:
@@ -152,8 +190,10 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 return None
             self._last_started_input_count = self._human_input_count
             previous = self._task
-            if previous is not None:
+            if previous is not None and previous.active:
                 previous.active = False
+                previous.phase = "cancelled"
+                previous.last_result = {"status": "cancelled", "reason": "replaced by new task"}
                 if previous.cancel:
                     previous.cancel.set()
                 if previous.segment_active and self._task is previous:
@@ -161,12 +201,77 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                         self._navigation_spec.cancel_goal()
                     except Exception:
                         pass
+                self._record_terminal(previous)
             task = _Task(
                 uuid.uuid4().hex, query, time.monotonic(), time.monotonic() + self._task_timeout_sec
             )
+            task.scene_id = os.getenv("DIMOS_NX_SCENE_MEMORY") or "session"
+            if not hasattr(self, "_session_id"):
+                self._session_id = uuid.uuid4().hex
+            task.session_id = self._session_id
+            task.input_generation = self._human_input_count
             self._task = task
             self._candidates = {}
+            threading.Thread(target=self._expire_task, args=(task,), daemon=True).start()
             return task
+
+    def _record_terminal(self, task: _Task) -> None:
+        """Append one terminal record scoped to the selected scene and process session."""
+        if task.ledger_written:
+            return
+        root = os.getenv("DIMOS_NX_NAVIGATION_LOG_DIR")
+        if root:
+            directory = Path(root)
+        elif task.scene_id != "session":
+            directory = Path(task.scene_id) / "navigation_tasks"
+        else:
+            directory = Path.home() / ".local" / "state" / "dimos" / "navigation_tasks"
+        scene = hashlib.sha256(task.scene_id.encode("utf-8")).hexdigest()[:16]
+        directory = directory / scene
+        record = {
+            "task_id": task.task_id,
+            "goal": task.query,
+            "goal_type": task.goal_type,
+            "scene_id": scene,
+            "session_id": task.session_id,
+            "source": task.source,
+            "candidate_id": task.candidate_id,
+            "attempts": task.attempts,
+            "phase": task.phase,
+            "last_result": task.last_result,
+            "verification": task.verification,
+            "recorded_at": time.time(),
+        }
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            with (directory / f"{task.session_id}.jsonl").open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(record, ensure_ascii=False) + "\n")
+            task.ledger_written = True
+        except OSError:
+            logging.getLogger(__name__).exception("Could not persist navigation task record")
+
+    def _expire_task(self, task: _Task) -> None:
+        time.sleep(max(0.0, task.deadline - time.monotonic()))
+        with self._task_lock:
+            if self._task is not task or not task.active:
+                return
+            task.active = False
+            task.phase = "failed"
+            task.last_result = {
+                "segment_id": task.segment_id,
+                "status": "timed-out",
+                "reason": "task deadline expired",
+            }
+            if task.cancel:
+                task.cancel.set()
+            if task.segment_active:
+                try:
+                    self._navigation_spec.cancel_goal()
+                except Exception:
+                    pass
+                task.segment_active = False
+            self._record_terminal(task)
+            self._send_agent_message(f"Task {task.task_id} terminal: task deadline expired.", None)
 
     def _on_human_input(self, message: str) -> None:
         if message.strip():
@@ -214,8 +319,166 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         except (TypeError, ValueError):
             return float("nan")
 
+    @rpc
+    def get_navigation_snapshot(self) -> dict[str, Any]:
+        """Return structured task state for the command center."""
+        with self._task_lock:
+            task = self._task
+            if task is None:
+                return {"task_id": None, "phase": "idle", "active": False}
+            return {
+                "task_id": task.task_id,
+                "goal": task.query,
+                "phase": task.phase,
+                "scene_id": task.scene_id,
+                "active": task.active,
+                "source": task.source,
+                "candidate_id": task.candidate_id,
+                "segment_id": task.segment_id,
+                "steps": task.steps,
+                "max_steps": self._max_steps,
+                "deadline_in": max(0.0, task.deadline - time.monotonic()),
+                "last_result": dict(task.last_result),
+                "recovery_reason": task.last_result.get("reason"),
+                "verification": task.verification,
+                "observation_id": task.observation_id,
+                "attempts": list(task.attempts),
+            }
+
+    def _freeze_observation(self, task: _Task, image: Image) -> str:
+        task.observation_id = uuid.uuid4().hex
+        task.observation = image
+        task.observation_pose = None
+        try:
+            tf = self.tf.get(self._goal_frame_id, "base_link", image.ts, time_tolerance=0.1)
+            if tf is not None:
+                task.observation_pose = {
+                    "x": tf.translation.x,
+                    "y": tf.translation.y,
+                    "z": tf.translation.z,
+                    "yaw": tf.rotation.to_euler().z,
+                    "frame_id": self._goal_frame_id,
+                    "ts": image.ts,
+                }
+        except (AttributeError, ValueError):
+            pass
+        task.last_observed_image_received_monotonic = self._latest_image_received_monotonic
+        return task.observation_id
+
     @skill
-    def navigate_with_text(self, query: str) -> str:
+    def start_navigation_task(self, goal: str, goal_type: str = "object") -> Any:
+        """Start a navigation task and receive a fresh image; no memory search or motion.
+
+        Args:
+            goal: User's destination or object.
+            goal_type: object or place; a saved named location is a place.
+        """
+        if not self._skill_started:
+            return "Error: navigation is not started."
+        if not goal.strip() or goal_type not in ("object", "place"):
+            return "Error: provide a goal and goal_type object or place."
+        error = self._odom_error()
+        if error:
+            return error
+        task = self._new_task(goal.strip())
+        if task is None:
+            return "Error: a navigation task has already started for the current user request."
+        task.goal_type = goal_type
+        image = self._wait_for_post_result_image(task.started, threading.Event())
+        with self._task_lock:
+            if self._task is not task or not task.active:
+                return "Error: task cancelled or replaced."
+            if image is None:
+                task.active = False
+                task.phase = "failed"
+                task.last_result = {"status": "failed", "reason": "no fresh camera image"}
+                self._record_terminal(task)
+                return f"Task {task.task_id} failed: no fresh camera image."
+            observation_id = self._freeze_observation(task, image)
+            return {
+                "__dimos_tool_image__": True,
+                "text": f"Task {task.task_id}, observation_id={observation_id}. No memory search or motion. Select a visible target or search memory if needed.",
+                "image": image.agent_encode(),
+            }
+
+    @skill
+    def navigate_to_visual_point(self, observation_id: str, point: list[float]) -> str:
+        """Use a normalized image point from the current observation to approach a visible object.
+
+        Args:
+            observation_id: The ID of the current task's frozen image.
+            point: Two normalized image coordinates [u, v], each from 0 to 1.
+        """
+        task = self._valid_task()
+        if task is None:
+            return "Error: no active navigation task."
+        if task.segment_active or observation_id != task.observation_id:
+            return "Error: observation is stale or navigation is active."
+        if len(point) != 2 or not all(math.isfinite(v) and 0 <= v <= 1 for v in point):
+            return "Error: point must contain two normalized coordinates."
+        image, pose = task.observation, task.observation_pose
+        if image is None or pose is None:
+            return "Error: observation lacks image or capture pose; no motion sent."
+        try:
+            height, width = image.data.shape[:2]
+            result = self._visual_goal.locate_visual_goal(
+                observation_id, point[0], point[1], image.ts, width, height, pose
+            )
+        except Exception as exc:
+            return f"Error: visual localization failed: {exc}; no motion sent."
+        if not result.get("ok"):
+            return f"Error: {result.get('reason', 'visual localization failed')}; no motion sent."
+        try:
+            target = result["target_odom"]
+            target_x, target_y, standoff = (
+                float(target[0]),
+                float(target[1]),
+                float(result["standoff"]),
+            )
+            if not all(math.isfinite(v) for v in (target_x, target_y, standoff)) or standoff <= 0:
+                raise ValueError("invalid target distance")
+        except (KeyError, IndexError, TypeError, ValueError):
+            return "Error: visual geometry lacks an observation-distance target; no motion sent."
+        candidate = self._add_candidate(
+            task,
+            "visual",
+            1.0,
+            {
+                "pos_x": result["x"],
+                "pos_y": result["y"],
+                "pos_z": result.get("z", 0.0),
+                "rot_z": result["yaw"],
+                "coordinate_frame": result["frame_id"],
+            },
+        )
+        if candidate is None:
+            return "Error: invalid visual goal; no motion sent."
+        task.visual_target = (target_x, target_y, standoff)
+        return self.navigate_to_candidate(candidate.candidate_id)
+
+    @skill
+    def tag_location(self, location_name: str) -> str:
+        """Save the current place for this session and the selected scene.
+
+        Args:
+            location_name: Name of the current place.
+        """
+        result = super().tag_location(location_name)
+        odom = self._latest_odom
+        if result.startswith("Tagged '") and odom is not None:
+            if not hasattr(self, "_session_tags"):
+                self._session_tags = {}
+            self._session_tags[location_name] = {
+                "pos_x": odom.position.x,
+                "pos_y": odom.position.y,
+                "pos_z": odom.position.z,
+                "rot_z": odom.orientation.to_euler().z,
+                "coordinate_frame": odom.frame_id,
+            }
+        return result
+
+    @skill
+    def navigate_with_text(self, query: str) -> Any:
         """Start a bounded navigation task and retrieve historical robot poses; this never moves the robot.
 
         Args:
@@ -231,6 +494,12 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         task = self._new_task(query.strip())
         if task is None:
             return "Error: a navigation task has already started for the current user request. Continue that task or wait for new user input."
+        if not os.getenv("DIMOS_NX_SCENE_MEMORY") and task.query not in getattr(
+            self, "_session_tags", {}
+        ):
+            return self._close_without_motion(
+                task, "No selected scene memory; historical poses cannot be used."
+            )
         try:
             snapshot = self._spatial_memory.get_visualization_snapshot()
         except Exception as exc:
@@ -240,24 +509,17 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             row for row in locations if isinstance(row, dict) and row.get("name") == task.query
         ]
         candidates: list[_Candidate] = []
+        if exact:
+            task.goal_type = "place"
         for row in exact:
             metadata = self._exact_tag_metadata(task.query, row)
             candidate = self._add_candidate(task, "saved_location", 1.0, metadata)
             if candidate:
                 candidates.append(candidate)
         if not exact:
-            try:
-                rows = self._spatial_memory.query_by_text(task.query, limit=5)
-            except Exception as exc:
-                return self._close_without_motion(task, f"Semantic memory query failed: {exc}")
-            for row in rows or []:
-                if not isinstance(row, dict):
-                    continue
-                candidate = self._add_candidate(
-                    task, "visual_memory", self._score(row), self._metadata(row)
-                )
-                if candidate:
-                    candidates.append(candidate)
+            # Legacy entry still starts the task, but visual memories must include
+            # their associated images before the model selects a viewpoint.
+            return self.search_memory(task.query)
         if not candidates:
             return f"Task {task.task_id} started for '{task.query}', but no valid odom-frame candidates were found. No motion was sent."
         lines = [
@@ -273,10 +535,13 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         with self._task_lock:
             if self._task is task:
                 task.active = False
+                task.phase = "failed"
+                task.last_result = {"status": "failed", "reason": message}
+                self._record_terminal(task)
         return f"Task {task.task_id} stopped. {message}"
 
     @skill
-    def search_memory(self, query: str) -> str:
+    def search_memory(self, query: str) -> Any:
         """Retrieve candidates for the active task without sending a navigation goal.
 
         Args:
@@ -284,10 +549,14 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         """
         task = self._valid_task()
         if task is None:
-            return "Error: no active navigation task. Start one with navigate_with_text."
+            return "Error: no active navigation task. Start one with start_navigation_task."
         if not query.strip():
             return "Error: query must not be empty."
-        # Retrieval remains in the task's original time budget and task identity.
+        # Scene-scoped persistent memory must be explicitly selected by the launcher.
+        if not os.getenv("DIMOS_NX_SCENE_MEMORY") and query.strip() not in getattr(
+            self, "_session_tags", {}
+        ):
+            return "Error: no selected scene memory; historical poses cannot be used."
         try:
             snapshot = self._spatial_memory.get_visualization_snapshot()
             locations = snapshot.get("locations", [])
@@ -297,7 +566,16 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 if isinstance(row, dict) and row.get("name") == query.strip()
             ]
             rows = [] if exact else self._spatial_memory.query_by_text(query.strip(), limit=5)
+            previews = (
+                {}
+                if exact
+                else {
+                    r.get("id"): r.get("thumbnail")
+                    for r in self._spatial_memory.search_visualization(query.strip())
+                }
+            )
             candidates = []
+            candidate_images = []
             for row in exact:
                 metadata = self._exact_tag_metadata(query.strip(), row)
                 candidate = self._add_candidate(task, "saved_location", 1.0, metadata)
@@ -305,21 +583,40 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                     candidates.append(candidate)
             for row in rows or []:
                 if isinstance(row, dict):
+                    thumbnail = previews.get(row.get("id"))
+                    if not thumbnail:
+                        continue
                     candidate = self._add_candidate(
                         task, "visual_memory", self._score(row), self._metadata(row)
                     )
                     if candidate:
                         candidates.append(candidate)
+                        thumbnail = previews.get(row.get("id"))
+                        if thumbnail:
+                            candidate_images.extend(
+                                [
+                                    {
+                                        "type": "text",
+                                        "text": f"Historical viewpoint candidate_id={candidate.candidate_id}",
+                                    },
+                                    {"type": "image_url", "image_url": {"url": thumbnail}},
+                                ]
+                            )
         except Exception as exc:
             return f"Memory search failed: {exc}"
         if not candidates:
             return "No valid candidates found; no motion was sent."
-        return "\n".join(
+        summary = "\n".join(
             f"{c.candidate_id}: {c.source}, score={c.score:.3f}, observation_pose=({c.x:.2f}, {c.y:.2f}, {c.z:.2f}), frame={c.frame_id}"
             for c in candidates
         )
+        if candidate_images:
+            return {"__dimos_tool_image__": True, "text": summary, "image": candidate_images}
+        return summary
 
     def _exact_tag_metadata(self, name: str, row: dict[str, Any]) -> dict[str, Any]:
+        if name in getattr(self, "_session_tags", {}):
+            return dict(self._session_tags[name])
         position = row.get("position", {})
         metadata: dict[str, Any] = {
             "pos_x": position.get("x"),
@@ -362,37 +659,59 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 return "Error: a navigation segment is already active."
             if task.steps >= self._max_steps:
                 task.active = False
+                task.phase = "failed"
+                task.last_result = {"status": "failed", "reason": "step budget exhausted"}
+                self._record_terminal(task)
                 return f"Task {task.task_id} stopped: step budget ({self._max_steps}) exhausted."
             if time.monotonic() >= task.deadline:
                 task.active = False
+                task.phase = "failed"
+                task.last_result = {"status": "timed-out", "reason": "task deadline expired"}
+                self._record_terminal(task)
                 return f"Task {task.task_id} stopped: task deadline expired."
             odom_error = self._odom_error()
             if odom_error:
                 task.active = False
+                task.phase = "failed"
+                task.last_result = {"status": "failed", "reason": odom_error}
+                self._record_terminal(task)
                 return odom_error
             odom = self._latest_odom
             assert odom is not None
             if odom.frame_id != self._goal_frame_id:
                 task.active = False
+                task.phase = "failed"
+                task.last_result = {"status": "failed", "reason": "odometry frame mismatch"}
+                self._record_terminal(task)
                 return f"Error: odometry frame '{odom.frame_id}' does not match '{self._goal_frame_id}'."
             dx, dy = candidate.x - odom.position.x, candidate.y - odom.position.y
             distance = math.hypot(dx, dy)
             if not math.isfinite(distance):
                 task.active = False
+                task.phase = "failed"
+                task.last_result = {"status": "failed", "reason": "non-finite odometry"}
+                self._record_terminal(task)
                 return "Error: current odometry is non-finite."
-            full = distance <= self._max_segment_distance
-            ratio = min(1.0, self._max_segment_distance / distance) if distance else 1.0
+            if candidate_id in task.failed_candidates or any(
+                math.hypot(candidate.x - x, candidate.y - y) < 0.25
+                for x, y in task.failed_positions
+            ):
+                return "Error: a failed target cannot be retried unchanged."
+            # Planner owns the feasible path. Bound the executed segment by measured progress.
+            full = True
             goal = PoseStamped(
-                position=make_vector3(
-                    odom.position.x + dx * ratio, odom.position.y + dy * ratio, odom.position.z
-                ),
-                orientation=(
-                    Quaternion.from_euler(Vector3(0.0, 0.0, candidate.yaw))
-                    if full
-                    else odom.orientation
-                ),
+                position=make_vector3(candidate.x, candidate.y, odom.position.z),
+                orientation=Quaternion.from_euler(Vector3(0.0, 0.0, candidate.yaw)),
                 frame_id=self._goal_frame_id,
             )
+            task.segment_start = (odom.position.x, odom.position.y)
+            task.segment_start_sample = self._latest_odom_received_monotonic
+            task.last_motion_xy = task.segment_start
+            task.last_motion_ts = odom.ts
+            task.travelled_distance = 0.0
+            task.source = candidate.source
+            task.segment_id = uuid.uuid4().hex
+            task.phase = "navigating"
             cancel = threading.Event()
             task.cancel = cancel
             task.segment_active = True
@@ -406,10 +725,19 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             except Exception as exc:
                 task.segment_active = False
                 task.active = False
+                task.phase = "failed"
+                task.last_result = {"status": "failed", "reason": "navigation interface error"}
+                self._record_terminal(task)
                 return f"Error: failed to send navigation segment: {exc}"
             if accepted is False:
                 task.segment_active = False
                 task.active = False
+                task.phase = "failed"
+                task.last_result = {
+                    "status": "failed",
+                    "reason": "navigation interface rejected segment",
+                }
+                self._record_terminal(task)
                 return "Error: navigation interface rejected the segment."
             worker = threading.Thread(
                 target=self._wait_for_segment,
@@ -433,6 +761,15 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         saw_active = False
         result = "timed-out"
         result_time = end
+        terminal_failure = False
+        initial = self._latest_odom
+        best_distance = (
+            math.hypot(initial.position.x - goal.position.x, initial.position.y - goal.position.y)
+            if initial
+            else float("inf")
+        )
+        last_progress = started
+        travelled = 0.0
         while time.monotonic() < end:
             with self._task_lock:
                 if self._task is not task or not task.active:
@@ -453,6 +790,26 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             state = state.value if isinstance(state, NavigationState) else str(state).lower()
             if state not in (NavigationState.IDLE.value, "idle"):
                 saw_active = True
+            current = self._latest_odom
+            if current is not None and not reached:
+                start_x, start_y = task.segment_start
+                progress = math.hypot(current.position.x - start_x, current.position.y - start_y)
+                with self._task_lock:
+                    travelled = task.travelled_distance
+                distance = math.hypot(
+                    current.position.x - goal.position.x, current.position.y - goal.position.y
+                )
+                if best_distance - distance >= 0.1:
+                    best_distance, last_progress = distance, time.monotonic()
+                if travelled >= self._max_segment_distance:
+                    result, result_time = "partial", time.monotonic()
+                    break
+                if (
+                    time.monotonic() - started >= self._turn_grace_sec
+                    and time.monotonic() - last_progress >= self._no_progress_sec
+                ):
+                    result, result_time = "failed: no progress", time.monotonic()
+                    break
             if reached:
                 result_time = time.monotonic()
                 current = self._latest_odom
@@ -498,7 +855,16 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                     self._navigation_spec.cancel_goal()
                 except Exception:
                     pass
-                task.active = False
+                if result != "partial":
+                    task.failed_candidates.append(task.candidate_id or "")
+                    task.failed_positions.append((goal.position.x, goal.position.y))
+                    if result == "failed: no progress" and task.recoveries < 1:
+                        task.recoveries += 1
+                        task.phase = "recovering"
+                    else:
+                        terminal_failure = True
+            if task.phase != "recovering":
+                task.phase = "failed" if terminal_failure else "observing"
             current = self._latest_odom
             pose = "unavailable"
             if current is not None and current.frame_id == self._goal_frame_id:
@@ -506,14 +872,18 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         image = self._wait_for_post_result_image(result_time, cancel)
         if image is None:
             with self._task_lock:
-                current_task = (
-                    self._task is task
-                    and not cancel.is_set()
-                    and time.monotonic() < task.deadline
-                )
+                current_task = self._task is task and not cancel.is_set()
                 if current_task:
                     task.active = False
+                    task.phase = "failed"
                     result = f"failed: {result}; no fresh post-result camera image"
+                    task.last_result = {
+                        "segment_id": task.segment_id,
+                        "status": "failed",
+                        "reason": result,
+                    }
+                    task.attempts.append(dict(task.last_result))
+                    self._record_terminal(task)
                     message = self._result_text(task, step, result, pose, False)
                     self._send_agent_message(message, None)
                     task.segment_active = False
@@ -522,13 +892,61 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             return
         full_reached = bool(result == "arrived" and full)
         with self._task_lock:
-            current_task = (
-                self._task is task
-                and not cancel.is_set()
-                and time.monotonic() < task.deadline
-            )
+            current_task = self._task is task and not cancel.is_set()
             if current_task:
+                if terminal_failure:
+                    task.active = False
+                    task.phase = "failed"
+                if time.monotonic() >= task.deadline:
+                    task.active = False
+                    task.phase = "failed"
+                    result = "timed-out: task deadline expired"
+                elif task.steps >= self._max_steps and (
+                    result != "arrived" or (task.goal_type == "object" and task.source != "visual")
+                ):
+                    task.active = False
+                    task.phase = "failed"
+                    result = f"failed: step budget exhausted after {result}"
+                observation_id = self._freeze_observation(task, image)
+                current = self._latest_odom
+                progress = remaining = None
+                if current is not None:
+                    progress = math.hypot(
+                        current.position.x - task.segment_start[0],
+                        current.position.y - task.segment_start[1],
+                    )
+                    remaining = math.hypot(
+                        current.position.x - goal.position.x, current.position.y - goal.position.y
+                    )
+                actions = (
+                    ["select_new_target", "stop"]
+                    if task.phase == "recovering"
+                    else ["continue", "finish", "stop"] if task.active else ["report"]
+                )
+                travelled = task.travelled_distance
+                task.last_result = {
+                    "task_id": task.task_id,
+                    "segment_id": task.segment_id,
+                    "status": result,
+                    "reason": result,
+                    "start_pose": task.segment_start,
+                    "final_pose": pose,
+                    "path_progress": None,
+                    "displacement": progress,
+                    "travelled_distance": travelled,
+                    "remaining_distance": remaining,
+                    "allowed_next_actions": actions,
+                    "observation_id": observation_id,
+                }
+                task.attempts.append(dict(task.last_result))
+                if not task.active:
+                    self._record_terminal(task)
                 message = self._result_text(task, step, result, pose, full_reached)
+                message += (
+                    f" observation_id={observation_id}, segment_id={task.segment_id}, "
+                    f"start_pose={task.segment_start}, displacement={progress}, travelled_distance={travelled}, "
+                    f"path_progress=unavailable, remaining_distance={remaining}, allowed_next_actions={actions}."
+                )
                 self._send_agent_message(message, image)
                 task.segment_active = False
         if not current_task:
@@ -538,10 +956,24 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         self, result_time: float, cancel: threading.Event
     ) -> Image | None:
         deadline = time.monotonic() + self._image_timeout_sec
+        result_walltime = time.time() - (time.monotonic() - result_time)
         while time.monotonic() < deadline:
             with self._task_lock:
                 image, received = self._latest_image, self._latest_image_received_monotonic
-                if image is not None and received is not None and received > result_time:
+                task = self._task
+                previous_ts = getattr(task.observation, "ts", 0.0) if task else 0.0
+                source_ts = getattr(image, "ts", None)
+                now = time.time()
+                if (
+                    image is not None
+                    and received is not None
+                    and received > result_time
+                    and isinstance(source_ts, (int, float))
+                    and math.isfinite(source_ts)
+                    and source_ts > previous_ts
+                    and source_ts >= result_walltime - 0.1
+                    and source_ts <= now + 0.1
+                ):
                     return image
                 if cancel.is_set():
                     return None
@@ -552,12 +984,28 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         remaining_steps = max(0, self._max_steps - task.steps)
         remaining_time = max(0.0, task.deadline - time.monotonic())
         can_continue = task.active and remaining_steps > 0 and remaining_time > 0.0
-        if can_continue and not full:
+        if (
+            task.active
+            and full
+            and remaining_time > 0
+            and task.goal_type == "object"
+            and task.source != "visual"
+        ):
             next_action = (
-                "Inspect the image and choose now: if the goal is visually confirmed, call "
-                "finish_navigation_task(success=True); if the goal is not confirmed and this partial "
-                f"route is safe, call navigate_to_candidate with candidate_id={task.candidate_id}; "
-                "if unsafe, call stop_navigation or finish_navigation_task(success=False); use "
+                "This is a historical viewpoint, not the object location. Inspect this new image "
+                "and call navigate_to_visual_point if the object is visible; otherwise search "
+                "another candidate or finish unsuccessfully."
+            )
+        elif task.active and full and remaining_time > 0:
+            next_action = "Geometric arrival was reached. Call finish_navigation_task for independent completion verification, or finish unsuccessfully."
+        elif can_continue and task.phase == "recovering":
+            next_action = "Use this new image to choose a different target, or finish unsuccessfully; do not repeat the failed target."
+        elif can_continue and not full:
+            next_action = (
+                "Inspect the image and choose now: if the object is visible, choose a new "
+                "navigate_to_visual_point target; otherwise, if this partial route is safe, call "
+                f"navigate_to_candidate with candidate_id={task.candidate_id}. "
+                "If unsafe, call stop_navigation or finish_navigation_task(success=False); use "
                 "search_memory only if another candidate is needed. Do not wait for user input."
             )
         elif can_continue:
@@ -582,13 +1030,25 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             content: list[dict[str, Any]] = [{"type": "text", "text": text}]
             if image is not None:
                 content.extend(image.agent_encode())
-            self._agent_spec.add_message(HumanMessage(content=content))
+            task = self._task
+            if task is None:
+                return
+            self._agent_spec.add_message(
+                HumanMessage(
+                    content=content,
+                    additional_kwargs={
+                        "dimos_navigation_task_id": task.task_id,
+                        "dimos_navigation_segment_id": task.segment_id,
+                        "dimos_navigation_generation": task.input_generation,
+                    },
+                )
+            )
         except Exception:
             # Keep asynchronous worker failures isolated from the navigation thread.
             return
 
     @skill
-    def observe(self) -> Image | str:
+    def observe(self) -> Any:
         """Return one new camera frame, with a small per-task call limit."""
         with self._task_lock:
             task = self._task
@@ -609,18 +1069,27 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 or received <= task.started
                 or received <= (task.last_observed_image_received_monotonic or 0.0)
                 or time.monotonic() - received > self._image_timeout_sec
+                or not isinstance(getattr(image, "ts", None), (int, float))
+                or not math.isfinite(image.ts)
+                or image.ts <= getattr(task.observation, "ts", 0.0)
+                or image.ts < time.time() - self._image_timeout_sec
+                or image.ts > time.time() + 0.1
             ):
                 return "Error: no new camera image is available; do not retry."
-            task.last_observed_image_received_monotonic = received
-            return image
+            observation_id = self._freeze_observation(task, image)
+            return {
+                "__dimos_tool_image__": True,
+                "text": f"task_id={task.task_id}, observation_id={observation_id}",
+                "image": image.agent_encode(),
+            }
 
     @skill
     def finish_navigation_task(self, reason: str = "", success: bool = False) -> str:
-        """Explicitly finish the active task; success is the agent's visual judgment.
+        """Finish a task; an object requires independent verification.
 
         Args:
-            reason: Brief outcome or reason the task cannot be confirmed.
-            success: True only when the agent has visually confirmed the requested goal.
+            reason: Brief outcome.
+            success: Request independent completion verification.
         """
         with self._task_lock:
             task = self._task
@@ -628,18 +1097,118 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 return "Error: no active navigation task."
             if task.segment_active:
                 return "Error: cannot finish while a navigation segment is active."
+            if not success:
+                task.active = False
+                task.phase = "failed"
+                task.last_result = {
+                    **task.last_result,
+                    "terminal_reason": reason or "not confirmed",
+                }
+                self._record_terminal(task)
+                return f"Task {task.task_id} finished without confirmation. {reason}".strip()
+            if task.last_result.get("status") != "arrived":
+                return "Error: success requires geometric arrival at a candidate."
+            if task.goal_type == "place":
+                if task.source != "saved_location":
+                    return "Error: place completion requires arrival at an exact saved location."
+                candidate = self._candidates.get(task.candidate_id or "")
+                current = self._latest_odom
+                if (
+                    self._odom_error()
+                    or current is None
+                    or candidate is None
+                    or math.hypot(
+                        current.position.x - candidate.x, current.position.y - candidate.y
+                    )
+                    > 0.25
+                ):
+                    return "Error: fresh odometry does not confirm arrival at the saved place."
+                task.verification = "geometric_confirmed"
+                task.active = False
+                task.phase = "completed"
+                self._record_terminal(task)
+                return f"Task {task.task_id} completed; verification={task.verification}."
+            if (
+                task.observation is None
+                or task.last_result.get("observation_id") != task.observation_id
+            ):
+                return "Error: success requires the fresh post-arrival observation."
+            if task.source != "visual" or task.visual_target is None or self._odom_error():
+                return "Error: object completion requires an arrived visual observation target and fresh odometry."
+            if (
+                task.last_observed_image_received_monotonic is None
+                or time.monotonic() - task.last_observed_image_received_monotonic > 15.0
+            ):
+                return "Error: post-arrival observation is stale."
+            target_x, target_y, standoff = task.visual_target
+            current = self._latest_odom
+            if (
+                current is None
+                or abs(
+                    math.hypot(current.position.x - target_x, current.position.y - target_y)
+                    - standoff
+                )
+                > 0.35
+            ):
+                return "Error: object observation distance is outside the permitted tolerance."
+            task.phase = "verifying"
+        verdict = self._verify_object(task)
+        with self._task_lock:
+            if self._task is not task or not task.active or time.monotonic() >= task.deadline:
+                return "Error: task cancelled, replaced or expired during verification."
+            current = self._latest_odom
+            if (
+                self._odom_error()
+                or current is None
+                or abs(
+                    math.hypot(current.position.x - target_x, current.position.y - target_y)
+                    - standoff
+                )
+                > 0.35
+                or task.last_observed_image_received_monotonic is None
+                or time.monotonic() - task.last_observed_image_received_monotonic > 15.0
+            ):
+                verdict = "uncertain"
+            task.verification = verdict
             task.active = False
-            return (
-                f"Task {task.task_id} finished; agent-declared success={success}. {reason}".strip()
-            )
+            task.phase = "completed" if verdict == "confirmed" else "failed"
+            self._record_terminal(task)
+            if verdict != "confirmed":
+                return f"Task {task.task_id} not confirmed by independent image verification: {verdict}."
+            return f"Task {task.task_id} completed; verification={verdict}."
+
+    def _verify_object(self, task: _Task) -> str:
+        """Run an independent model context; never use the navigation agent's claim."""
+        try:
+            from langchain.chat_models import init_chat_model
+
+            model = init_chat_model(self._verifier_model, timeout=30, max_retries=0)
+            content = [
+                {
+                    "type": "text",
+                    "text": (
+                        "Independently inspect this image. Is the requested object clearly visible "
+                        "from this observation position? Reply with exactly one word: "
+                        "confirmed, rejected, or uncertain. Goal: " + task.query
+                    ),
+                },
+                *task.observation.agent_encode(),
+            ]
+            response = model.invoke([HumanMessage(content=content)])
+            verdict = str(response.content).strip().lower().strip(". ")
+            return verdict if verdict in {"confirmed", "rejected", "uncertain"} else "uncertain"
+        except Exception:
+            return "uncertain"
 
     @skill
     def stop_navigation(self) -> str:
         """Cancel the active bounded task and stop the current navigation segment."""
         with self._task_lock:
             task = self._task
-            if task is not None:
+            if task is not None and task.active:
                 task.active = False
+                task.phase = "cancelled"
+                task.last_result = {**task.last_result, "terminal_reason": "user cancelled"}
                 if task.cancel:
                     task.cancel.set()
                 if self._task is task and task.segment_active:
@@ -647,6 +1216,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                         self._navigation_spec.cancel_goal()
                     except Exception:
                         pass
+                self._record_terminal(task)
         return "Stopped navigation and cancelled the active task."
 
     @skill
@@ -659,6 +1229,24 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 return base
             return f"{base}; task_id={task.task_id}, steps={task.steps}/{self._max_steps}, deadline_in={max(0.0, task.deadline - time.monotonic()):.1f}s, segment_active={task.segment_active}"
 
+    def _on_odom(self, odom: PoseStamped) -> None:
+        with self._task_lock:
+            task = self._task
+            if (
+                task is not None
+                and task.active
+                and task.segment_active
+                and odom.frame_id == self._goal_frame_id
+                and odom.ts > task.last_motion_ts
+                and all(math.isfinite(v) for v in (odom.position.x, odom.position.y))
+            ):
+                xy = (odom.position.x, odom.position.y)
+                task.travelled_distance += math.hypot(
+                    xy[0] - task.last_motion_xy[0], xy[1] - task.last_motion_xy[1]
+                )
+                task.last_motion_xy, task.last_motion_ts = xy, odom.ts
+            super()._on_odom(odom)
+
     def _on_color_image(self, image: Image) -> None:
         self._latest_image = image
         self._latest_image_received_monotonic = time.monotonic()
@@ -667,6 +1255,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
     def start(self) -> None:
         self._latest_image_received_monotonic: float | None = None
         super().start()
+        self.tf.start()
         self._disposables.add(Disposable(self.human_input.subscribe(self._on_human_input)))
 
     @rpc

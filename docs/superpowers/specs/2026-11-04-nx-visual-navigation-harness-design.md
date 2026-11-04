@@ -1,8 +1,8 @@
 # NX 视觉导航 Agent 完整改造设计与执行计划
 
-日期：2026-11-04（Asia/Shanghai）  
-状态：用户已批准设计并授权开始实现；实机运动验收待现场授权。  
-基线：`feat/go2-nx-onboard-dimos` / `3a45649`。  
+日期：2026-11-04（Asia/Shanghai）
+状态：软件实现与隔离测试已完成；待实测相机标定及现场运动验收。
+基线：`feat/go2-nx-onboard-dimos` / `3a45649`。
 开发分支：`feat/nx-visual-navigation-harness`。
 
 ## 1. 目标与问题
@@ -115,3 +115,19 @@ Command Center显示任务ID、阶段、目标来源、执行段、实际结果�
 ## 9. 执行记录
 
 - 2026-11-04：已读取最新全局与项目约束；用户批准完整方案并要求落档执行。从干净`3a45649`创建功能分支与工作树；尚未修改实机。
+- 工作包A—D已实现：当前观察入口、标定视觉投影、统一A*执行、真实路程分段、有限恢复、独立核验、任务上下文与网页快照。沿用现有`unitree-go2-nx-closed-loop`蓝图，不增加第二条运动控制链。
+- 主代理审查并修复：旧图晚到冒充新观察、最终段预算未终结、地点完成时未重新检查位姿、网页Stop未取消任务，以及历史视点到达后直接宣称对象成功的问题。
+- NX隔离目录`/tmp/nx-visual-nav-test-bXVp1i`使用既有Python 3.11环境运行6个相关测试文件：**56 passed，8.50秒**。所有传感器、TF、导航器和完成核验均由测试数据/mock提供；未连接执行器。Windows缺少`dimos_lcm`，未将Windows语法检查冒充pytest通过。
+- 前端TypeScript检查与Vite构建通过；快照接口正常/不可用和Stop接线检查通过。尚未进行新版页面的真实浏览器验收。
+- 使用NX既有Qwen配置做一次合成图片的工具消息兼容性测试：`qwen3.7-flash-2026-07-15`对红色测试图返回`Red`。此结果仅证明工具消息图片可被当前模型读取，不代表真实导航已验收。
+- 终态任务记录按场景哈希和唯一会话保存JSONL，含目标、执行尝试、结果和核验；默认保存在所选场景记忆目录的`navigation_tasks/`，无场景时为`~/.local/state/dimos/navigation_tasks/`。可用`DIMOS_NX_NAVIGATION_LOG_DIR`指定根目录，不写入图片base64或凭据。
+- 当前没有可确认适用于Go2内置前置相机的实测K/D与安装外参。示例`dimos/navigation/nx_visual_calibration.example.json`保持`verified=false`，不能用于真实目标定位；`navh_rgbd__camera.yaml`是另一套RealSense启动配置，不能替代本相机标定。
+- 本次只在NX的`/tmp`隔离目录测试，未覆盖部署checkout、未重启DimOS/网关、未操作运动门、未下发真实运动，也未push GitHub。此前“持续转向但几乎不前进”的底层原因仍待真实执行遥测验证。
+
+## 10. 启动准备与下一步验收
+
+启动入口仍为`scripts/start_nx_closed_loop.sh`；`--help`列出视觉参数。完成实测标定后，将JSON保存在NX持久配置目录，并在启动前export `DIMOS_NX_VISUAL_CALIBRATION`；观察距离由`DIMOS_NX_VISUAL_STANDOFF_M`配置（默认1.0米），几何可达性检查使用`DIMOS_NX_VISUAL_FOOTPRINT_RADIUS_M`（默认0.35米）。其余模型、通信、速度、gate和场景配置沿用原入口。
+
+先使用`scripts/demo_nx_visual_projection.py CALIB.json IMAGE.jpg CLOUD.npy ODOM_FROM_BASE.npy OUTPUT.png`检查静态投影。输入点云为odom坐标Nx3数组，位姿为图像时间戳对应的4x4 odom-from-base矩阵；确认投影与物体轮廓吻合后，才进入用户在场的运动测试。不能只把示例的verified改成true绕过标定。
+
+现场依次验收：可见冰箱不触发CLIP强制检索；历史对象先到观察点、再用新图定位；home地点准确到达；无进展有限恢复；Stop立即取消；独立核验不确定时不报成功。重点采集实际cmd_vel、gate、里程计与规划结果，以确认此前只转向的问题是否仍存在。

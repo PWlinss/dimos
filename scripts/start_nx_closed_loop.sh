@@ -13,6 +13,26 @@ GATE_ENV_FILE="${HOME}/.config/dimos/nx-gate.env"
 CLI="${DIMOS_VENV}/bin/python"
 
 case "${ACTION}" in
+  -h|--help)
+    cat <<'EOF'
+Usage: start_nx_closed_loop.sh [start|status|stop|logs]
+
+Visual navigation environment (export before starting):
+  DIMOS_NX_VISUAL_CALIBRATION       Path to verified camera calibration JSON.
+  DIMOS_NX_VISUAL_FOOTPRINT_RADIUS_M  Collision clearance radius in metres (default 0.35).
+  DIMOS_NX_VISUAL_STANDOFF_M       Distance from target surface in metres (default 1.0).
+
+Without verified calibration, visual movement is refused. The example calibration
+in dimos/navigation/nx_visual_calibration.example.json is unverified and contains
+no hardware measurements. These settings do not require an additional secret.
+
+Offline projection preview from existing files (no robot connection):
+  python scripts/demo_nx_visual_projection.py CALIB.json IMAGE.jpg CLOUD.npy ODOM_FROM_BASE.npy OUTPUT.png
+The cloud is an odom-frame Nx3 array and the pose is the 4x4 odom-from-base
+transform at the image timestamp. Preview requires verified measured calibration.
+EOF
+    exit 0
+    ;;
   start|status|stop|logs) ;;
   *) echo "Usage: $0 [start|status|stop|logs]" >&2; exit 2 ;;
 esac

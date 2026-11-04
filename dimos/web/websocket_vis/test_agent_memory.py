@@ -436,3 +436,20 @@ def _run(coro):
     import asyncio
 
     return asyncio.run(coro)
+
+
+def test_navigation_snapshot_returns_task_and_handles_unavailable_rpc() -> None:
+    snapshot = {"task_id": "task-1", "phase": "navigating", "segment_id": "segment-1"}
+    fake = SimpleNamespace(read_navigation_snapshot=lambda: snapshot)
+    assert _run(NXAgentMemoryWebModule._on_navigation_snapshot(fake, "sid")) == {
+        "ok": True, "data": snapshot,
+    }
+
+    def unavailable():  # type: ignore[no-untyped-def]
+        raise RuntimeError("RPC unavailable")
+
+    fake.read_navigation_snapshot = unavailable
+    assert _run(NXAgentMemoryWebModule._on_navigation_snapshot(fake, "sid")) == {
+        "ok": True, "data": None,
+    }
+    assert NXAgentMemoryWebModule.read_navigation_snapshot(fake) is None

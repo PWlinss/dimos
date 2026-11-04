@@ -54,6 +54,8 @@ def test_closed_loop_exposes_only_task_tools_and_prompt_describes_feedback() -> 
         if getattr(getattr(atom.module, name), "__skill__", False)
     }
     assert skills == {
+        "start_navigation_task",
+        "navigate_to_visual_point",
         "navigate_with_text",
         "search_memory",
         "navigate_to_candidate",
@@ -65,11 +67,9 @@ def test_closed_loop_exposes_only_task_tools_and_prompt_describes_feedback() -> 
     }
     prompt = next(atom for atom in atoms if atom.module is Agent).kwargs["system_prompt"]
     assert all(name in prompt for name in skills)
-    assert "WAIT" in prompt and "NEW camera image" in prompt
-    assert "continue autonomously" in prompt and "same candidate_id" in prompt
-    assert "If the image confirms the goal, call" in prompt
-    assert 'Never ask the user to say "continue"' in prompt
-    assert "Never silently restart" in prompt
+    assert "observation_id" in prompt and "asynchronous segment result" in prompt
+    assert "independent verification" in prompt
+    assert "never silently restart" in prompt
 
 
 def test_all_typed_module_refs_resolve_to_one_active_implementation() -> None:

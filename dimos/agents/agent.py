@@ -44,6 +44,7 @@ class AgentConfig(ModuleConfig):
     model: str = "gpt-4o"
     model_kwargs: dict[str, Any] = field(default_factory=dict)
     model_fixture: str | None = None
+    reset_history_on_human_input: bool = False
 
 
 class Agent(Module[AgentConfig]):
@@ -64,6 +65,7 @@ class Agent(Module[AgentConfig]):
         self._lock = RLock()
         self._state_graph = None
         self._message_queue = Queue()
+        self._input_generation = 0
         self._history = []
         self._thread = Thread(
             target=self._thread_loop,
@@ -77,7 +79,11 @@ class Agent(Module[AgentConfig]):
         super().start()
 
         def _on_human_input(string: str) -> None:
-            self._message_queue.put(HumanMessage(content=string))
+            if string.strip():
+                self._input_generation += 1
+            self._message_queue.put(
+                HumanMessage(content=string, additional_kwargs={"dimos_user_input": True})
+            )
 
         self._disposables.add(Disposable(self.human_input.subscribe(_on_human_input)))
 
@@ -143,7 +149,16 @@ class Agent(Module[AgentConfig]):
     def _process_message(
         self, state_graph: CompiledStateGraph[Any, Any, Any, Any], message: BaseMessage
     ) -> None:
+        generation = message.additional_kwargs.get("dimos_navigation_generation")
+        if generation is not None and generation != self._input_generation:
+            if self._message_queue.empty():
+                self.agent_idle.publish(True)
+            return
         self.agent_idle.publish(False)
+        if self.config.reset_history_on_human_input and message.additional_kwargs.get(
+            "dimos_user_input"
+        ):
+            self._history.clear()
         self._history.append(message)
         pretty_print_langchain_message(message)
         self.agent.publish(message)
@@ -155,6 +170,26 @@ class Agent(Module[AgentConfig]):
                     pretty_print_langchain_message(msg)
                     self.agent.publish(msg)
 
+        if self.config.reset_history_on_human_input:
+            # Keep text facts but bound retained image payloads to the two newest.
+            images_seen = 0
+            for index in range(len(self._history) - 1, -1, -1):
+                msg = self._history[index]
+                if not isinstance(msg.content, list):
+                    continue
+                content = []
+                for block in reversed(msg.content):
+                    is_image = isinstance(block, dict) and block.get("type") in (
+                        "image",
+                        "image_url",
+                    )
+                    if is_image:
+                        images_seen += 1
+                    if not is_image or images_seen <= 2:
+                        content.append(block)
+                self._history[index] = msg.model_copy(
+                    update={"content": list(reversed(content)) or "[image omitted]"}
+                )
         if self._message_queue.empty():
             self.agent_idle.publish(True)
 
@@ -183,6 +218,9 @@ def _skill_to_tool(agent: Agent, skill: SkillInfo, rpc: RPCSpec) -> StructuredTo
 
         if result is None:
             return "It has started. You will be updated later."
+
+        if isinstance(result, dict) and result.get("__dimos_tool_image__") is True:
+            return [{"type": "text", "text": result["text"]}, *result["image"]]
 
         if hasattr(result, "agent_encode"):
             uuid_ = str(uuid.uuid4())

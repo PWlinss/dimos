@@ -1,0 +1,118 @@
+# Copyright 2026 Dimensional Inc.
+# Licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
+"""Offline tests for the runtime geometry bridge and the real A* implementation."""
+import json
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from dimos.core.module import ModuleBase
+from dimos.msgs.geometry_msgs import Pose, Transform, Vector3
+from dimos.msgs.nav_msgs import OccupancyGrid
+from dimos.navigation.nx_visual_goal_module import NxVisualGoalModule
+
+
+NOW = 1000.0
+POINTS = np.array([[2.0, 0.0, 0.0], [2.01, 0.01, 0.0], [1.99, -0.01, 0.0]])
+
+
+class FakeTF:
+    def __init__(self):
+        self.image_tf = Transform(frame_id="odom", child_frame_id="base_link", ts=NOW)
+        self.current_tf = Transform(frame_id="odom", child_frame_id="base_link", ts=NOW)
+        self.requests = []
+
+    def get(self, parent, child, timestamp=None, tolerance=None):
+        self.requests.append((parent, child, timestamp, tolerance))
+        return self.current_tf if timestamp is None else self.image_tf
+
+
+@pytest.fixture
+def module_and_pose(monkeypatch, tmp_path):
+    # The real module methods are exercised without starting RPC, TF, or streams.
+    monkeypatch.setattr(ModuleBase, "__init__", lambda self: None)
+    monkeypatch.setattr("dimos.navigation.nx_visual_goal_module.time.time", lambda: NOW)
+    monkeypatch.delenv("DIMOS_NX_VISUAL_FOOTPRINT_RADIUS_M", raising=False)
+    monkeypatch.delenv("DIMOS_NX_VISUAL_STANDOFF_M", raising=False)
+    calibration = {
+        "verified": True,
+        "model": "pinhole",
+        "width": 100,
+        "height": 100,
+        "K": [[100, 0, 49.5], [0, 100, 49.5], [0, 0, 1]],
+        "D": [],
+        "base_from_optical": [[0, 0, 1, 0], [-1, 0, 0, 0], [0, -1, 0, 0], [0, 0, 0, 1]],
+        "ground_z_base": -0.3,
+    }
+    path = tmp_path / "calibration.json"
+    path.write_text(json.dumps(calibration), encoding="utf-8")
+    monkeypatch.setenv("DIMOS_NX_VISUAL_CALIBRATION", str(path))
+    module = NxVisualGoalModule()
+    module._tf = FakeTF()
+    module._on_map(SimpleNamespace(frame_id="odom", ts=NOW, as_numpy=lambda: (POINTS, None)))
+    module._on_costmap(
+        OccupancyGrid(
+            grid=np.zeros((80, 80), dtype=np.int8),
+            resolution=0.1,
+            origin=Pose(-2, -2, 0),
+            frame_id="odom",
+            ts=NOW,
+        )
+    )
+    pose = {"x": 0.0, "y": 0.0, "z": 0.0, "yaw": 0.0, "frame_id": "odom", "ts": NOW}
+    return module, pose, calibration, path
+
+
+def locate(module, pose):
+    return module.locate_visual_goal("observation-1", 0.5, 0.5, NOW, 100, 100, pose)
+
+
+def test_verified_geometry_and_astar_path(module_and_pose):
+    module, pose, _, _ = module_and_pose
+    result = locate(module, pose)
+    assert result["ok"]
+    assert result["x"] == pytest.approx(1.0, abs=0.03)
+    assert result["y"] == pytest.approx(0.0, abs=0.03)
+    assert result["frame_id"] == "odom"
+    assert module._tf.requests[0] == ("odom", "base_link", NOW, 0.1)
+
+
+def test_unverified_calibration_rejected(module_and_pose):
+    module, pose, calibration, path = module_and_pose
+    calibration["verified"] = False
+    path.write_text(json.dumps(calibration), encoding="utf-8")
+    assert locate(module, pose)["reason"] == "calibration_unverified"
+
+
+def test_stale_tf_and_map_rejected(module_and_pose):
+    module, pose, _, _ = module_and_pose
+    module._tf.image_tf.ts = NOW - 0.11
+    assert locate(module, pose)["reason"] == "image_time_tf_unavailable"
+    module._tf.image_tf.ts = NOW
+    module._map.ts = NOW - 3.1
+    assert locate(module, pose)["reason"] == "map_stale"
+    module._map.ts = NOW
+    module._costmap.ts = NOW - 3.1
+    assert locate(module, pose)["reason"] == "map_stale"
+
+
+def test_changed_pose_rejected(module_and_pose):
+    module, pose, _, _ = module_and_pose
+    module._tf.current_tf.translation = Vector3(0.11, 0, 0)
+    assert locate(module, pose)["reason"] == "observation_pose_changed"
+
+
+def test_blocked_goal_and_disconnected_path(module_and_pose):
+    module, pose, _, _ = module_and_pose
+    module._costmap.grid[20, 30] = 100  # target observation point (1, 0)
+    assert locate(module, pose)["reason"] == "observation_pose_not_free"
+    module._costmap.grid[:] = 0
+    module._costmap.grid[:, 25] = -1  # unknown wall x=0.5 separates free start and goal
+    assert locate(module, pose)["reason"] == "observation_pose_unreachable"
+
+
+def test_floor_only_has_explicit_failure(module_and_pose):
+    module, pose, _, _ = module_and_pose
+    module._map.as_numpy = lambda: (np.array([[2, 0, -0.3]] * 3), None)
+    assert locate(module, pose)["reason"] == "no_target_surface"

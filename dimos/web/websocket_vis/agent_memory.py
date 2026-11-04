@@ -166,6 +166,7 @@ class NXAgentMemoryWebModule(WebsocketVisModule):
 
         self.sio.handlers["/"]["connect"] = connect
         self.sio.on("agent_send", self._on_agent_send)
+        self.sio.on("navigation_snapshot", self._on_navigation_snapshot)
         self.sio.on("memory_snapshot", self._on_memory_snapshot)
         self.sio.on("memory_search", self._on_memory_search)
         self.sio.on("gate_status", self._on_gate_status)
@@ -175,6 +176,7 @@ class NXAgentMemoryWebModule(WebsocketVisModule):
 
     def _connection_state(self) -> dict[str, Any]:
         return {
+            "navigation_task_supported": getattr(type(self), "read_navigation_snapshot", NXAgentMemoryWebModule.read_navigation_snapshot) is not NXAgentMemoryWebModule.read_navigation_snapshot,
             "agent_available": self._agent_available(),
             "agent_idle": self._agent_idle,
             "agent_messages": list(self._chat_messages),
@@ -209,6 +211,17 @@ class NXAgentMemoryWebModule(WebsocketVisModule):
             self._emit("agent_idle", True)
             return {"ok": False, "error": f"agent input publish failed: {exc}"}
         return {"ok": True}
+
+    def read_navigation_snapshot(self) -> dict[str, Any] | None:
+        """Return the navigation task snapshot when a navigator is connected."""
+        return None
+
+    async def _on_navigation_snapshot(self, _sid: str, _payload: Any = None) -> dict[str, Any]:
+        try:
+            snapshot = await asyncio.to_thread(self.read_navigation_snapshot)
+        except Exception:
+            snapshot = None
+        return {"ok": True, "data": snapshot}
 
     async def _on_memory_snapshot(self, _sid: str, _payload: Any = None) -> dict[str, Any]:
         return await self._memory_call(lambda: self._memory.get_visualization_snapshot())

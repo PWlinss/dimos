@@ -1,0 +1,187 @@
+# Copyright 2026 Dimensional Inc.
+# Licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
+"""Runtime bridge for calibrated visual geometry; never issues motion commands."""
+from __future__ import annotations
+
+import math
+import os
+import time
+
+import cv2
+import numpy as np
+from reactivex.disposable import Disposable
+
+from dimos.core.core import rpc
+from dimos.core.module import Module
+from dimos.core.stream import In
+from dimos.msgs.nav_msgs import OccupancyGrid
+from dimos.msgs.sensor_msgs.PointCloud2 import PointCloud2
+from dimos.navigation.nx_visual_goal import CameraCalibration, VisualGoalError, resolve_visual_goal
+from dimos.navigation.replanning_a_star.min_cost_astar import min_cost_astar
+
+
+class NxVisualGoalModule(Module):
+    global_map: In[PointCloud2]
+    global_costmap: In[OccupancyGrid]
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._map: PointCloud2 | None = None
+        self._costmap: OccupancyGrid | None = None
+
+    @rpc
+    def start(self) -> None:
+        super().start()
+        self.tf.start()
+        self._disposables.add(Disposable(self.global_map.subscribe(self._on_map)))
+        self._disposables.add(Disposable(self.global_costmap.subscribe(self._on_costmap)))
+
+    def _on_map(self, value: PointCloud2) -> None:
+        self._map = value
+
+    def _on_costmap(self, value: OccupancyGrid) -> None:
+        self._costmap = value
+
+    @rpc
+    def locate_visual_goal(
+        self,
+        observation_id: str,
+        u: float,
+        v: float,
+        image_ts: float,
+        image_width: int,
+        image_height: int,
+        capture_pose: dict,
+    ) -> dict:
+        def fail(reason: str) -> dict:
+            return {"ok": False, "reason": reason}
+
+        path = os.environ.get("DIMOS_NX_VISUAL_CALIBRATION", "")
+        if not path:
+            return fail("calibration_missing")
+        try:
+            calibration = CameraCalibration.load(path)
+            calibration.validate((image_width, image_height))
+        except (ValueError, TypeError, OSError, KeyError) as exc:
+            return fail(str(exc) if isinstance(exc, VisualGoalError) else "calibration_invalid")
+        now = time.time()
+        if (
+            not observation_id
+            or not math.isfinite(image_ts)
+            or image_ts <= 0
+            or not 0 <= now - image_ts <= 15.0
+        ):
+            return fail("observation_stale")
+        cloud, costmap = self._map, self._costmap
+        if cloud is None or costmap is None:
+            return fail("map_unavailable")
+        if cloud.frame_id != "odom" or costmap.frame_id != "odom":
+            return fail("map_frame_mismatch")
+        if not 0 <= now - cloud.ts <= 3.0 or not 0 <= now - costmap.ts <= 3.0:
+            return fail("map_stale")
+        tf = self.tf.get("odom", "base_link", image_ts, 0.1)
+        current = self.tf.get("odom", "base_link")
+        if (
+            tf is None
+            or abs(tf.ts - image_ts) > 0.1
+            or current is None
+            or not 0 <= now - current.ts <= 0.5
+        ):
+            return fail("image_time_tf_unavailable")
+        try:
+            mat = tf.to_matrix()
+            yaw = tf.rotation.to_euler().z
+            if (
+                capture_pose.get("frame_id") != "odom"
+                or abs(float(capture_pose["ts"]) - image_ts) > 0.1
+                or np.linalg.norm(
+                    mat[:3, 3]
+                    - np.array(
+                        [capture_pose["x"], capture_pose["y"], capture_pose["z"]], dtype=float
+                    )
+                )
+                > 0.05
+                or abs(
+                    math.atan2(
+                        math.sin(yaw - float(capture_pose["yaw"])),
+                        math.cos(yaw - float(capture_pose["yaw"])),
+                    )
+                )
+                > 0.1
+            ):
+                return fail("capture_pose_mismatch")
+            current_mat = current.to_matrix()
+            dyaw = current.rotation.to_euler().z - yaw
+            if (
+                np.linalg.norm(current_mat[:3, 3] - mat[:3, 3]) > 0.1
+                or abs(math.atan2(math.sin(dyaw), math.cos(dyaw))) > 0.15
+            ):
+                return fail("observation_pose_changed")
+            if costmap.resolution <= 0 or costmap.grid.ndim != 2 or not costmap.grid.size:
+                return fail("invalid_costmap")
+            orientation = costmap.origin.orientation
+            if not np.allclose(
+                [orientation.x, orientation.y, orientation.z, abs(orientation.w)],
+                [0, 0, 0, 1],
+                atol=1e-4,
+            ):
+                return fail("rotated_costmap_unsupported")
+            radius = float(os.environ.get("DIMOS_NX_VISUAL_FOOTPRINT_RADIUS_M", "0.35"))
+            standoff = float(os.environ.get("DIMOS_NX_VISUAL_STANDOFF_M", "1.0"))
+            if not math.isfinite(radius) or radius <= 0:
+                return fail("invalid_footprint_radius")
+            cells = math.ceil(radius / costmap.resolution)
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * cells + 1, 2 * cells + 1))
+            # Conservative free-space policy: nonzero costs and unknown are blocked.
+            # This threshold may be tuned only after validating the deployed costmap semantics;
+            # unknown must remain blocked. Footprint and standoff are independently configurable.
+            blocked = (costmap.grid != 0).astype(np.uint8)
+            # Outside the map is unknown, including near the boundary.
+            inflated = cv2.dilate(blocked, kernel, borderType=cv2.BORDER_CONSTANT, borderValue=1)
+            safe = OccupancyGrid(
+                grid=np.where(inflated, 100, 0).astype(np.int8),
+                resolution=costmap.resolution,
+                origin=costmap.origin,
+                frame_id="odom",
+                ts=costmap.ts,
+            )
+
+            def is_free(x: float, y: float) -> bool:
+                gx = math.floor((x - safe.origin.position.x) / safe.resolution)
+                gy = math.floor((y - safe.origin.position.y) / safe.resolution)
+                return 0 <= gx < safe.width and 0 <= gy < safe.height and safe.grid[gy, gx] == 0
+
+            start = (float(mat[0, 3]), float(mat[1, 3]))
+
+            def reachable(x: float, y: float) -> bool:
+                return bool(is_free(*start) and min_cost_astar(safe, (x, y), start, use_cpp=False))
+
+            points, _ = cloud.as_numpy()
+            goal = resolve_visual_goal(
+                (u, v),
+                (image_width, image_height),
+                calibration,
+                mat,
+                points,
+                is_free,
+                reachable,
+                standoff=standoff,
+            )
+        except (VisualGoalError, ValueError, TypeError, KeyError) as exc:
+            return fail(str(exc) if isinstance(exc, VisualGoalError) else "geometry_input_invalid")
+        x, y, goal_yaw = goal.observation_pose
+        return {
+            "ok": True,
+            "reason": "",
+            "x": x,
+            "y": y,
+            "z": float(mat[2, 3]),
+            "yaw": goal_yaw,
+            "frame_id": "odom",
+            "target_distance": goal.target_distance,
+            "target_odom": goal.target_odom,
+            "standoff": standoff,
+        }
+
+
+nx_visual_goal = NxVisualGoalModule.blueprint

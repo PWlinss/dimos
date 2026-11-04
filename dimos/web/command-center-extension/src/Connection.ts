@@ -14,6 +14,7 @@ import {
   MemorySnapshot,
   MotionGateReply,
   MotionGateStatus,
+  NavigationSnapshot,
   Path,
   TwistCommand,
   Vector,
@@ -68,6 +69,7 @@ export default class Connection {
         gpsLocation: LatLon;
         gpsTravelGoalPoints: LatLon[];
         path: Path;
+        navigationTaskSupported: boolean;
         agentAvailable: boolean;
         memoryAvailable: boolean;
         agentIdle: boolean | null;
@@ -89,6 +91,7 @@ export default class Connection {
       if (data.path != undefined) {
         state.path = Path.decode(data.path);
       }
+      state.navigationTaskSupported = data.navigation_task_supported ?? false;
       if (data.agent_available != undefined) state.agentAvailable = data.agent_available;
       if (data.memory_available != undefined) state.memoryAvailable = data.memory_available;
       if (data.agent_idle !== undefined) state.agentIdle = data.agent_idle;
@@ -178,6 +181,10 @@ export default class Connection {
 
   sendAgentMessage(text: string): Promise<void> {
     return this.request("agent_send", { text });
+  }
+
+  fetchNavigationSnapshot(): Promise<NavigationSnapshot | null> {
+    return this.request("navigation_snapshot", {});
   }
 
   fetchMemory(): Promise<MemorySnapshot> {
