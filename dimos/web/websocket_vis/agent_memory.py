@@ -19,6 +19,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 import json
 import logging
+import os
 import socket
 import time
 from typing import Any, Literal, Protocol, TypedDict
@@ -125,11 +126,16 @@ class NXAgentMemoryWebModule(WebsocketVisModule):
     def _on_color_image(self, image: Image) -> None:
         now = time.monotonic()
         with self.state_lock:
-            if now - self._last_camera_emit < 0.2:
+            if now - self._last_camera_emit < float(os.environ.get("DIMOS_NX_WEB_CAMERA_INTERVAL", "0.2")):
                 return
             self._last_camera_emit = now
+            encoded = image.to_base64(
+                quality=70,
+                max_width=int(os.environ.get("DIMOS_NX_WEB_CAMERA_WIDTH", "960")),
+                max_height=int(os.environ.get("DIMOS_NX_WEB_CAMERA_HEIGHT", "540")),
+            )
             frame = {
-                "src": f"data:image/jpeg;base64,{image.to_base64(quality=70, max_width=960, max_height=540)}",
+                "src": f"data:image/jpeg;base64,{encoded}",
                 "ts": image.ts,
             }
             self.vis_state["camera_frame"] = frame

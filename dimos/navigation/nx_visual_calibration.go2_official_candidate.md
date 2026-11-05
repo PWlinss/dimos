@@ -7,3 +7,5 @@ The base-to-camera translation (0.3, 0, 0) and camera-to-optical quaternion (-0.
 Capture once with `python scripts/demo_nx_visual_capture.py OUTPUT_DIR --capture-seconds 10` and render with `python scripts/demo_nx_visual_projection.py dimos/navigation/nx_visual_calibration.go2_official_candidate.json OUTPUT_DIR/image.png OUTPUT_DIR/cloud.npy OUTPUT_DIR/odom_from_base.npy OUTPUT_DIR/overlay.png --candidate-preview`. The image-time TF and accumulated odom-frame map have separate timestamps recorded in metadata.json; this is a stationary visual diagnostic, not proof of synchronized moving geometry or measured calibration.
 
 On 2026-11-05, a read-only NX multicast GStreamer probe reported upstream H.264 caps 1280x720 at 30 fps. The deployed bridge scales to 640x360 and limits output to 5 fps; it timestamps JPEG publication rather than exposure.
+
+The 1280x720 candidate `nx_visual_calibration.go2_official_720p_candidate.json` uses the original K without scaling; the 640x360 candidate remains available for the prior stream. Both remain unverified.

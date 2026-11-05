@@ -256,7 +256,7 @@ EOF
 
   if command -v gst-inspect-1.0 >/dev/null 2>&1; then
     local element
-    for element in udpsrc rtph264depay h264parse avdec_h264 videoconvert videoscale jpegenc appsink; do
+    for element in udpsrc rtph264depay h264parse avdec_h264 videorate videoconvert videoscale jpegenc appsink; do
       if ! LD_PRELOAD="${preload}" gst-inspect-1.0 "${element}" >/dev/null 2>&1; then
         echo "[FAIL] Go2 camera source missing GStreamer element: ${element}" >&2
         return 1

@@ -56,7 +56,6 @@ class Go2CameraImageSource(Node):
         self.publisher = self.create_publisher(CompressedImage, self.image_topic, qos)
         self.frame_count = 0
         self.last_report_time = time.time()
-        self.last_publish_time = 0.0
 
         Gst.init(None)
         self.pipeline = None
@@ -64,13 +63,15 @@ class Go2CameraImageSource(Node):
         self._init_gstreamer()
 
     def _init_gstreamer(self) -> None:
+        rate = (f"videorate drop-only=true ! video/x-raw,framerate={self.target_fps}/1 ! "
+                if self.target_fps > 0 else "")
         pipeline = (
             f"udpsrc address={self.udp_address} port={self.udp_port} "
             f"multicast-iface={self.interface} ! "
             "queue ! "
             "application/x-rtp,media=video,encoding-name=H264,payload=96,clock-rate=90000 ! "
             "rtph264depay ! h264parse ! avdec_h264 ! "
-            "videoconvert ! videoscale ! "
+            f"{rate}videoconvert ! videoscale ! "
             f"video/x-raw,width={self.width},height={self.height} ! "
             f"jpegenc quality={self.jpeg_quality} ! "
             "appsink name=sink emit-signals=True drop=True sync=false"
@@ -101,16 +102,12 @@ class Go2CameraImageSource(Node):
 
         try:
             now = time.time()
-            if self.target_fps > 0 and now - self.last_publish_time < 1.0 / self.target_fps:
-                return Gst.FlowReturn.OK
-
             msg = CompressedImage()
             msg.header.stamp = self.get_clock().now().to_msg()
             msg.header.frame_id = self.frame_id
             msg.format = "jpeg"
             msg.data = bytes(map_info.data)
             self.publisher.publish(msg)
-            self.last_publish_time = now
 
             self.frame_count += 1
             if now - self.last_report_time >= 5.0:
