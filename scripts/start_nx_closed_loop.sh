@@ -21,6 +21,8 @@ Visual navigation environment (export before starting):
   DIMOS_NX_VISUAL_CALIBRATION       Path to calibration JSON (default: unverified Go2 candidate).
   DIMOS_NX_VISUAL_FOOTPRINT_RADIUS_M  Collision clearance radius in metres (default 0.35).
   DIMOS_NX_VISUAL_STANDOFF_M       Distance from target surface in metres (default 1.0).
+  DIMOS_NX_MAP_PUBLISH_INTERVAL   Global map publication interval in seconds (default 0.5).
+  DIMOS_NX_WEB_MAP_INTERVAL       Web costmap update interval in seconds (default 0.5).
   DIMOS_NX_WEB_CAMERA_INTERVAL    Minimum web frame interval in seconds (default 0.16).
   DIMOS_NX_WEB_CAMERA_WIDTH       Maximum web frame width (default 1280).
   DIMOS_NX_WEB_CAMERA_HEIGHT      Maximum web frame height (default 720).
@@ -59,6 +61,8 @@ export DIMOS_NX_LIDAR_TOPIC=/dimos/registered_scan DIMOS_NX_ODOM_TOPIC=/dimos/od
 export DIMOS_NX_WORLD_FRAME_ID="${DIMOS_NX_WORLD_FRAME_ID:-odom}"
 export DIMOS_NX_COLOR_IMAGE_TOPIC=/dimos/color_image
 # Leave scheduling margin for the 5 fps source.
+export DIMOS_NX_MAP_PUBLISH_INTERVAL="${DIMOS_NX_MAP_PUBLISH_INTERVAL:-0.5}"
+export DIMOS_NX_WEB_MAP_INTERVAL="${DIMOS_NX_WEB_MAP_INTERVAL:-0.5}"
 export DIMOS_NX_WEB_CAMERA_INTERVAL="${DIMOS_NX_WEB_CAMERA_INTERVAL:-0.16}"
 export DIMOS_NX_WEB_CAMERA_WIDTH="${DIMOS_NX_WEB_CAMERA_WIDTH:-1280}" DIMOS_NX_WEB_CAMERA_HEIGHT="${DIMOS_NX_WEB_CAMERA_HEIGHT:-720}"
 export DIMOS_NX_VISUAL_CALIBRATION="${DIMOS_NX_VISUAL_CALIBRATION:-${DIMOS_WORKTREE}/dimos/navigation/nx_visual_calibration.go2_official_candidate.json}"

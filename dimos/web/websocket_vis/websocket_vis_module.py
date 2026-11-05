@@ -22,6 +22,7 @@ The frontend is served from a separate HTML file.
 """
 
 import asyncio
+import os
 from pathlib import Path as FilePath
 import threading
 import time
@@ -31,6 +32,7 @@ import webbrowser
 from dimos_lcm.std_msgs import Bool  # type: ignore[import-untyped]
 from reactivex.disposable import Disposable
 import socketio  # type: ignore[import-untyped]
+import numpy as np
 from starlette.applications import Starlette
 from starlette.responses import FileResponse, RedirectResponse, Response
 from starlette.routing import Mount, Route
@@ -123,7 +125,12 @@ class WebsocketVisModule(Module):
 
         self.vis_state = {}  # type: ignore[var-annotated]
         self.state_lock = threading.Lock()
+        self._costmap_lock = threading.Lock()
         self.costmap_encoder = OptimizedCostmapEncoder(chunk_size=64)
+        self._costmap_interval = float(os.getenv("DIMOS_NX_WEB_MAP_INTERVAL", "0"))
+        self._last_costmap_at = 0.0
+        self._last_costmap_key = None
+        self._last_costmap_grid = None
 
         # Track GPS goal points for visualization
         self.gps_goal_points: list[dict[str, float]] = []
@@ -281,7 +288,7 @@ class WebsocketVisModule(Module):
                 current_state["gps_travel_goal_points"] = self.gps_goal_points
 
             # Force full costmap update on new connection
-            self.costmap_encoder.last_full_grid = None
+            await asyncio.to_thread(self._reset_costmap_encoder)
 
             await self.sio.emit("full_state", current_state, room=sid)  # type: ignore[union-attr]
             logger.info(
@@ -386,9 +393,26 @@ class WebsocketVisModule(Module):
         self.vis_state["path"] = path_data
         self._emit("path", path_data)
 
+    def _reset_costmap_encoder(self) -> None:
+        with self._costmap_lock:
+            self.costmap_encoder.last_full_grid = None
+
     def _on_global_costmap(self, msg: OccupancyGrid) -> None:
-        costmap_data = self._process_costmap(msg)
-        self.vis_state["costmap"] = costmap_data
+        now = time.monotonic()
+        with self._costmap_lock:
+            force_full = self.costmap_encoder.last_full_grid is None
+            if not force_full and now - self._last_costmap_at < self._costmap_interval:
+                return
+            key = (msg.resolution, msg.origin.position.x, msg.origin.position.y)
+            if (self._costmap_interval > 0 and not force_full and key == self._last_costmap_key
+                and np.array_equal(msg.grid, self._last_costmap_grid)):
+                return
+            costmap_data = self._process_costmap(msg)
+            with self.state_lock:
+                self.vis_state["costmap"] = costmap_data
+            self._last_costmap_at = now
+            self._last_costmap_key = key
+            self._last_costmap_grid = msg.grid.copy() if self._costmap_interval > 0 else None
         self._emit("costmap", costmap_data)
 
     def _process_costmap(self, costmap: OccupancyGrid) -> dict[str, Any]:

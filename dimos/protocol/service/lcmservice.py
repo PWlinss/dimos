@@ -50,6 +50,7 @@ class LCMConfig:
     ttl: int = 0
     url: str | None = None
     lcm: lcm.LCM | None = None
+    queue_capacity: int = 10000
 
     def __post_init__(self) -> None:
         if self.url is None:

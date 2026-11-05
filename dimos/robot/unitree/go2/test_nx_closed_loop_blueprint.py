@@ -15,11 +15,15 @@
 """Static wiring checks; never build modules or connect to the robot."""
 
 import asyncio
+import pickle
 
 from dimos.agents.agent import Agent
 from dimos.agents.skills.navigation import NavigationSkillContainer
 from dimos.agents.skills.nx_closed_loop import NXClosedLoopNavigationSkillContainer
+from dimos.core.transport import LCMTransport
 from dimos.mapping.odom_tf_relay import OdomTFRelay
+from dimos.msgs.nav_msgs import OccupancyGrid
+from dimos.msgs.sensor_msgs import Image, PointCloud2
 from dimos.navigation.frontier_exploration import WavefrontFrontierExplorer
 from dimos.perception.spatial_perception import SpatialMemory
 from dimos.robot.unitree.go2.blueprints.agentic.unitree_go2_nx_closed_loop import (
@@ -102,3 +106,12 @@ def test_web_stop_button_cancels_task_without_agent_or_ros() -> None:
     web._create_server()
     asyncio.run(web.sio.handlers["/"]["stop_explore"]("test-client"))
     assert navigation.calls == 1
+
+
+def test_nx_snapshot_transports_keep_latest_queue_after_worker_serialization() -> None:
+    assert LCMTransport("/default_test", Image).lcm.config.queue_capacity == 10000
+    transports = unitree_go2_nx_closed_loop.transport_map
+    for name, msg_type in (("color_image", Image), ("global_map", PointCloud2),
+                           ("global_costmap", OccupancyGrid)):
+        restored = pickle.loads(pickle.dumps(transports[(name, msg_type)]))
+        assert restored.lcm.config.queue_capacity == 1

@@ -112,10 +112,11 @@ class pLCMTransport(PubSubTransport[T]):
 class LCMTransport(PubSubTransport[T]):
     _started: bool = False
 
-    def __init__(self, topic: str, type: type, **kwargs) -> None:  # type: ignore[no-untyped-def]
+    def __init__(self, topic: str, type: type, queue_capacity: int = 10000, **kwargs) -> None:  # type: ignore[no-untyped-def]
         super().__init__(LCMTopic(topic, type))
+        self.queue_capacity = queue_capacity
         if not hasattr(self, "lcm"):
-            self.lcm = LCM(**kwargs)
+            self.lcm = LCM(queue_capacity=queue_capacity, **kwargs)
 
     def start(self) -> None:
         self.lcm.start()
@@ -126,7 +127,7 @@ class LCMTransport(PubSubTransport[T]):
         self._started = False
 
     def __reduce__(self):  # type: ignore[no-untyped-def]
-        return (LCMTransport, (self.topic.topic, self.topic.lcm_type))
+        return (LCMTransport, (self.topic.topic, self.topic.lcm_type, self.queue_capacity))
 
     def broadcast(self, _, msg) -> None:  # type: ignore[no-untyped-def]
         if not self._started:

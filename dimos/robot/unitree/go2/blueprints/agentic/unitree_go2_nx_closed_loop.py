@@ -23,6 +23,9 @@ from typing import Protocol
 from dimos.agents.agent import agent
 from dimos.agents.skills.nx_closed_loop import nx_closed_loop_navigation_skill
 from dimos.core.blueprints import autoconnect
+from dimos.core.transport import LCMTransport
+from dimos.msgs.nav_msgs import OccupancyGrid
+from dimos.msgs.sensor_msgs import Image, PointCloud2
 from dimos.mapping.odom_tf_relay import odom_tf_relay
 from dimos.mapping.nx_scenes import list_scenes, save_scene, select_scene
 from dimos.navigation.frontier_exploration import WavefrontFrontierExplorer
@@ -163,6 +166,11 @@ unitree_go2_nx_closed_loop = (
             },
         ),
     )
+    .transports({
+        ("color_image", Image): LCMTransport("/color_image", Image, queue_capacity=1),
+        ("global_map", PointCloud2): LCMTransport("/global_map", PointCloud2, queue_capacity=1),
+        ("global_costmap", OccupancyGrid): LCMTransport("/global_costmap", OccupancyGrid, queue_capacity=1),
+    })
     .remappings([(NXClosedLoopWebModule, "cmd_vel", "cmd_vel")])
     .global_config(n_workers=9)
 )

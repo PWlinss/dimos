@@ -522,6 +522,7 @@ def make_unitree_go2_nx_bridge(world_frame_id: str):  # type: ignore[no-untyped-
             voxel_mapper(
                 frame_id=world_frame_id,
                 voxel_size=float(os.getenv("DIMOS_NX_VOXEL_SIZE", "0.1")),
+                publish_interval=float(os.getenv("DIMOS_NX_MAP_PUBLISH_INTERVAL", "0")),
                 device=os.getenv("DIMOS_NX_VOXEL_DEVICE", "CPU:0"),
                 load_path=os.getenv("DIMOS_NX_SCENE_MAP", ""),
             ),

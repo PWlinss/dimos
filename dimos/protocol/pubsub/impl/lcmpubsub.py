@@ -126,8 +126,7 @@ class LCMPubSubBase(LCMService, AllPubSub[Topic, Any]):
             topic_str = str(topic)
             lcm_subscription = self.l.subscribe(topic_str, lambda _, msg: callback(msg, topic))
 
-        # Set queue capacity to 10000 to handle high-volume bursts
-        lcm_subscription.set_queue_capacity(10000)
+        lcm_subscription.set_queue_capacity(self.config.queue_capacity)
 
         def unsubscribe() -> None:
             if self.l is None:
