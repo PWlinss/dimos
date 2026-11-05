@@ -12,8 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import cv2
 import numpy as np
-from scipy import ndimage  # type: ignore[import-untyped]
 
 from dimos.msgs.nav_msgs.OccupancyGrid import CostValues, OccupancyGrid
 
@@ -27,6 +27,8 @@ def simple_inflate(occupancy_grid: OccupancyGrid, radius: float) -> OccupancyGri
     """
     # Convert radius to grid cells
     cell_radius = int(np.ceil(radius / occupancy_grid.resolution))
+    if cell_radius < 0:
+        raise RuntimeError("structure must not be empty")
 
     # Get grid as numpy array
     grid_array = occupancy_grid.grid
@@ -39,7 +41,13 @@ def simple_inflate(occupancy_grid: OccupancyGrid, radius: float) -> OccupancyGri
     occupied_mask = grid_array >= CostValues.OCCUPIED
 
     # Binary inflation
-    inflated = ndimage.binary_dilation(occupied_mask, structure=kernel)
+    inflated = (
+        cv2.dilate(
+            occupied_mask.astype(np.uint8), kernel, borderType=cv2.BORDER_CONSTANT, borderValue=0
+        ).astype(bool)
+        if occupied_mask.size
+        else occupied_mask
+    )
     result_grid = grid_array.copy()
     result_grid[inflated] = CostValues.OCCUPIED
 
