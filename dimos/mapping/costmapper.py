@@ -13,6 +13,7 @@
 # limitations under the License.
 
 from dataclasses import asdict, dataclass, field
+from typing import Any
 
 import numpy as np
 from reactivex.disposable import Disposable
@@ -53,6 +54,7 @@ class CostMapper(Module):
     def __init__(self, cfg: GlobalConfig = global_config, **kwargs: object) -> None:
         self._latest_odom: PoseStamped | None = None
         self._latest_lidar: PointCloud2 | None = None
+        self._height_weights_cache: list[Any] = []
         super().__init__(**kwargs)
         self._global_config = cfg
 
@@ -73,6 +75,8 @@ class CostMapper(Module):
         config = asdict(self.config.config)
         if self.config.algo == "raycast":
             costmap = self._calculate_raycast_costmap(msg, config)
+        elif self.config.algo == "height_cost":
+            costmap = fn(msg, _weights_cache=self._height_weights_cache, **config)
         else:
             costmap = fn(msg, **config)
         self._clear_robot_footprint(costmap)

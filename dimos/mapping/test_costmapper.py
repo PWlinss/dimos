@@ -16,9 +16,61 @@
 import numpy as np
 
 from dimos.mapping.costmapper import CostMapper
-from dimos.mapping.pointclouds.occupancy import RaycastOccupancyConfig
+from dimos.mapping.pointclouds.occupancy import HeightCostConfig, RaycastOccupancyConfig
 from dimos.msgs.geometry_msgs import PoseStamped
 from dimos.msgs.sensor_msgs import PointCloud2
+
+
+def test_height_weights_cache_keeps_costs_and_tracks_changes() -> None:
+    points = np.array([[0, 0, 0], [1, 0, 0.1], [0, 1, 0.2], [1, 1, 0.3]], dtype=np.float32)
+    mapper = CostMapper(robot_free_radius=0.1)
+    baseline = CostMapper(robot_free_radius=0.1)
+    try:
+        def check(p, ts, frame="world"):
+            cloud = PointCloud2.from_numpy(p, frame_id=frame, timestamp=ts)
+            actual = mapper._calculate_costmap(cloud)
+            baseline._height_weights_cache.clear()
+            expected = baseline._calculate_costmap(cloud)
+            np.testing.assert_array_equal(actual.grid, expected.grid)
+            assert actual.ts == expected.ts == ts
+            return actual
+
+        mapper._on_odom(PoseStamped(position=(0.0, 0.0, 0.0), frame_id="world"))
+        baseline._on_odom(PoseStamped(position=(0.0, 0.0, 0.0), frame_id="world"))
+        first = check(points, 1.0)
+        cached = mapper._height_weights_cache[2]
+        changed_z = points.copy()
+        changed_z[:, 2] += 0.01
+        mapper._on_odom(PoseStamped(position=(1.0, 1.0, 0.0), frame_id="world"))
+        baseline._on_odom(PoseStamped(position=(1.0, 1.0, 0.0), frame_id="world"))
+        second = check(changed_z, 2.0)
+        assert mapper._height_weights_cache[2] is cached
+        cell = second.world_to_grid((1.0, 1.0, 0.0))
+        assert second.grid[int(cell.y), int(cell.x)] == 0
+        assert not np.array_equal(first.grid, second.grid)
+
+        changed_xy = changed_z.copy()
+        changed_xy[0, 0] = 0.1
+        check(changed_xy, 3.0)
+        assert mapper._height_weights_cache[2] is not cached
+        cached = mapper._height_weights_cache[2]
+        check(changed_xy + np.array([2, 0, 0], dtype=np.float32), 4.0)
+        assert mapper._height_weights_cache[2] is not cached
+        cached = mapper._height_weights_cache[2]
+        check(changed_xy + np.array([2, 0, 0], dtype=np.float32), 5.0, "other")
+        assert mapper._height_weights_cache[2] is not cached
+        cached = mapper._height_weights_cache[2]
+        mapper.config.config = HeightCostConfig(smoothing=2.0)
+        baseline.config.config = HeightCostConfig(smoothing=2.0)
+        check(changed_xy + np.array([2, 0, 0], dtype=np.float32), 6.0, "other")
+        assert mapper._height_weights_cache[2] is not cached
+        mapper.config.config = HeightCostConfig(smoothing=0.0)
+        baseline.config.config = HeightCostConfig(smoothing=0.0)
+        check(changed_xy, 7.0)
+        assert not mapper._height_weights_cache
+    finally:
+        mapper.stop()
+        baseline.stop()
 
 
 def test_cost_mapper_publishes_a_costmap_for_each_global_map() -> None:

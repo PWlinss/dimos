@@ -204,7 +204,9 @@ class HeightCostConfig(OccupancyConfig):
     smoothing: float = 1.0
 
 
-def height_cost_occupancy(cloud: PointCloud2, **kwargs: Any) -> OccupancyGrid:
+def height_cost_occupancy(
+    cloud: PointCloud2, *, _weights_cache: list[Any] | None = None, **kwargs: Any
+) -> OccupancyGrid:
     """Create a costmap based on terrain slope (rate of change of height).
 
     Costs are assigned based on the gradient magnitude of the terrain height.
@@ -225,6 +227,8 @@ def height_cost_occupancy(cloud: PointCloud2, **kwargs: Any) -> OccupancyGrid:
     ts = cloud.ts if hasattr(cloud, "ts") and cloud.ts is not None else 0.0
 
     if len(points) == 0:
+        if _weights_cache is not None:
+            _weights_cache.clear()
         return OccupancyGrid(
             width=1,
             height=1,
@@ -286,12 +290,22 @@ def height_cost_occupancy(cloud: PointCloud2, **kwargs: Any) -> OccupancyGrid:
     if cfg.smoothing > 0 and np.any(observed_mask):
         # Use a weighted smoothing approach that only interpolates from known cells
         # Create a weight map (1 for observed, 0 for unknown)
-        weights = observed_mask.astype(np.float32)
         height_map_filled = np.where(observed_mask, height_map, 0.0)
 
         # Smooth both height values and weights
         smoothed_heights = ndimage.gaussian_filter(height_map_filled, sigma=cfg.smoothing)
-        smoothed_weights = ndimage.gaussian_filter(weights, sigma=cfg.smoothing)
+        cache_key = (cfg, cloud.frame_id, min_x, min_y, height, width)
+        if (
+            _weights_cache
+            and _weights_cache[0] == cache_key
+            and np.array_equal(_weights_cache[1], observed_mask)
+        ):
+            smoothed_weights = _weights_cache[2]
+        else:
+            weights = observed_mask.astype(np.float32)
+            smoothed_weights = ndimage.gaussian_filter(weights, sigma=cfg.smoothing)
+            if _weights_cache is not None:
+                _weights_cache[:] = [cache_key, observed_mask.copy(), smoothed_weights]
 
         # Avoid division by zero (use np.divide with where to prevent warning)
         valid_smooth = smoothed_weights > 0.01
@@ -303,6 +317,8 @@ def height_cost_occupancy(cloud: PointCloud2, **kwargs: Any) -> OccupancyGrid:
 
         # Update observed mask to include smoothed cells
         observed_mask = ~np.isnan(height_map)
+    elif _weights_cache is not None:
+        _weights_cache.clear()
 
     # Step 4: Calculate rate of change (gradient magnitude)
     # Use Sobel filters for gradient calculation
