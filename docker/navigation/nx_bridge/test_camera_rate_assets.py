@@ -21,7 +21,7 @@ def test_pusai_exports_separate_rerun_rates() -> None:
     assert 'export DIMOS_NX_RERUN_POINTCLOUD_INTERVAL="${DIMOS_NX_RERUN_POINTCLOUD_INTERVAL:-5.0}"' in PUSAI_START
 
 
-def test_go2_systemd_dropin_replaces_execstart_at_ten_fps() -> None:
+def test_go2_systemd_dropin_replaces_execstart_at_five_fps() -> None:
     assert "ExecStart=\n" in CAMERA_DROPIN
-    assert "target_fps:=10.0" in CAMERA_DROPIN
+    assert "target_fps:=5.0" in CAMERA_DROPIN
     assert "target_fps:=2.0" not in CAMERA_DROPIN
