@@ -18,18 +18,19 @@ case "${ACTION}" in
 Usage: start_nx_closed_loop.sh [start|status|stop|logs]
 
 Visual navigation environment (export before starting):
-  DIMOS_NX_VISUAL_CALIBRATION       Path to verified camera calibration JSON.
+  DIMOS_NX_VISUAL_CALIBRATION       Path to calibration JSON (default: unverified Go2 candidate).
   DIMOS_NX_VISUAL_FOOTPRINT_RADIUS_M  Collision clearance radius in metres (default 0.35).
   DIMOS_NX_VISUAL_STANDOFF_M       Distance from target surface in metres (default 1.0).
 
-Without verified calibration, visual movement is refused. The example calibration
+Without verified calibration, visual movement is refused. The default Go2 candidate
+is for preview only and has not been measured on this robot. The example calibration
 in dimos/navigation/nx_visual_calibration.example.json is unverified and contains
 no hardware measurements. These settings do not require an additional secret.
 
 Offline projection preview from existing files (no robot connection):
   python scripts/demo_nx_visual_projection.py CALIB.json IMAGE.jpg CLOUD.npy ODOM_FROM_BASE.npy OUTPUT.png
 The cloud is an odom-frame Nx3 array and the pose is the 4x4 odom-from-base
-transform at the image timestamp. Preview requires verified measured calibration.
+transform at the image timestamp. Add --candidate-preview for unverified calibration.
 EOF
     exit 0
     ;;
@@ -53,6 +54,7 @@ export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
 export DIMOS_NX_LIDAR_TOPIC=/dimos/registered_scan DIMOS_NX_ODOM_TOPIC=/dimos/odom
 export DIMOS_NX_WORLD_FRAME_ID="${DIMOS_NX_WORLD_FRAME_ID:-odom}"
 export DIMOS_NX_COLOR_IMAGE_TOPIC=/dimos/color_image
+export DIMOS_NX_VISUAL_CALIBRATION="${DIMOS_NX_VISUAL_CALIBRATION:-${DIMOS_WORKTREE}/dimos/navigation/nx_visual_calibration.go2_official_candidate.json}"
 export DIMOS_NX_CMD_VEL_TOPIC="${DIMOS_NX_CMD_VEL_TOPIC:-/dimos/cmd_vel}"
 export DIMOS_CLIP_MODEL_PATH="${DIMOS_CLIP_MODEL_PATH:-${DIMOS_WORKTREE}/data/models_clip/model.onnx}"
 export DIMOS_NX_VOXEL_SIZE="${DIMOS_NX_VOXEL_SIZE:-0.1}"
