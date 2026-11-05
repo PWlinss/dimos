@@ -18,7 +18,7 @@ case "${ACTION}" in
 Usage: start_nx_closed_loop.sh [start|status|stop|logs]
 
 Visual navigation environment (export before starting):
-  DIMOS_NX_VISUAL_CALIBRATION       Path to calibration JSON (default: unverified Go2 candidate).
+  DIMOS_NX_VISUAL_CALIBRATION       Path to calibration JSON (default: user defaults if present, otherwise unverified Go2 candidate).
   DIMOS_NX_VISUAL_FOOTPRINT_RADIUS_M  Collision clearance radius in metres (default 0.35).
   DIMOS_NX_VISUAL_STANDOFF_M       Distance from target surface in metres (default 1.0).
   DIMOS_NX_MAP_PUBLISH_INTERVAL   Global map publication interval in seconds (default 0.5).
@@ -27,7 +27,8 @@ Visual navigation environment (export before starting):
   DIMOS_NX_WEB_CAMERA_WIDTH       Maximum web frame width (default 1280).
   DIMOS_NX_WEB_CAMERA_HEIGHT      Maximum web frame height (default 720).
 
-Without verified calibration, visual movement is refused. The default 640x360 Go2 candidate is for preview only and has not been measured
+Without verified calibration, visual movement is refused. User-accepted defaults
+are not measured calibration. The 640x360 Go2 candidate is for preview only and has not been measured
 on this robot. A 720p candidate is available, but current CPU testing does not
 support continuous 720p use. The example calibration
 in dimos/navigation/nx_visual_calibration.example.json is unverified and contains
@@ -65,6 +66,9 @@ export DIMOS_NX_MAP_PUBLISH_INTERVAL="${DIMOS_NX_MAP_PUBLISH_INTERVAL:-0.5}"
 export DIMOS_NX_WEB_MAP_INTERVAL="${DIMOS_NX_WEB_MAP_INTERVAL:-0.5}"
 export DIMOS_NX_WEB_CAMERA_INTERVAL="${DIMOS_NX_WEB_CAMERA_INTERVAL:-0.16}"
 export DIMOS_NX_WEB_CAMERA_WIDTH="${DIMOS_NX_WEB_CAMERA_WIDTH:-1280}" DIMOS_NX_WEB_CAMERA_HEIGHT="${DIMOS_NX_WEB_CAMERA_HEIGHT:-720}"
+if [[ -z "${DIMOS_NX_VISUAL_CALIBRATION:-}" && -f "${HOME}/.config/dimos/go2-camera-user-defaults.json" ]]; then
+  DIMOS_NX_VISUAL_CALIBRATION="${HOME}/.config/dimos/go2-camera-user-defaults.json"
+fi
 export DIMOS_NX_VISUAL_CALIBRATION="${DIMOS_NX_VISUAL_CALIBRATION:-${DIMOS_WORKTREE}/dimos/navigation/nx_visual_calibration.go2_official_candidate.json}"
 export DIMOS_NX_CMD_VEL_TOPIC="${DIMOS_NX_CMD_VEL_TOPIC:-/dimos/cmd_vel}"
 export DIMOS_CLIP_MODEL_PATH="${DIMOS_CLIP_MODEL_PATH:-${DIMOS_WORKTREE}/data/models_clip/model.onnx}"
