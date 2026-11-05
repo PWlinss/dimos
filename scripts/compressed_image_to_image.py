@@ -17,6 +17,8 @@
 
 from __future__ import annotations
 
+import array
+
 import cv2
 import numpy as np
 import rclpy
@@ -59,7 +61,7 @@ class CompressedImageToImage(Node):
         msg.encoding = "bgr8"
         msg.is_bigendian = 0
         msg.step = int(msg.width * 3)
-        msg.data = image.tobytes()
+        msg.data = array.array("B", image.tobytes())
         self.publisher.publish(msg)
         self.frame_count += 1
 
