@@ -13,7 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from unittest.mock import patch
+
 import numpy as np
+import pytest
 
 from dimos.mapping.costmapper import CostMapper
 from dimos.mapping.pointclouds.occupancy import HeightCostConfig, RaycastOccupancyConfig
@@ -190,5 +193,22 @@ def test_cost_mapper_raycast_carves_current_lidar_not_accumulated_global_map() -
         assert costmap.grid[int(current_midpoint.y), int(current_midpoint.x)] == 0
         assert costmap.grid[int(stale_midpoint.y), int(stale_midpoint.x)] == -1
         assert costmap.grid[int(stale_endpoint.y), int(stale_endpoint.x)] == 100
+    finally:
+        mapper.stop()
+
+
+@pytest.mark.parametrize(
+    "algo, expected", [("height_cost", False), ("general", False), ("raycast", True)]
+)
+def test_lidar_subscription_is_only_needed_for_raycast(algo: str, expected: bool) -> None:
+    mapper = CostMapper(algo=algo)
+    try:
+        with (
+            patch.object(mapper.global_map, "subscribe", return_value=lambda: None),
+            patch.object(mapper.odom, "subscribe", return_value=lambda: None),
+            patch.object(mapper.lidar, "subscribe", return_value=lambda: None) as subscribe,
+        ):
+            mapper.start()
+            assert subscribe.called is expected
     finally:
         mapper.stop()

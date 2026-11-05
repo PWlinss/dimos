@@ -91,6 +91,7 @@ def test_nx_bridge_passes_configured_world_frame_to_mapping_modules(monkeypatch)
     try:
         atoms = {atom.module: atom for atom in module.unitree_go2_nx_bridge.blueprints}
         assert atoms[OdomPointCloudTransformer].kwargs["world_frame_id"] == "map"
+        assert atoms[OdomPointCloudTransformer].kwargs["publish_raw_lidar"] is True
         assert atoms[VoxelGridMapper].kwargs["frame_id"] == "map"
     finally:
         monkeypatch.delenv("DIMOS_NX_WORLD_FRAME_ID", raising=False)

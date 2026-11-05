@@ -115,3 +115,11 @@ def test_nx_snapshot_transports_keep_latest_queue_after_worker_serialization() -
                            ("global_costmap", OccupancyGrid)):
         restored = pickle.loads(pickle.dumps(transports[(name, msg_type)]))
         assert restored.lcm.config.queue_capacity == 1
+
+
+def test_closed_loop_disables_raw_lidar_visualization() -> None:
+    from dimos.mapping.odom_pointcloud_transform import OdomPointCloudTransformer
+
+    atoms = unitree_go2_nx_closed_loop._active_blueprints
+    transformer = next(atom for atom in atoms if atom.module is OdomPointCloudTransformer)
+    assert transformer.kwargs["publish_raw_lidar"] is False

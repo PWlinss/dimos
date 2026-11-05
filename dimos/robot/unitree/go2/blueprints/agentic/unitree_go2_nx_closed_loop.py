@@ -137,7 +137,7 @@ _memory_paths = (
 
 unitree_go2_nx_closed_loop = (
     autoconnect(
-        make_unitree_go2_nx_bridge("odom").disabled_modules(
+        make_unitree_go2_nx_bridge("odom", publish_raw_lidar=False).disabled_modules(
             WavefrontFrontierExplorer, WebsocketVisModule, RerunBridgeModule
         ),
         NXClosedLoopWebModule.blueprint(agent_model=NX_AGENT_MODEL),

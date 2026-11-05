@@ -62,7 +62,8 @@ class CostMapper(Module):
     def start(self) -> None:
         super().start()
         self._disposables.add(Disposable(self.global_map.subscribe(self._on_global_map)))
-        self._disposables.add(Disposable(self.lidar.subscribe(self._on_lidar)))
+        if self.config.algo == "raycast":
+            self._disposables.add(Disposable(self.lidar.subscribe(self._on_lidar)))
         self._disposables.add(Disposable(self.odom.subscribe(self._on_odom)))
 
     @rpc

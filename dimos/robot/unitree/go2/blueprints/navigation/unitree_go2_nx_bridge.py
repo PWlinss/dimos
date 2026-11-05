@@ -500,7 +500,7 @@ _rerun_config: dict[str, Any] = {
 }
 
 
-def make_unitree_go2_nx_bridge(world_frame_id: str):  # type: ignore[no-untyped-def]
+def make_unitree_go2_nx_bridge(world_frame_id: str, *, publish_raw_lidar: bool = True):  # type: ignore[no-untyped-def]
     """Build the NX bridge with one explicit world-coordinate contract."""
 
     return (
@@ -516,6 +516,7 @@ def make_unitree_go2_nx_bridge(world_frame_id: str):  # type: ignore[no-untyped-
             CameraImageRelay.blueprint(),
             odom_pointcloud_transformer(
                 world_frame_id=world_frame_id,
+                publish_raw_lidar=publish_raw_lidar,
                 lidar_translation=_lidar_translation,
                 lidar_rotation=_lidar_rotation,
             ),

@@ -35,6 +35,7 @@ class Config(ModuleConfig):
     world_frame_id: str = "world"
     lidar_translation: tuple[float, float, float] = (0.0, 0.0, 0.0)
     lidar_rotation: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 1.0)
+    publish_raw_lidar: bool = True
 
 
 class OdomPointCloudTransformer(Module):
@@ -64,7 +65,8 @@ class OdomPointCloudTransformer(Module):
         self.robot_pose.publish(odom)
 
     def _on_lidar(self, scan: PointCloud2) -> None:
-        self.raw_lidar.publish(scan)
+        if self.config.publish_raw_lidar:
+            self.raw_lidar.publish(scan)
         world_scan = self._transform(scan)
         if world_scan is not None:
             self.world_lidar.publish(world_scan)

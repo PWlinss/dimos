@@ -141,3 +141,20 @@ def test_transformer_publishes_latest_odom_for_robot_visualization(
     transformer._on_odom(odom)
 
     assert robot_poses == [odom]
+
+
+def test_transformer_can_disable_raw_visualization_without_changing_world_cloud() -> None:
+    transformer = OdomPointCloudTransformer(publish_raw_lidar=False)
+    try:
+        raw_messages: list[PointCloud2] = []
+        world_messages: list[PointCloud2] = []
+        transformer.raw_lidar.subscribe(raw_messages.append)
+        transformer.world_lidar.subscribe(world_messages.append)
+        transformer._on_odom(_pose(position=(1.0, 0.0, 0.0)))
+        transformer._on_lidar(_cloud((2.0, 0.0, 0.0)))
+        assert raw_messages == []
+        assert world_messages[0].frame_id == "world"
+        points, _ = world_messages[0].as_numpy()
+        np.testing.assert_allclose(points, [[3.0, 0.0, 0.0]])
+    finally:
+        transformer.stop()
