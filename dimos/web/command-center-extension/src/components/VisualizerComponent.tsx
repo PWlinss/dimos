@@ -1,7 +1,7 @@
 import * as d3 from "d3";
 import * as React from "react";
 
-import { Costmap, MemoryLocation, MemoryRecord, Path, Vector } from "../types";
+import { Costmap, MemoryLocation, Path, Vector } from "../types";
 import CostmapLayer from "./CostmapLayer";
 import MemoryMarkers from "./MemoryMarkers";
 import PathLayer from "./PathLayer";
@@ -11,11 +11,10 @@ interface VisualizerComponentProps {
   costmap: Costmap | null;
   robotPose: Vector | null;
   path: Path | null;
-  memoryRecords: MemoryRecord[];
   memoryLocations: MemoryLocation[];
 }
 
-const VisualizerComponent: React.FC<VisualizerComponentProps> = ({ costmap, robotPose, path, memoryRecords, memoryLocations }) => {
+const VisualizerComponent: React.FC<VisualizerComponentProps> = ({ costmap, robotPose, path, memoryLocations }) => {
   const svgRef = React.useRef<SVGSVGElement>(null);
   const [dimensions, setDimensions] = React.useState({ width: 800, height: 600 });
   const { width, height } = dimensions;
@@ -97,8 +96,8 @@ const VisualizerComponent: React.FC<VisualizerComponentProps> = ({ costmap, robo
         {robotPose && worldToPx && (
           <VectorLayer vector={robotPose} label="robot" worldToPx={worldToPx} />
         )}
-        {worldToPx && (memoryRecords.length > 0 || memoryLocations.length > 0) && (
-          <MemoryMarkers records={memoryRecords} locations={memoryLocations} worldToPx={worldToPx} />
+        {worldToPx && memoryLocations.length > 0 && (
+          <MemoryMarkers locations={memoryLocations} worldToPx={worldToPx} />
         )}
       </svg>
     </div>

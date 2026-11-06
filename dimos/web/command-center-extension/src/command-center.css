@@ -69,7 +69,7 @@
 .camera-fit-controls button:focus-visible { outline: 2px solid #76b900; outline-offset: 1px; }
 .camera-placeholder { display: flex; flex-direction: column; align-items: center; gap: 10px; color: #a7b1bc; font-size: 12px; }
 .camera-placeholder-icon { display: grid; place-items: center; width: 42px; height: 42px; border: 1px solid #48535e; border-radius: 50%; color: #778592; font-size: 19px; }
-.agent-card { flex: 0 0 min(34vh, 290px); }
+.agent-card { flex: 0 0 clamp(300px, 40vh, 500px); }
 .agent-card-heading { height: 48px; flex-basis: 48px; }
 .agent-panel-logo { width: 30px; height: 30px; flex: 0 0 30px; color: #354454; }
 .agent-heading-copy { min-width: 138px; }
@@ -120,14 +120,14 @@
   .prompt-editor-content { padding: 0 8px 8px; }
   .command-main { padding: 8px; gap: 8px; overflow-y: auto; }
   .workspace-grid { flex: 0 0 auto; height: min(68vh, 520px); grid-template-columns: 1fr; grid-template-rows: minmax(180px, 1fr) minmax(160px, .8fr); gap: 8px; }
-  .agent-card { flex-basis: 240px; }
+  .agent-card { flex-basis: 300px; }
   .camera-heading-actions { gap: 6px; }
   .camera-fit-controls button { padding: 4px 5px; }
 }
 @media (max-height: 650px) and (min-width: 621px) {
   .command-main { overflow-y: auto; }
   .workspace-grid { flex: 0 0 auto; height: 390px; }
-  .agent-card { flex-basis: 230px; }
+  .agent-card { flex-basis: 300px; }
 }
 
 .navigation-task div { overflow-wrap: anywhere; }
