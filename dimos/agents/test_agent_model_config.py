@@ -213,3 +213,21 @@ def test_map_stale_terminal_reports_readable_failure():
     assert published[-1].type == "ai"
     assert "地图数据过期" in published[-1].content and "未启动" in published[-1].content
     agent.stop()
+
+
+def test_terminal_reply_follows_all_tool_results():
+    from langchain_core.messages import HumanMessage, ToolMessage
+    from types import SimpleNamespace
+    agent = Agent()
+    published = []
+    agent.agent_idle = SimpleNamespace(publish=lambda _: None)
+    agent.agent = SimpleNamespace(publish=published.append)
+    class Graph:
+        def stream(self, state, stream_mode):
+            yield {"tools": {"messages": [
+                ToolMessage(content='{"dimos_terminal": true, "message": "done"}', tool_call_id="a"),
+                ToolMessage(content="other result", tool_call_id="b"),
+            ]}}
+    agent._process_message(Graph(), HumanMessage(content="go"))
+    assert [item.type for item in published] == ["human", "tool", "tool", "ai"]
+    agent.stop()

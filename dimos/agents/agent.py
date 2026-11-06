@@ -177,11 +177,11 @@ class Agent(Module[AgentConfig]):
                             "地图数据过期，本次导航未启动，请等待地图恢复后重试。"
                             if "map_stale" in result else result
                         )
-                        reply = AIMessage(content=text)
-                        self._history.append(reply)
-                        pretty_print_langchain_message(reply)
-                        self.agent.publish(reply)
             if terminal:
+                reply = AIMessage(content=text)
+                self._history.append(reply)
+                pretty_print_langchain_message(reply)
+                self.agent.publish(reply)
                 break
 
         if self.config.reset_history_on_human_input:
