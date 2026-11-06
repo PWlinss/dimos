@@ -714,3 +714,59 @@ def test_planning_exhausts_task_deadline_and_cancels(monkeypatch) -> None:
     assert 'deadline expired during planning' in skill.navigate_to_candidate(candidate.candidate_id)
     assert nav.cancel_count == 1 and not task.active and not task.segment_active
     assert task.last_result['status'] == 'timed-out'
+
+
+@pytest.mark.parametrize('turning', [False, True])
+def test_no_progress_watchdog_counts_bounded_turning(monkeypatch, turning) -> None:
+    nav = FakeNavigation(reached=False)
+    skill = _skill(nav=nav)
+    skill._expire_task = lambda task: None
+    task = skill._new_task('chair')
+    task.deadline = 100.0
+    task.segment_start = (0.0, 0.0)
+    task.segment_active = True
+    clock = [0.0]
+    skill._turn_grace_sec = 1.0
+    skill._no_progress_sec = 1.0
+    skill._odom_error = lambda: None
+    monkeypatch.setattr('dimos.agents.skills.nx_closed_loop.time.monotonic', lambda: clock[0])
+    goal = PoseStamped(frame_id='odom', position=Vector3(2, 0, 0), orientation=Quaternion())
+    class Cancel:
+        def is_set(self): return False
+        def wait(self, seconds):
+            clock[0] += seconds
+            if turning:
+                skill._latest_odom.orientation = Quaternion.from_euler(Vector3(0, 0, clock[0] * 0.4))
+            if clock[0] >= 2.0:
+                task.active = False
+    cancel = Cancel()
+    skill._wait_for_post_result_image = lambda *args: None
+    skill._wait_for_segment(task, goal, 1, True, cancel, 0.0, 5.0)
+    if turning:
+        assert clock[0] >= 2.0 and nav.cancel_count == 0
+    else:
+        assert clock[0] < 2.0 and nav.cancel_count == 1
+
+
+def test_turn_progress_budget_cannot_allow_unlimited_spinning(monkeypatch) -> None:
+    nav = FakeNavigation(reached=False)
+    skill = _skill(nav=nav)
+    skill._expire_task = lambda task: None
+    task = skill._new_task('chair')
+    task.deadline = 100.0
+    task.segment_start = (0.0, 0.0)
+    task.segment_active = True
+    clock = [0.0]
+    skill._turn_grace_sec = 1.0
+    skill._no_progress_sec = 1.0
+    skill._odom_error = lambda: None
+    monkeypatch.setattr('dimos.agents.skills.nx_closed_loop.time.monotonic', lambda: clock[0])
+    goal = PoseStamped(frame_id='odom', position=Vector3(2, 0, 0), orientation=Quaternion())
+    class Cancel:
+        def is_set(self): return False
+        def wait(self, seconds):
+            clock[0] += seconds
+            skill._latest_odom.orientation = Quaternion.from_euler(Vector3(0, 0, clock[0] * 2.0))
+    skill._wait_for_post_result_image = lambda *args: None
+    skill._wait_for_segment(task, goal, 1, True, Cancel(), 0.0, 15.0)
+    assert nav.cancel_count == 1 and clock[0] < 6.0

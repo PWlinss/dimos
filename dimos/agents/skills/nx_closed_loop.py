@@ -784,6 +784,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             else float("inf")
         )
         last_progress = started
+        turn_yaw = initial.orientation.to_euler().z if initial else None
+        turn_progress = 0.0
         travelled = 0.0
         while time.monotonic() < end:
             with self._task_lock:
@@ -816,6 +818,14 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 )
                 if best_distance - distance >= 0.1:
                     best_distance, last_progress = distance, time.monotonic()
+                yaw = current.orientation.to_euler().z
+                if state == NavigationState.FOLLOWING_PATH.value and turn_yaw is not None:
+                    delta = abs(math.atan2(math.sin(yaw - turn_yaw), math.cos(yaw - turn_yaw)))
+                    if delta >= 0.05:
+                        turn_yaw = yaw
+                        if turn_progress < 2 * math.pi:
+                            turn_progress += delta
+                            last_progress = time.monotonic()
                 if travelled >= self._max_segment_distance:
                     result, result_time = "partial", time.monotonic()
                     break
