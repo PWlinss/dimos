@@ -229,7 +229,7 @@ def test_object_success_requires_reason_and_post_result_observation() -> None:
     skill._expire_task = lambda task: None
     task = skill._new_task("chair")
     assert "requires a reason" in skill.finish_navigation_task(success=True)
-    assert "post-result observation" in skill.finish_navigation_task("visible", True)
+    assert "fresh observation" in skill.finish_navigation_task("visible", True)
     task.segment_active = True
     assert "segment is active" in skill.finish_navigation_task("visible", True)
 
@@ -499,7 +499,7 @@ def test_partial_object_completion_uses_agent_observation_and_stops() -> None:
     task.last_observed_image_received_monotonic = time.monotonic()
     task.last_result = {"status": "partial", "observation_id": "fresh"}
     task.last_observed_image_received_monotonic -= 16
-    assert "fresh post-result" in skill.finish_navigation_task("chair reached", True)
+    assert "fresh observation" in skill.finish_navigation_task("chair reached", True)
     task.last_observed_image_received_monotonic = time.monotonic()
     assert "agent_confirmed" in skill.finish_navigation_task("chair reached in image", True)
     assert task.phase == "completed" and not task.active
@@ -639,3 +639,36 @@ def test_map_stale_terminates_task_without_motion() -> None:
     assert skill._new_task('fridge') is None
     skill._on_human_input('new task')
     assert skill._new_task('fridge') is not None
+
+
+def test_object_finish_accepts_new_observe_after_partial() -> None:
+    from types import SimpleNamespace
+    skill = _skill()
+    skill._expire_task = lambda task: None
+    skill._tf = SimpleNamespace(get=lambda *args, **kwargs: None)
+    task = skill._new_task("chair")
+    task.last_result = {"status": "partial", "observation_id": "old"}
+    task.observation_id = "old"
+    task.observation = FakeImage(time.time() - 1)
+    task.last_observed_image_received_monotonic = task.started
+    skill._latest_image = FakeImage()
+    skill._latest_image_received_monotonic = time.monotonic()
+    assert skill.observe()["__dimos_tool_image__"]
+    assert task.observation_id != "old"
+    assert "agent_confirmed" in skill.finish_navigation_task("chair reached", True)
+    assert skill._navigation_spec.cancel_count == 1
+
+
+def test_object_finish_accepts_initial_image_and_failure_stops() -> None:
+    skill = _skill()
+    skill._expire_task = lambda task: None
+    task = skill._new_task("chair")
+    task.observation_id = "initial"
+    task.observation = FakeImage()
+    task.last_observed_image_received_monotonic = time.monotonic()
+    assert "agent_confirmed" in skill.finish_navigation_task("already next to chair", True)
+    assert skill._navigation_spec.cancel_count == 1
+    skill._on_human_input("new goal")
+    task = skill._new_task("desk")
+    assert "without confirmation" in skill.finish_navigation_task("not visible", False)
+    assert skill._navigation_spec.cancel_count == 2 and not task.active

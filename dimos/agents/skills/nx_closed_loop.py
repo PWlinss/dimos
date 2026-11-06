@@ -1089,7 +1089,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
 
     @skill
     def finish_navigation_task(self, reason: str = "", success: bool = False) -> str:
-        """Finish a task based on the latest post-result observation for objects.
+        """Finish an object task based on its latest fresh observation.
 
         Args:
             reason: Brief explanation of the outcome; required for object success.
@@ -1102,6 +1102,10 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             if task.segment_active:
                 return "Error: cannot finish while a navigation segment is active."
             if not success:
+                try:
+                    self._navigation_spec.cancel_goal()
+                except Exception:
+                    return "Error: could not stop navigation."
                 task.active = False
                 task.phase = "failed"
                 task.last_result = {
@@ -1141,11 +1145,13 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             if (
                 task.observation is None
                 or not task.observation_id
-                or task.last_result.get("observation_id") != task.observation_id
                 or task.last_observed_image_received_monotonic is None
-                or time.monotonic() - task.last_observed_image_received_monotonic > 15.0
+                or not 0 <= time.monotonic() - task.last_observed_image_received_monotonic <= 15.0
+                or not isinstance(getattr(task.observation, "ts", None), (int, float))
+                or not math.isfinite(task.observation.ts)
+                or not -0.1 <= time.time() - task.observation.ts <= 15.0
             ):
-                return "Error: success requires a fresh post-result observation."
+                return "Error: success requires a fresh observation."
             try:
                 self._navigation_spec.cancel_goal()
             except Exception:

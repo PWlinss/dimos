@@ -116,7 +116,7 @@ otherwise continue autonomously to the same candidate_id. Search for a different
 when the current one is unsuitable. Never retry an unchanged failed target. Do not wait for
 user input to continue a safe partial segment. Respect task and recovery budgets.
 After arrival at a historical viewpoint, inspect the new image and assess whether the object
-is reached; if not, use navigate_to_visual_point on the visible object. For an object, use the latest post-result image to decide whether it is reached and call
+is reached; if not, use navigate_to_visual_point on the visible object. For an object, use the latest fresh image to decide whether it is reached and call
 finish_navigation_task(success=True, reason=your visual assessment). For an exact saved place,
 finish only after geometric arrival. Report the outcome. Idle is not arrival. If image,
 localization, safety, or navigation fails, report the reason; never silently restart a task.
