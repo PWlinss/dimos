@@ -170,3 +170,26 @@ def test_terminal_tool_result_stops_stream_but_next_input_works():
     agent._process_message(NextGraph(), HumanMessage(content='next', additional_kwargs={'dimos_user_input': True}))
     assert seen == ['next']
     agent.stop()
+
+def test_finish_terminal_marker_only_for_finished_or_no_active(monkeypatch):
+    import json
+    from dimos.agents import agent as agent_module
+    from dimos.core.module import SkillInfo
+    from langchain_core.messages import ToolMessage
+    answer = ['Task t completed; verification=agent_confirmed.']
+    monkeypatch.setattr(agent_module, 'RpcCall', lambda *args: lambda **kwargs: answer[0])
+    agent = Agent()
+    tool = agent_module._skill_to_tool(
+        agent, SkillInfo('NXClosedLoopNavigationSkillContainer', 'finish_navigation_task',
+                         '{"type":"object","properties":{}}'), object()
+    )
+    def invoke():
+        return tool.invoke({'type': 'tool_call', 'name': 'finish_navigation_task', 'args': {}, 'id': 'x'})
+    assert agent_module._is_terminal_tool_message(invoke())
+    answer[0] = 'Task t finished without confirmation.'
+    assert agent_module._is_terminal_tool_message(invoke())
+    answer[0] = 'Error: no active navigation task.'
+    assert agent_module._is_terminal_tool_message(invoke())
+    answer[0] = 'Error: cannot finish while a navigation segment is active.'
+    assert not agent_module._is_terminal_tool_message(invoke())
+    agent.stop()

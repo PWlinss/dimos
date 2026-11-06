@@ -224,14 +224,14 @@ def test_start_uses_fresh_image_without_memory_or_motion() -> None:
         thread.join(timeout=1)
 
 
-def test_object_cannot_finish_by_agent_assertion_alone() -> None:
+def test_object_success_requires_reason_and_post_result_observation() -> None:
     skill = _skill()
-    skill._task = skill._new_task("chair")
-    assert "geometric arrival" in skill.finish_navigation_task(success=True)
-    skill._task.last_result = {"status": "arrived", "observation_id": "frame"}
-    skill._task.observation_id = "frame"
-    skill._task.observation = FakeImage()
-    assert "visual observation target" in skill.finish_navigation_task(success=True)
+    skill._expire_task = lambda task: None
+    task = skill._new_task("chair")
+    assert "requires a reason" in skill.finish_navigation_task(success=True)
+    assert "post-result observation" in skill.finish_navigation_task("visible", True)
+    task.segment_active = True
+    assert "segment is active" in skill.finish_navigation_task("visible", True)
 
 
 def test_stale_frame_fails_terminally_and_stop_cancels_task() -> None:
@@ -490,28 +490,21 @@ def test_no_progress_recovers_once_with_new_goal_and_original_budget() -> None:
         thread.join(timeout=1)
 
 
-def test_independent_confirmation_requires_distance_and_verifier() -> None:
+def test_partial_object_completion_uses_agent_observation_and_stops() -> None:
     skill = _skill()
+    skill._expire_task = lambda task: None
     task = skill._new_task("chair")
-    task.source = "visual"
-    task.visual_target = (1.0, 0.0, 1.0)
     task.observation = FakeImage()
     task.observation_id = "fresh"
     task.last_observed_image_received_monotonic = time.monotonic()
-    task.last_result = {"status": "arrived", "observation_id": "fresh"}
-    skill._verify_object = lambda _: "uncertain"
-    assert "not confirmed" in skill.finish_navigation_task(success=True)
-    assert skill.get_navigation_snapshot()["verification"] == "uncertain"
-    skill._on_human_input("another task")
-    task = skill._new_task("chair")
-    task.source = "visual"
-    task.visual_target = (3.0, 0.0, 1.0)
-    task.observation = FakeImage()
-    task.observation_id = "fresh"
+    task.last_result = {"status": "partial", "observation_id": "fresh"}
+    task.last_observed_image_received_monotonic -= 16
+    assert "fresh post-result" in skill.finish_navigation_task("chair reached", True)
     task.last_observed_image_received_monotonic = time.monotonic()
-    task.last_result = {"status": "arrived", "observation_id": "fresh"}
-    skill._verify_object = lambda _: pytest.fail("distance must be checked first")
-    assert "distance" in skill.finish_navigation_task(success=True)
+    assert "agent_confirmed" in skill.finish_navigation_task("chair reached in image", True)
+    assert task.phase == "completed" and not task.active
+    assert task.last_result["terminal_reason"] == "chair reached in image"
+    assert skill._navigation_spec.cancel_count == 1
 
 
 def test_terminal_ledger_once_per_task_and_session(tmp_path: Any) -> None:

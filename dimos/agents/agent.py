@@ -237,7 +237,14 @@ def _skill_to_tool(agent: Agent, skill: SkillInfo, rpc: RPCSpec) -> StructuredTo
             and isinstance(result, str)
             and "Error: map_stale;" in result
         )
-        if skill.class_name == "NXClosedLoopNavigationSkillContainer" and (terminal_stop or terminal_stale):
+        terminal_finish = (
+            skill.func_name == "finish_navigation_task"
+            and isinstance(result, str)
+            and (not result.startswith("Error:") or result == "Error: no active navigation task.")
+        )
+        if skill.class_name == "NXClosedLoopNavigationSkillContainer" and (
+            terminal_stop or terminal_stale or terminal_finish
+        ):
             return json.dumps({"dimos_terminal": True, "message": str(result)})
 
         if result is None:

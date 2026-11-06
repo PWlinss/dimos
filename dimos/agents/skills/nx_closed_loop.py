@@ -995,17 +995,18 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             and task.source != "visual"
         ):
             next_action = (
-                "This is a historical viewpoint, not the object location. Inspect this new image "
-                "and call navigate_to_visual_point if the object is visible; otherwise search "
-                "another candidate or finish unsuccessfully."
+                "Inspect this new image: if the object is reached, finish with success and a reason; "
+                "otherwise call navigate_to_visual_point if visible, search another candidate, "
+                "or finish unsuccessfully."
             )
         elif task.active and full and remaining_time > 0:
-            next_action = "Geometric arrival was reached. Call finish_navigation_task for independent completion verification, or finish unsuccessfully."
+            next_action = "Inspect the image and call finish_navigation_task with your decision and reason."
         elif can_continue and task.phase == "recovering":
             next_action = "Use this new image to choose a different target, or finish unsuccessfully; do not repeat the failed target."
         elif can_continue and not full:
             next_action = (
-                "Inspect the image and choose now: if the object is visible, choose a new "
+                "Inspect the image and choose now: if the object is reached, call finish_navigation_task "
+                "with success=True and your reason; otherwise if visible, choose a new "
                 "navigate_to_visual_point target; otherwise, if this partial route is safe, call "
                 f"navigate_to_candidate with candidate_id={task.candidate_id}. "
                 "If unsafe, call stop_navigation or finish_navigation_task(success=False); use "
@@ -1088,11 +1089,11 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
 
     @skill
     def finish_navigation_task(self, reason: str = "", success: bool = False) -> str:
-        """Finish a task; an object requires independent verification.
+        """Finish a task based on the latest post-result observation for objects.
 
         Args:
-            reason: Brief outcome.
-            success: Request independent completion verification.
+            reason: Brief explanation of the outcome; required for object success.
+            success: Whether the requested goal was reached.
         """
         with self._task_lock:
             task = self._task
@@ -1109,9 +1110,9 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 }
                 self._record_terminal(task)
                 return f"Task {task.task_id} finished without confirmation. {reason}".strip()
-            if task.last_result.get("status") != "arrived":
-                return "Error: success requires geometric arrival at a candidate."
             if task.goal_type == "place":
+                if task.last_result.get("status") != "arrived":
+                    return "Error: success requires geometric arrival at a candidate."
                 if task.source != "saved_location":
                     return "Error: place completion requires arrival at an exact saved location."
                 candidate = self._candidates.get(task.candidate_id or "")
@@ -1126,82 +1127,35 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                     > 0.25
                 ):
                     return "Error: fresh odometry does not confirm arrival at the saved place."
+                try:
+                    self._navigation_spec.cancel_goal()
+                except Exception:
+                    return "Error: could not stop navigation."
                 task.verification = "geometric_confirmed"
                 task.active = False
                 task.phase = "completed"
                 self._record_terminal(task)
                 return f"Task {task.task_id} completed; verification={task.verification}."
+            if not reason.strip():
+                return "Error: object completion requires a reason based on the latest image."
             if (
                 task.observation is None
+                or not task.observation_id
                 or task.last_result.get("observation_id") != task.observation_id
-            ):
-                return "Error: success requires the fresh post-arrival observation."
-            if task.source != "visual" or task.visual_target is None or self._odom_error():
-                return "Error: object completion requires an arrived visual observation target and fresh odometry."
-            if (
-                task.last_observed_image_received_monotonic is None
-                or time.monotonic() - task.last_observed_image_received_monotonic > 15.0
-            ):
-                return "Error: post-arrival observation is stale."
-            target_x, target_y, standoff = task.visual_target
-            current = self._latest_odom
-            if (
-                current is None
-                or abs(
-                    math.hypot(current.position.x - target_x, current.position.y - target_y)
-                    - standoff
-                )
-                > 0.35
-            ):
-                return "Error: object observation distance is outside the permitted tolerance."
-            task.phase = "verifying"
-        verdict = self._verify_object(task)
-        with self._task_lock:
-            if self._task is not task or not task.active or time.monotonic() >= task.deadline:
-                return "Error: task cancelled, replaced or expired during verification."
-            current = self._latest_odom
-            if (
-                self._odom_error()
-                or current is None
-                or abs(
-                    math.hypot(current.position.x - target_x, current.position.y - target_y)
-                    - standoff
-                )
-                > 0.35
                 or task.last_observed_image_received_monotonic is None
                 or time.monotonic() - task.last_observed_image_received_monotonic > 15.0
             ):
-                verdict = "uncertain"
-            task.verification = verdict
+                return "Error: success requires a fresh post-result observation."
+            try:
+                self._navigation_spec.cancel_goal()
+            except Exception:
+                return "Error: could not stop navigation."
+            task.verification = "agent_confirmed"
             task.active = False
-            task.phase = "completed" if verdict == "confirmed" else "failed"
+            task.phase = "completed"
+            task.last_result = {**task.last_result, "terminal_reason": reason}
             self._record_terminal(task)
-            if verdict != "confirmed":
-                return f"Task {task.task_id} not confirmed by independent image verification: {verdict}."
-            return f"Task {task.task_id} completed; verification={verdict}."
-
-    def _verify_object(self, task: _Task) -> str:
-        """Run an independent model context; never use the navigation agent's claim."""
-        try:
-            from langchain.chat_models import init_chat_model
-
-            model = init_chat_model(self._verifier_model, timeout=30, max_retries=0)
-            content = [
-                {
-                    "type": "text",
-                    "text": (
-                        "Independently inspect this image. Is the requested object clearly visible "
-                        "from this observation position? Reply with exactly one word: "
-                        "confirmed, rejected, or uncertain. Goal: " + task.query
-                    ),
-                },
-                *task.observation.agent_encode(),
-            ]
-            response = model.invoke([HumanMessage(content=content)])
-            verdict = str(response.content).strip().lower().strip(". ")
-            return verdict if verdict in {"confirmed", "rejected", "uncertain"} else "uncertain"
-        except Exception:
-            return "uncertain"
+            return f"Task {task.task_id} completed; verification={task.verification}."
 
     @skill
     def stop_navigation(self) -> str:

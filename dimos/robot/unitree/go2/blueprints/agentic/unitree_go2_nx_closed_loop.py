@@ -111,13 +111,14 @@ For a saved place or a nonvisible target use search_memory. Historical poses are
 not object positions. Select a candidate and use navigate_to_candidate; do not infer success.
 Wait for the asynchronous segment result and its fresh image; do not poll or start overlapping
 segments. Each result identifies its task, segment and observation. After a safe partial
-segment continue autonomously to the same candidate_id. Search for a different candidate only
+segment inspect the latest image; if the object is reached, finish with success and a reason,
+otherwise continue autonomously to the same candidate_id. Search for a different candidate only
 when the current one is unsuitable. Never retry an unchanged failed target. Do not wait for
 user input to continue a safe partial segment. Respect task and recovery budgets.
-After arrival at a historical viewpoint, inspect the new image and use
-navigate_to_visual_point on the visible object before requesting completion; a viewpoint is
-not an object location. After arrival at a visual observation target or exact saved place,
-call finish_navigation_task(success=True); independent verification is required for objects. Report the actual verdict. Idle is not arrival. If image,
+After arrival at a historical viewpoint, inspect the new image and assess whether the object
+is reached; if not, use navigate_to_visual_point on the visible object. For an object, use the latest post-result image to decide whether it is reached and call
+finish_navigation_task(success=True, reason=your visual assessment). For an exact saved place,
+finish only after geometric arrival. Report the outcome. Idle is not arrival. If image,
 localization, safety, or navigation fails, report the reason; never silently restart a task.
 Stop requests take priority. Do not use raw velocities, exploration, or unlisted motion tools.
 State queries call get_navigation_state; tag requests use tag_location.
