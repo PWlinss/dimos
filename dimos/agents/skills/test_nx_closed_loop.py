@@ -672,3 +672,45 @@ def test_object_finish_accepts_initial_image_and_failure_stops() -> None:
     task = skill._new_task("desk")
     assert "without confirmation" in skill.finish_navigation_task("not visible", False)
     assert skill._navigation_spec.cancel_count == 2 and not task.active
+
+
+def test_planning_delay_does_not_consume_motion_grace(monkeypatch) -> None:
+    nav = FakeNavigation(reached=False)
+    skill = _skill(nav=nav)
+    skill._expire_task = lambda task: None
+    task = skill._new_task('chair')
+    candidate = skill._add_candidate(task, 'visual', 1.0, {
+        'pos_x': 1, 'pos_y': 0, 'coordinate_frame': 'odom',
+    })
+    clock = [100.0]
+    task.deadline = 200.0
+    monkeypatch.setattr('dimos.agents.skills.nx_closed_loop.time.monotonic', lambda: clock[0])
+    skill._latest_odom_received_monotonic = 100.0
+    nav.set_goal = lambda goal: clock.__setitem__(0, 113.0) or True
+    captured = []
+    class FakeThread:
+        def __init__(self, target, args, daemon): captured.append(args)
+        def start(self): pass
+    monkeypatch.setattr('dimos.agents.skills.nx_closed_loop.threading.Thread', FakeThread)
+    assert 'started' in skill.navigate_to_candidate(candidate.candidate_id)
+    assert captured[0][-2] == 113.0
+    assert captured[0][-1] == skill._segment_timeout_sec
+    assert task.segment_active
+
+
+def test_planning_exhausts_task_deadline_and_cancels(monkeypatch) -> None:
+    nav = FakeNavigation(reached=False)
+    skill = _skill(nav=nav)
+    skill._expire_task = lambda task: None
+    task = skill._new_task('chair')
+    candidate = skill._add_candidate(task, 'visual', 1.0, {
+        'pos_x': 1, 'pos_y': 0, 'coordinate_frame': 'odom',
+    })
+    clock = [100.0]
+    task.deadline = 110.0
+    monkeypatch.setattr('dimos.agents.skills.nx_closed_loop.time.monotonic', lambda: clock[0])
+    skill._latest_odom_received_monotonic = 100.0
+    nav.set_goal = lambda goal: clock.__setitem__(0, 111.0) or True
+    assert 'deadline expired during planning' in skill.navigate_to_candidate(candidate.candidate_id)
+    assert nav.cancel_count == 1 and not task.active and not task.segment_active
+    assert task.last_result['status'] == 'timed-out'

@@ -721,8 +721,6 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             task.candidate_id = candidate_id
             task.steps += 1
             step = task.steps
-            segment_started = time.monotonic()
-            remaining = min(self._segment_timeout_sec, task.deadline - segment_started)
             try:
                 accepted = self._navigation_spec.set_goal(goal)
             except Exception as exc:
@@ -742,6 +740,20 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 }
                 self._record_terminal(task)
                 return "Error: navigation interface rejected the segment."
+            segment_started = time.monotonic()
+            remaining = min(self._segment_timeout_sec, task.deadline - segment_started)
+            if remaining <= 0:
+                try:
+                    self._navigation_spec.cancel_goal()
+                except Exception:
+                    pass
+                cancel.set()
+                task.segment_active = False
+                task.active = False
+                task.phase = "failed"
+                task.last_result = {"status": "timed-out", "reason": "task deadline expired"}
+                self._record_terminal(task)
+                return f"Task {task.task_id} stopped: task deadline expired during planning."
             worker = threading.Thread(
                 target=self._wait_for_segment,
                 args=(task, goal, step, full, cancel, segment_started, remaining),
