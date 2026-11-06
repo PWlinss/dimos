@@ -155,7 +155,8 @@ def test_terminal_tool_result_stops_stream_but_next_input_works():
     from types import SimpleNamespace
     agent = Agent(reset_history_on_human_input=True)
     agent.agent_idle = SimpleNamespace(publish=lambda _: None)
-    agent.agent = SimpleNamespace(publish=lambda _: None)
+    published = []
+    agent.agent = SimpleNamespace(publish=published.append)
     seen = []
     class Graph:
         def stream(self, state, stream_mode):
@@ -163,6 +164,7 @@ def test_terminal_tool_result_stops_stream_but_next_input_works():
             seen.append('unexpected next step')
     agent._process_message(Graph(), HumanMessage(content='first', additional_kwargs={'dimos_user_input': True}))
     assert not seen
+    assert published[-1].type == 'ai' and published[-1].content == 'stopped'
     class NextGraph:
         def stream(self, state, stream_mode):
             seen.append(state['messages'][-1].content)
@@ -192,4 +194,22 @@ def test_finish_terminal_marker_only_for_finished_or_no_active(monkeypatch):
     assert agent_module._is_terminal_tool_message(invoke())
     answer[0] = 'Error: cannot finish while a navigation segment is active.'
     assert not agent_module._is_terminal_tool_message(invoke())
+    agent.stop()
+
+
+def test_map_stale_terminal_reports_readable_failure():
+    from langchain_core.messages import HumanMessage, ToolMessage
+    from types import SimpleNamespace
+    agent = Agent()
+    published = []
+    agent.agent_idle = SimpleNamespace(publish=lambda _: None)
+    agent.agent = SimpleNamespace(publish=published.append)
+    class Graph:
+        def stream(self, state, stream_mode):
+            yield {"tools": {"messages": [ToolMessage(
+                content='{"dimos_terminal": true, "message": "Error: map_stale; no motion sent."}',
+                tool_call_id="x") ]}}
+    agent._process_message(Graph(), HumanMessage(content="go"))
+    assert published[-1].type == "ai"
+    assert "地图数据过期" in published[-1].content and "未启动" in published[-1].content
     agent.stop()

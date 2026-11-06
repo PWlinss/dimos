@@ -168,6 +168,7 @@ unitree_go2_nx_closed_loop = (
         ),
     )
     .transports({
+        ("lidar", PointCloud2): LCMTransport("/lidar", PointCloud2, queue_capacity=1),
         ("color_image", Image): LCMTransport("/color_image", Image, queue_capacity=1),
         ("global_map", PointCloud2): LCMTransport("/global_map", PointCloud2, queue_capacity=1),
         ("global_costmap", OccupancyGrid): LCMTransport("/global_costmap", OccupancyGrid, queue_capacity=1),

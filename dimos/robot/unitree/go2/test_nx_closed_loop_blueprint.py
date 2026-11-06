@@ -111,7 +111,7 @@ def test_web_stop_button_cancels_task_without_agent_or_ros() -> None:
 def test_nx_snapshot_transports_keep_latest_queue_after_worker_serialization() -> None:
     assert LCMTransport("/default_test", Image).lcm.config.queue_capacity == 10000
     transports = unitree_go2_nx_closed_loop.transport_map
-    for name, msg_type in (("color_image", Image), ("global_map", PointCloud2),
+    for name, msg_type in (("lidar", PointCloud2), ("color_image", Image), ("global_map", PointCloud2),
                            ("global_costmap", OccupancyGrid)):
         restored = pickle.loads(pickle.dumps(transports[(name, msg_type)]))
         assert restored.lcm.config.queue_capacity == 1
@@ -123,3 +123,50 @@ def test_closed_loop_disables_raw_lidar_visualization() -> None:
     atoms = unitree_go2_nx_closed_loop._active_blueprints
     transformer = next(atom for atom in atoms if atom.module is OdomPointCloudTransformer)
     assert transformer.kwargs["publish_raw_lidar"] is False
+
+
+def test_voxel_latest_frame_worker_drops_backlog() -> None:
+    import threading
+    from types import SimpleNamespace
+    from dimos.mapping.voxels import VoxelGridMapper
+
+    mapper = object.__new__(VoxelGridMapper)
+    mapper._frame_condition = threading.Condition()
+    mapper._pending_frame = None
+    mapper._frame_stopping = False
+    entered, release, done = threading.Event(), threading.Event(), threading.Event()
+    received = []
+
+    def slow(frame):
+        received.append(frame.ts)
+        if len(received) == 1:
+            entered.set()
+            release.wait(3)
+        elif frame.ts == 120:
+            raise ValueError("bad frame")
+        else:
+            done.set()
+
+    mapper._on_frame = slow
+    worker = threading.Thread(target=mapper._frame_loop)
+    worker.start()
+    try:
+        mapper._queue_frame(SimpleNamespace(ts=100))
+        assert entered.wait(3)
+        for ts in range(101, 121):
+            mapper._queue_frame(SimpleNamespace(ts=ts))
+        release.set()
+        import time
+        deadline = time.monotonic() + 3
+        while len(received) < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert received == [100, 120]
+        mapper._queue_frame(SimpleNamespace(ts=121))
+        assert done.wait(3)
+        assert received == [100, 120, 121]
+    finally:
+        with mapper._frame_condition:
+            mapper._frame_stopping = True
+            mapper._frame_condition.notify()
+        worker.join(3)
+        assert not worker.is_alive()

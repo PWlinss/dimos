@@ -19,7 +19,7 @@ from threading import Event, RLock, Thread
 from typing import TYPE_CHECKING, Any, Protocol
 import uuid
 
-from langchain_core.messages import HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.messages.base import BaseMessage
 from langchain_core.tools import StructuredTool
 from langgraph.graph.state import CompiledStateGraph
@@ -172,6 +172,15 @@ class Agent(Module[AgentConfig]):
                     self.agent.publish(msg)
                     if _is_terminal_tool_message(msg):
                         terminal = True
+                        result = json.loads(msg.content)["message"]
+                        text = (
+                            "地图数据过期，本次导航未启动，请等待地图恢复后重试。"
+                            if "map_stale" in result else result
+                        )
+                        reply = AIMessage(content=text)
+                        self._history.append(reply)
+                        pretty_print_langchain_message(reply)
+                        self.agent.publish(reply)
             if terminal:
                 break
 

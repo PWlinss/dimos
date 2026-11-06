@@ -48,6 +48,7 @@ class Config(ModuleConfig):
     device: str = "CUDA:0"
     carve_columns: bool = True
     load_path: str = ""
+    latest_only: bool = False
 
 
 class VoxelGridMapper(Module):
@@ -110,7 +111,15 @@ class VoxelGridMapper(Module):
             .subscribe()
         )
 
-        lidar_unsub = self.lidar.subscribe(self._on_frame)
+        if self.config.latest_only:
+            self._frame_condition = threading.Condition()
+            self._pending_frame = None
+            self._frame_stopping = False
+            self._frame_thread = threading.Thread(target=self._frame_loop, daemon=True)
+            self._frame_thread.start()
+            lidar_unsub = self.lidar.subscribe(self._queue_frame)
+        else:
+            lidar_unsub = self.lidar.subscribe(self._on_frame)
         self._disposables.add(Disposable(lidar_unsub))
 
         # If publish_interval > 0, publish on timer; otherwise publish on each frame
@@ -124,10 +133,37 @@ class VoxelGridMapper(Module):
     @rpc
     def stop(self) -> None:
         super().stop()
+        if self.config.latest_only:
+            with self._frame_condition:
+                self._frame_stopping = True
+                self._pending_frame = None
+                self._frame_condition.notify()
+            self._frame_thread.join()
         with self._map_lock:
             self._invalidate_map_cache()
             self.vbg = None
             self._voxel_hashmap = None
+
+    def _queue_frame(self, frame: PointCloud2) -> None:
+        with self._frame_condition:
+            if self._frame_stopping:
+                return
+            self._pending_frame = frame
+            self._frame_condition.notify()
+
+    def _frame_loop(self) -> None:
+        while True:
+            with self._frame_condition:
+                self._frame_condition.wait_for(
+                    lambda: self._frame_stopping or self._pending_frame is not None
+                )
+                if self._frame_stopping:
+                    return
+                frame, self._pending_frame = self._pending_frame, None
+            try:
+                self._on_frame(frame)
+            except Exception:
+                logger.exception("Failed to process lidar frame")
 
     def _on_frame(self, frame: PointCloud2) -> None:
         self.add_frame(frame)
