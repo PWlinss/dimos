@@ -127,3 +127,18 @@ def test_cache_status_and_recovery(module_and_pose):
     status = module.get_geometry_status()
     assert status['cloud']['updates'] == 2 and status['cloud']['age'] == 0
     assert locate(module, pose)['ok']
+
+def test_map_callback_between_clock_reads_is_not_falsely_stale(module_and_pose, monkeypatch):
+    module, pose, _, _ = module_and_pose
+    calls = 0
+    def clock():
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            module._on_map(SimpleNamespace(
+                frame_id='odom', ts=NOW + 0.05, as_numpy=lambda: (POINTS, None)
+            ))
+            return NOW
+        return NOW + 0.1
+    monkeypatch.setattr('dimos.navigation.nx_visual_goal_module.time.time', clock)
+    assert locate(module, pose)['ok']
