@@ -18,6 +18,9 @@ from dimos.msgs.nav_msgs import OccupancyGrid
 from dimos.msgs.sensor_msgs.PointCloud2 import PointCloud2
 from dimos.navigation.nx_visual_goal import CameraCalibration, VisualGoalError, resolve_visual_goal
 from dimos.navigation.replanning_a_star.min_cost_astar import min_cost_astar
+from dimos.utils.logging_config import setup_logger
+
+logger = setup_logger()
 
 
 class NxVisualGoalModule(Module):
@@ -28,6 +31,8 @@ class NxVisualGoalModule(Module):
         super().__init__()
         self._map: PointCloud2 | None = None
         self._costmap: OccupancyGrid | None = None
+        self._map_updates = 0
+        self._costmap_updates = 0
 
     @rpc
     def start(self) -> None:
@@ -38,9 +43,25 @@ class NxVisualGoalModule(Module):
 
     def _on_map(self, value: PointCloud2) -> None:
         self._map = value
+        self._map_updates += 1
 
     def _on_costmap(self, value: OccupancyGrid) -> None:
         self._costmap = value
+        self._costmap_updates += 1
+
+    @rpc
+    def get_geometry_status(self) -> dict:
+        cloud, costmap = self._map, self._costmap
+        now = time.time()
+        def info(value, count):
+            if value is None:
+                return {"ts": None, "age": None, "frame": None, "updates": count}
+            return {"ts": value.ts, "age": now - value.ts, "frame": value.frame_id, "updates": count}
+        return {
+            "now": now,
+            "cloud": info(cloud, self._map_updates),
+            "costmap": info(costmap, self._costmap_updates),
+        }
 
     @rpc
     def locate_visual_goal(
@@ -77,8 +98,17 @@ class NxVisualGoalModule(Module):
             return fail("map_unavailable")
         if cloud.frame_id != "odom" or costmap.frame_id != "odom":
             return fail("map_frame_mismatch")
+        now = time.time()
         if not 0 <= now - cloud.ts <= 3.0 or not 0 <= now - costmap.ts <= 3.0:
-            return fail("map_stale")
+            logger.warning(
+                "visual map stale", now=now, cloud_ts=cloud.ts, costmap_ts=costmap.ts,
+                cloud_age=now - cloud.ts, costmap_age=now - costmap.ts,
+            )
+            return {
+                "ok": False, "reason": "map_stale", "now": now,
+                "cloud_ts": cloud.ts, "cloud_age": now - cloud.ts,
+                "costmap_ts": costmap.ts, "costmap_age": now - costmap.ts,
+            }
         tf = self.tf.get("odom", "base_link", image_ts, 0.1)
         current = self.tf.get("odom", "base_link")
         if (

@@ -19,7 +19,7 @@ from threading import Event, RLock, Thread
 from typing import TYPE_CHECKING, Any, Protocol
 import uuid
 
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import HumanMessage, ToolMessage
 from langchain_core.messages.base import BaseMessage
 from langchain_core.tools import StructuredTool
 from langgraph.graph.state import CompiledStateGraph
@@ -163,12 +163,17 @@ class Agent(Module[AgentConfig]):
         pretty_print_langchain_message(message)
         self.agent.publish(message)
 
+        terminal = False
         for update in state_graph.stream({"messages": self._history}, stream_mode="updates"):
             for node_output in update.values():
                 for msg in node_output.get("messages", []):
                     self._history.append(msg)
                     pretty_print_langchain_message(msg)
                     self.agent.publish(msg)
+                    if _is_terminal_tool_message(msg):
+                        terminal = True
+            if terminal:
+                break
 
         if self.config.reset_history_on_human_input:
             # Keep text facts but bound retained image payloads to the two newest.
@@ -198,6 +203,16 @@ class AgentSpec(Spec, Protocol):
     def add_message(self, message: BaseMessage) -> None: ...
 
 
+def _is_terminal_tool_message(message: BaseMessage) -> bool:
+    if not isinstance(message, ToolMessage) or not isinstance(message.content, str):
+        return False
+    try:
+        value = json.loads(message.content)
+    except (ValueError, TypeError):
+        return False
+    return isinstance(value, dict) and value.get("dimos_terminal") is True
+
+
 def _get_tools_from_modules(
     agent: Agent, modules: list[RPCClient], rpc: RPCSpec
 ) -> list[StructuredTool]:
@@ -215,6 +230,15 @@ def _skill_to_tool(agent: Agent, skill: SkillInfo, rpc: RPCSpec) -> StructuredTo
             result = rpc_call(*args, **kwargs)
         except Exception as e:
             return f"Exception: Error: {e}"
+
+        terminal_stop = skill.func_name == "stop_navigation"
+        terminal_stale = (
+            skill.func_name == "navigate_to_visual_point"
+            and isinstance(result, str)
+            and "Error: map_stale;" in result
+        )
+        if skill.class_name == "NXClosedLoopNavigationSkillContainer" and (terminal_stop or terminal_stale):
+            return json.dumps({"dimos_terminal": True, "message": str(result)})
 
         if result is None:
             return "It has started. You will be updated later."

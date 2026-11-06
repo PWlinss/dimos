@@ -116,3 +116,14 @@ def test_floor_only_has_explicit_failure(module_and_pose):
     module, pose, _, _ = module_and_pose
     module._map.as_numpy = lambda: (np.array([[2, 0, -0.3]] * 3), None)
     assert locate(module, pose)["reason"] == "no_target_surface"
+
+def test_cache_status_and_recovery(module_and_pose):
+    module, pose, _, _ = module_and_pose
+    module._map.ts = NOW - 4
+    failed = locate(module, pose)
+    assert failed['reason'] == 'map_stale' and failed['cloud_age'] == 4
+    assert failed['costmap_age'] == 0
+    module._on_map(SimpleNamespace(frame_id='odom', ts=NOW, as_numpy=lambda: (POINTS, None)))
+    status = module.get_geometry_status()
+    assert status['cloud']['updates'] == 2 and status['cloud']['age'] == 0
+    assert locate(module, pose)['ok']

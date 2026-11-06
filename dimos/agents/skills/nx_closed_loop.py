@@ -427,7 +427,10 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         except Exception as exc:
             return f"Error: visual localization failed: {exc}; no motion sent."
         if not result.get("ok"):
-            return f"Error: {result.get('reason', 'visual localization failed')}; no motion sent."
+            reason = result.get("reason", "visual localization failed")
+            if reason == "map_stale":
+                return self._close_without_motion(task, "Error: map_stale; no motion sent.")
+            return f"Error: {reason}; no motion sent."
         try:
             target = result["target_odom"]
             target_x, target_y, standoff = (

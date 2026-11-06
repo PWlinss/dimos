@@ -630,3 +630,19 @@ def test_old_camera_frame_delivered_late_is_not_new_observation() -> None:
     assert skill._wait_for_post_result_image(result_time, threading.Event()) is None
     skill._on_color_image(FakeImage(time.time() + 10.0))
     assert skill._wait_for_post_result_image(result_time, threading.Event()) is None
+
+def test_map_stale_terminates_task_without_motion() -> None:
+    from types import SimpleNamespace
+    skill = _skill()
+    skill._expire_task = lambda task: None
+    task = skill._new_task('fridge')
+    task.observation_id = 'frame'
+    task.observation = SimpleNamespace(data=SimpleNamespace(shape=(360, 640, 3)), ts=time.time())
+    task.observation_pose = {'frame_id': 'odom'}
+    skill._visual_goal = SimpleNamespace(locate_visual_goal=lambda *args: {'ok': False, 'reason': 'map_stale'})
+    assert 'map_stale' in skill.navigate_to_visual_point('frame', [.5, .5])
+    assert not task.active and task.phase == 'failed'
+    assert not skill._navigation_spec.goals
+    assert skill._new_task('fridge') is None
+    skill._on_human_input('new task')
+    assert skill._new_task('fridge') is not None

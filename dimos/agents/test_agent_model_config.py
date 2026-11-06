@@ -149,3 +149,24 @@ def test_new_human_resets_context_and_old_task_callback_is_dropped() -> None:
     assert len(seen) == 1
     assert all(message.content != "old result" for message in agent._history)
     agent.stop()
+
+def test_terminal_tool_result_stops_stream_but_next_input_works():
+    from langchain_core.messages import HumanMessage, ToolMessage
+    from types import SimpleNamespace
+    agent = Agent(reset_history_on_human_input=True)
+    agent.agent_idle = SimpleNamespace(publish=lambda _: None)
+    agent.agent = SimpleNamespace(publish=lambda _: None)
+    seen = []
+    class Graph:
+        def stream(self, state, stream_mode):
+            yield {'tools': {'messages': [ToolMessage(content='{"dimos_terminal": true, "message": "stopped"}', tool_call_id='x')]}}
+            seen.append('unexpected next step')
+    agent._process_message(Graph(), HumanMessage(content='first', additional_kwargs={'dimos_user_input': True}))
+    assert not seen
+    class NextGraph:
+        def stream(self, state, stream_mode):
+            seen.append(state['messages'][-1].content)
+            return []
+    agent._process_message(NextGraph(), HumanMessage(content='next', additional_kwargs={'dimos_user_input': True}))
+    assert seen == ['next']
+    agent.stop()
