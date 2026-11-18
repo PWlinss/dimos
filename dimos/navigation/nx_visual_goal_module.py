@@ -16,6 +16,8 @@ from dimos.core.module import Module
 from dimos.core.stream import In
 from dimos.msgs.nav_msgs import OccupancyGrid
 from dimos.msgs.sensor_msgs.PointCloud2 import PointCloud2
+from dimos.navigation.frontier_exploration import WavefrontFrontierExplorer
+from dimos.msgs.geometry_msgs import Vector3
 from dimos.navigation.nx_visual_goal import CameraCalibration, VisualGoalError, resolve_visual_goal
 from dimos.navigation.replanning_a_star.min_cost_astar import min_cost_astar
 from dimos.utils.logging_config import setup_logger
@@ -62,6 +64,49 @@ class NxVisualGoalModule(Module):
             "cloud": info(cloud, self._map_updates),
             "costmap": info(costmap, self._costmap_updates),
         }
+
+    @rpc
+    def frontier_candidates(self, x: float, y: float) -> dict:
+        """Return reachable observed viewpoints near frontier centroids; never publish goals."""
+        costmap = self._costmap
+        if costmap is None or costmap.frame_id != "odom" or not 0 <= time.time() - costmap.ts <= 3:
+            return {"ok": False, "reason": "map_stale_or_unavailable"}
+        if costmap.resolution <= 0 or costmap.grid.ndim != 2 or not costmap.grid.size:
+            return {"ok": False, "reason": "invalid_costmap"}
+        q = costmap.origin.orientation
+        if not np.allclose([q.x, q.y, q.z, abs(q.w)], [0, 0, 0, 1], atol=1e-4):
+            return {"ok": False, "reason": "rotated_costmap_unsupported"}
+        start_cell = costmap.world_to_grid(Vector3(x, y, 0))
+        if not (0 <= start_cell.x < costmap.width and 0 <= start_cell.y < costmap.height):
+            return {"ok": False, "reason": "pose_outside_costmap"}
+        radius = float(os.environ.get("DIMOS_NX_VISUAL_FOOTPRINT_RADIUS_M", "0.35"))
+        if not math.isfinite(radius) or radius <= 0:
+            return {"ok": False, "reason": "invalid_footprint_radius"}
+        cells = math.ceil(radius / costmap.resolution)
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2*cells+1, 2*cells+1))
+        blocked = cv2.dilate((costmap.grid != 0).astype(np.uint8), kernel, borderType=cv2.BORDER_CONSTANT, borderValue=1)
+        if blocked[int(start_cell.y), int(start_cell.x)]:
+            return {"ok": False, "reason": "pose_not_safe"}
+        # Four-connected free cells are a conservative subset of planner reachability.
+        reachable = (blocked == 0).astype(np.uint8)
+        cv2.floodFill(reachable, None, (int(start_cell.x), int(start_cell.y)), 2, flags=4)
+        free_y, free_x = np.where(reachable == 2)
+        frontiers = WavefrontFrontierExplorer().detect_frontiers(Vector3(x, y, 0), costmap)
+        points = []
+        for frontier in frontiers:
+            grid = costmap.world_to_grid(frontier)
+            distances = (free_x-grid.x)**2 + (free_y-grid.y)**2
+            if not distances.size:
+                break
+            index = int(np.argmin(distances))
+            if math.sqrt(float(distances[index])) * costmap.resolution > max(1.5, radius*3):
+                continue
+            point = costmap.grid_to_world(Vector3(float(free_x[index]), float(free_y[index]), 0))
+            points.append({"x": point.x, "y": point.y,
+                           "yaw": math.atan2(frontier.y-point.y, frontier.x-point.x)})
+            if len(points) >= 10:
+                break
+        return {"ok": True, "candidates": points}
 
     @rpc
     def locate_visual_goal(

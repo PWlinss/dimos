@@ -88,6 +88,9 @@ class FakeAgent:
         self.messages: list[Any] = []
         self.event = threading.Event()
 
+    def invalidate_navigation(self, task_id: str) -> None:
+        pass
+
     def add_message(self, message: Any) -> None:
         self.messages.append(message)
         self.event.set()
@@ -123,6 +126,7 @@ def _skill(
     skill._task = None
     skill._candidates = {}
     skill._human_input_count = 0
+    skill._last_human_input = ""
     skill._last_started_input_count = None
     nav = nav or FakeNavigation()
     skill._navigation_spec = nav
@@ -197,7 +201,7 @@ def test_full_planner_goal_is_not_a_straight_line_intermediate() -> None:
     thread = threading.Thread(target=_feed_images, args=(skill, stop), daemon=True)
     thread.start()
     try:
-        assert "started" in skill.navigate_to_candidate(candidate_id)
+        assert "started" in skill.navigate_to_candidate(candidate_id)["message"]
         assert skill._agent_spec.event.wait(1.0)
         assert nav.goals[0].position.x == 3.5
         assert "full_candidate_reached=True" in skill._agent_spec.messages[-1].content[0]["text"]
@@ -246,7 +250,7 @@ def test_stale_frame_fails_terminally_and_stop_cancels_task() -> None:
     )
     skill._on_color_image(FakeImage())  # type: ignore[arg-type]
     candidate_id = _candidate_id(skill.navigate_with_text("chair"))
-    assert "started" in skill.navigate_to_candidate(candidate_id)
+    assert "started" in skill.navigate_to_candidate(candidate_id)["message"]
     assert skill._agent_spec.event.wait(1.0)
     assert "no fresh post-result camera image" in skill._agent_spec.messages[-1].content[0]["text"]
     assert "no active navigation task" in skill.finish_navigation_task("visually confirmed", True)
@@ -262,7 +266,7 @@ def test_stale_frame_fails_terminally_and_stop_cancels_task() -> None:
         ],
     )
     candidate_id = _candidate_id(skill.navigate_with_text("chair"))
-    assert "started" in skill.navigate_to_candidate(candidate_id)
+    assert "started" in skill.navigate_to_candidate(candidate_id)["message"]
     assert "cancelled the active task" in skill.stop_navigation()
     assert nav.cancel_count == 1
     assert "no active navigation task" in skill.finish_navigation_task()
@@ -292,7 +296,7 @@ def test_cancel_during_post_result_image_wait_suppresses_result_callback() -> No
         image_timeout=0.2,
     )
     candidate_id = _candidate_id(skill.navigate_with_text("chair"))
-    assert "started" in skill.navigate_to_candidate(candidate_id)
+    assert "started" in skill.navigate_to_candidate(candidate_id)["message"]
     time.sleep(0.03)  # Let the worker reach its post-result image wait.
     assert "cancelled the active task" in skill.stop_navigation()
     skill._on_color_image(FakeImage())  # type: ignore[arg-type]
@@ -310,7 +314,7 @@ def test_segment_timeout_without_camera_image_reports_one_terminal_failure() -> 
     )
     skill._segment_timeout_sec = 0.03
     candidate_id = _candidate_id(skill.navigate_with_text("chair"))
-    assert "started" in skill.navigate_to_candidate(candidate_id)
+    assert "started" in skill.navigate_to_candidate(candidate_id)["message"]
     assert skill._agent_spec.event.wait(1.0)
     assert len(skill._agent_spec.messages) == 1
     text = skill._agent_spec.messages[0].content[0]["text"]
@@ -332,7 +336,7 @@ def test_idle_before_arrived_signal_accepts_fresh_odom_at_segment_goal() -> None
     image_thread = threading.Thread(target=_feed_images, args=(skill, stop_images), daemon=True)
     image_thread.start()
     try:
-        assert "started" in skill.navigate_to_candidate(candidate_id)
+        assert "started" in skill.navigate_to_candidate(candidate_id)["message"]
         assert skill._agent_spec.event.wait(1.0)
         text = skill._agent_spec.messages[-1].content[0]["text"]
         assert "status=arrived" in text
@@ -378,7 +382,7 @@ def test_replaced_task_cannot_cancel_or_message_for_new_task() -> None:
     skill._segment_timeout_sec = 0.5
     old_candidate = _candidate_id(skill.navigate_with_text("first goal"))
     old_task_id = skill._task.task_id
-    assert "started" in skill.navigate_to_candidate(old_candidate)
+    assert "started" in skill.navigate_to_candidate(old_candidate)["message"]
 
     skill._on_human_input("replace the destination")
     nav.reached = True
@@ -391,7 +395,7 @@ def test_replaced_task_cannot_cancel_or_message_for_new_task() -> None:
     image_thread = threading.Thread(target=_feed_images, args=(skill, stop_images), daemon=True)
     image_thread.start()
     try:
-        assert "started" in skill.navigate_to_candidate(new_candidate)
+        assert "started" in skill.navigate_to_candidate(new_candidate)["message"]
         assert skill._agent_spec.event.wait(1.0)
         time.sleep(0.05)
         assert len(skill._agent_spec.messages) == 1
@@ -433,7 +437,7 @@ def test_step_budget_and_segment_timeout_are_terminal() -> None:
     image_thread = threading.Thread(target=_feed_images, args=(skill, stop_images), daemon=True)
     image_thread.start()
     try:
-        assert "started" in skill.navigate_to_candidate(candidate_id)
+        assert "started" in skill.navigate_to_candidate(candidate_id)["message"]
         assert skill._agent_spec.event.wait(1.0)
         text = skill._agent_spec.messages[-1].content[0]["text"]
         assert "timed-out" in text
@@ -473,7 +477,7 @@ def test_no_progress_recovers_once_with_new_goal_and_original_budget() -> None:
     thread = threading.Thread(target=_feed_images, args=(skill, stop), daemon=True)
     thread.start()
     try:
-        assert "started" in skill.navigate_to_candidate(candidate_id)
+        assert "started" in skill.navigate_to_candidate(candidate_id)["message"]
         assert skill._agent_spec.event.wait(1)
         assert skill._task.active and skill._task.phase == "recovering"
         assert "cannot be retried" in skill.navigate_to_candidate(candidate_id)
@@ -481,7 +485,7 @@ def test_no_progress_recovers_once_with_new_goal_and_original_budget() -> None:
             skill._task, "visual", 1.0, {"pos_x": 0, "pos_y": 1, "coordinate_frame": "odom"}
         )
         skill._agent_spec.event.clear()
-        assert "started" in skill.navigate_to_candidate(alternative.candidate_id)
+        assert "started" in skill.navigate_to_candidate(alternative.candidate_id)["message"]
         assert skill._agent_spec.event.wait(1)
         assert not skill._task.active
         assert skill._task.steps == 2 and skill._task.recoveries == 1
@@ -564,7 +568,7 @@ def test_detour_travelled_distance_bounds_segment() -> None:
     thread = threading.Thread(target=_feed_images, args=(skill, stop), daemon=True)
     thread.start()
     try:
-        assert "started" in skill.navigate_to_candidate(candidate_id)
+        assert "started" in skill.navigate_to_candidate(candidate_id)["message"]
         skill._on_odom(
             PoseStamped(frame_id="odom", position=Vector3(0, 1.1, 0), orientation=Quaternion())
         )
@@ -599,7 +603,7 @@ def test_last_partial_segment_immediately_exhausts_task_budget() -> None:
     thread = threading.Thread(target=_feed_images, args=(skill, stop), daemon=True)
     thread.start()
     try:
-        assert "started" in skill.navigate_to_candidate(candidate_id)
+        assert "started" in skill.navigate_to_candidate(candidate_id)["message"]
         skill._on_odom(
             PoseStamped(frame_id="odom", position=Vector3(0.6, 0, 0), orientation=Quaternion())
         )
@@ -692,7 +696,7 @@ def test_planning_delay_does_not_consume_motion_grace(monkeypatch) -> None:
         def __init__(self, target, args, daemon): captured.append(args)
         def start(self): pass
     monkeypatch.setattr('dimos.agents.skills.nx_closed_loop.threading.Thread', FakeThread)
-    assert 'started' in skill.navigate_to_candidate(candidate.candidate_id)
+    assert "started" in skill.navigate_to_candidate(candidate.candidate_id)["message"]
     assert captured[0][-2] == 113.0
     assert captured[0][-1] == skill._segment_timeout_sec
     assert task.segment_active
@@ -770,3 +774,19 @@ def test_turn_progress_budget_cannot_allow_unlimited_spinning(monkeypatch) -> No
     skill._wait_for_post_result_image = lambda *args: None
     skill._wait_for_segment(task, goal, 1, True, Cancel(), 0.0, 15.0)
     assert nav.cancel_count == 1 and clock[0] < 6.0
+
+
+def test_frontier_search_requires_explicit_intent_and_respects_visited():
+    from types import SimpleNamespace
+    skill = _skill()
+    task = skill._new_task("find target")
+    assert task is not None
+    skill._visual_goal = SimpleNamespace(frontier_candidates=lambda x, y: {
+        "ok": True, "candidates": [{"x": 1.0, "y": 0.0, "yaw": 0.0}, {"x": 2.0, "y": 0.0, "yaw": 0.0}]})
+    assert "explicit" in skill.search_frontiers()
+    task.exploration_allowed = True
+    task.visited_frontiers.append((1.0, 0.0))
+    result = skill.search_frontiers()
+    assert "(2.00, 0.00)" in result and "(1.00, 0.00)" not in result
+    task.steps = skill._max_steps
+    assert "budget exhausted" in skill.search_frontiers()

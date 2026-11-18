@@ -142,3 +142,16 @@ def test_map_callback_between_clock_reads_is_not_falsely_stale(module_and_pose, 
         return NOW + 0.1
     monkeypatch.setattr('dimos.navigation.nx_visual_goal_module.time.time', clock)
     assert locate(module, pose)['ok']
+
+
+def test_frontier_viewpoints_are_known_clear_and_reachable(module_and_pose):
+    module, _, _, _ = module_and_pose
+    module._costmap.grid[:, 55:] = -1
+    result = module.frontier_candidates(0.0, 0.0)
+    assert result["ok"] and result["candidates"]
+    for point in result["candidates"]:
+        cell = module._costmap.world_to_grid(Vector3(point["x"], point["y"], 0))
+        assert module._costmap.grid[int(cell.y), int(cell.x)] == 0
+        assert point["x"] < 3.2
+    module._costmap.ts = NOW - 10
+    assert not module.frontier_candidates(0.0, 0.0)["ok"]

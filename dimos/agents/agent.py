@@ -66,6 +66,7 @@ class Agent(Module[AgentConfig]):
         self._state_graph = None
         self._message_queue = Queue()
         self._input_generation = 0
+        self._cancelled_navigation_task: str | None = None
         self._history = []
         self._thread = Thread(
             target=self._thread_loop,
@@ -134,6 +135,10 @@ class Agent(Module[AgentConfig]):
     def add_message(self, message: BaseMessage) -> None:
         self._message_queue.put(message)
 
+    @rpc
+    def invalidate_navigation(self, task_id: str) -> None:
+        self._cancelled_navigation_task = task_id
+
     def _thread_loop(self) -> None:
         while not self._stop_event.is_set():
             try:
@@ -150,6 +155,11 @@ class Agent(Module[AgentConfig]):
         self, state_graph: CompiledStateGraph[Any, Any, Any, Any], message: BaseMessage
     ) -> None:
         generation = message.additional_kwargs.get("dimos_navigation_generation")
+        task_id = message.additional_kwargs.get("dimos_navigation_task_id")
+        if task_id is not None and task_id == self._cancelled_navigation_task:
+            if self._message_queue.empty():
+                self.agent_idle.publish(True)
+            return
         if generation is not None and generation != self._input_generation:
             if self._message_queue.empty():
                 self.agent_idle.publish(True)
@@ -164,12 +174,15 @@ class Agent(Module[AgentConfig]):
         self.agent.publish(message)
 
         terminal = False
+        yield_segment = False
         for update in state_graph.stream({"messages": self._history}, stream_mode="updates"):
             for node_output in update.values():
                 for msg in node_output.get("messages", []):
                     self._history.append(msg)
                     pretty_print_langchain_message(msg)
                     self.agent.publish(msg)
+                    if _is_yield_segment_message(msg):
+                        yield_segment = True
                     if _is_terminal_tool_message(msg):
                         terminal = True
                         result = json.loads(msg.content)["message"]
@@ -182,6 +195,8 @@ class Agent(Module[AgentConfig]):
                 self._history.append(reply)
                 pretty_print_langchain_message(reply)
                 self.agent.publish(reply)
+                break
+            if yield_segment:
                 break
 
         if self.config.reset_history_on_human_input:
@@ -210,6 +225,16 @@ class Agent(Module[AgentConfig]):
 
 class AgentSpec(Spec, Protocol):
     def add_message(self, message: BaseMessage) -> None: ...
+
+
+def _is_yield_segment_message(message: BaseMessage) -> bool:
+    if not isinstance(message, ToolMessage) or not isinstance(message.content, str):
+        return False
+    try:
+        value = json.loads(message.content)
+    except (ValueError, TypeError):
+        return False
+    return isinstance(value, dict) and value.get("__dimos_yield_segment__") is True
 
 
 def _is_terminal_tool_message(message: BaseMessage) -> bool:
@@ -258,6 +283,9 @@ def _skill_to_tool(agent: Agent, skill: SkillInfo, rpc: RPCSpec) -> StructuredTo
 
         if result is None:
             return "It has started. You will be updated later."
+
+        if isinstance(result, dict) and result.get("__dimos_yield_segment__") is True:
+            return json.dumps(result)
 
         if isinstance(result, dict) and result.get("__dimos_tool_image__") is True:
             return [{"type": "text", "text": result["text"]}, *result["image"]]

@@ -231,3 +231,73 @@ def test_terminal_reply_follows_all_tool_results():
     agent._process_message(Graph(), HumanMessage(content="go"))
     assert [item.type for item in published] == ["human", "tool", "tool", "ai"]
     agent.stop()
+
+
+def test_segment_yield_preserves_tool_results_and_resumes_callback():
+    from langchain_core.messages import HumanMessage, ToolMessage
+    from types import SimpleNamespace
+    agent = Agent()
+    idle, published, seen = [], [], []
+    agent.agent_idle = SimpleNamespace(publish=idle.append)
+    agent.agent = SimpleNamespace(publish=published.append)
+    class Graph:
+        def stream(self, state, stream_mode):
+            yield {"tools": {"messages": [
+                ToolMessage(content='{"__dimos_yield_segment__": true, "task_id": "t", "segment_id": "s"}', tool_call_id="a"),
+                ToolMessage(content="other", tool_call_id="b"),
+            ]}}
+            seen.append("unexpected polling")
+    agent._process_message(Graph(), HumanMessage(content="go"))
+    assert not seen
+    assert [m.type for m in published] == ["human", "tool", "tool"]
+    assert idle[-1] is True
+    class CallbackGraph:
+        def stream(self, state, stream_mode):
+            seen.append(state["messages"][-1].content)
+            return []
+    agent._process_message(CallbackGraph(), HumanMessage(content="segment result", additional_kwargs={"dimos_navigation_generation": 0}))
+    assert seen == ["segment result"]
+    agent.stop()
+
+
+def test_cancelled_navigation_callback_is_ignored():
+    from langchain_core.messages import HumanMessage
+    from types import SimpleNamespace
+    agent = Agent()
+    seen = []
+    agent.agent_idle = SimpleNamespace(publish=lambda _: None)
+    agent.agent = SimpleNamespace(publish=lambda _: None)
+    agent.invalidate_navigation("cancelled")
+    class Graph:
+        def stream(self, state, stream_mode):
+            seen.append(state)
+            return []
+    agent._process_message(Graph(), HumanMessage(content="late", additional_kwargs={
+        "dimos_navigation_generation": 0, "dimos_navigation_task_id": "cancelled"}))
+    assert not seen
+    agent.stop()
+
+
+def test_immediate_queued_callback_resumes_after_yield():
+    from langchain_core.messages import HumanMessage, ToolMessage
+    from types import SimpleNamespace
+    agent = Agent()
+    observed = []
+    agent.agent_idle = SimpleNamespace(publish=lambda _: None)
+    agent.agent = SimpleNamespace(publish=lambda _: None)
+    callback = HumanMessage(content="result", additional_kwargs={"dimos_navigation_generation": 0})
+    class Graph:
+        def stream(self, state, stream_mode):
+            agent.add_message(callback)
+            yield {"tools": {"messages": [ToolMessage(
+                content='{"__dimos_yield_segment__":true,"task_id":"t","segment_id":"s"}', tool_call_id="a")]}}
+            raise AssertionError("must yield before next model call")
+    agent._process_message(Graph(), HumanMessage(content="go"))
+    assert agent._message_queue.qsize() == 1
+    class NextGraph:
+        def stream(self, state, stream_mode):
+            observed.append(state["messages"][-1].content)
+            return []
+    agent._process_message(NextGraph(), agent._message_queue.get_nowait())
+    assert observed == ["result"]
+    agent.stop()

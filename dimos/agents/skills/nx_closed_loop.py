@@ -40,6 +40,10 @@ from dimos.spec.utils import Spec
 from dimos.types.robot_location import RobotLocation
 
 
+class NXAgentSpec(AgentSpec, Protocol):
+    def invalidate_navigation(self, task_id: str) -> None: ...
+
+
 class SpatialMemorySpec(Spec, Protocol):
     def get_visualization_snapshot(self) -> dict[str, Any]: ...
     def query_by_text(self, text: str, limit: int = 5) -> list[dict[str, Any]]: ...
@@ -48,6 +52,7 @@ class SpatialMemorySpec(Spec, Protocol):
 
 
 class VisualGoalSpec(Spec, Protocol):
+    def frontier_candidates(self, x: float, y: float) -> dict[str, Any]: ...
     def locate_visual_goal(
         self,
         observation_id: str,
@@ -110,6 +115,8 @@ class _Task:
     last_motion_ts: float = 0.0
     travelled_distance: float = 0.0
     failed_positions: list[tuple[float, float]] = field(default_factory=list)
+    visited_frontiers: list[tuple[float, float]] = field(default_factory=list)
+    exploration_allowed: bool = False
     recoveries: int = 0
     visual_target: tuple[float, float, float] | None = None
     scene_id: str = "session"
@@ -127,7 +134,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
 
     _spatial_memory: SpatialMemorySpec
     _navigation_spec: NavigationSpec
-    _agent_spec: AgentSpec
+    _agent_spec: NXAgentSpec
     _visual_goal: VisualGoalSpec
     human_input: In[str]
 
@@ -175,6 +182,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         self._candidates: dict[str, _Candidate] = {}
         self._latest_image_received_monotonic: float | None = None
         self._human_input_count = 0
+        self._last_human_input = ""
         self._last_started_input_count: int | None = None
 
     def _valid_task(self) -> _Task | None:
@@ -277,6 +285,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         if message.strip():
             with self._task_lock:
                 self._human_input_count += 1
+                self._last_human_input = message
 
     @staticmethod
     def _metadata(row: dict[str, Any]) -> dict[str, Any]:
@@ -375,7 +384,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         """
         if not self._skill_started:
             return "Error: navigation is not started."
-        if not goal.strip() or goal_type not in ("object", "place"):
+        if not goal.strip() or goal_type not in ("object", "place", "exploration"):
             return "Error: provide a goal and goal_type object or place."
         error = self._odom_error()
         if error:
@@ -384,6 +393,9 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         if task is None:
             return "Error: a navigation task has already started for the current user request."
         task.goal_type = goal_type
+        text = self._last_human_input.lower()
+        task.exploration_allowed = (any(word in text for word in ("探索", "搜寻", "搜索", "寻找", "查找", "explore", "search", "find"))
+                                    and not any(word in text for word in ("不要探索", "不探索", "禁止探索", "不要搜索", "仅搜索记忆", "search memory only", "do not explore", "do not search")))
         image = self._wait_for_post_result_image(task.started, threading.Event())
         with self._task_lock:
             if self._task is not task or not task.active:
@@ -402,7 +414,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             }
 
     @skill
-    def navigate_to_visual_point(self, observation_id: str, point: list[float]) -> str:
+    def navigate_to_visual_point(self, observation_id: str, point: list[float]) -> str | dict[str, Any]:
         """Use a normalized image point from the current observation to approach a visible object.
 
         Args:
@@ -645,7 +657,38 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         return metadata
 
     @skill
-    def navigate_to_candidate(self, candidate_id: str) -> str:
+    def search_frontiers(self) -> Any:
+        """Find reachable unexplored observation points for an explicitly requested exploration or search."""
+        task = self._valid_task()
+        if task is None or not task.exploration_allowed:
+            return "Error: frontier exploration requires an explicit user exploration or search request."
+        if task.segment_active:
+            return "Error: wait for the current navigation segment."
+        if task.steps >= self._max_steps:
+            return "Error: exploration step budget exhausted."
+        if self._odom_error() or self._latest_odom is None:
+            return "Error: fresh odometry unavailable."
+        odom = self._latest_odom
+        result = self._visual_goal.frontier_candidates(odom.position.x, odom.position.y)
+        if not result.get("ok"):
+            return f"Error: frontier search failed: {result.get('reason')}."
+        candidates = []
+        for row in result.get("candidates", []):
+            x, y = row["x"], row["y"]
+            if any(math.hypot(x-a, y-b) < 0.5 for a, b in task.visited_frontiers + task.failed_positions):
+                continue
+            candidate = self._add_candidate(task, "frontier", 1.0, {
+                "pos_x": x, "pos_y": y, "pos_z": odom.position.z,
+                "rot_z": row["yaw"], "coordinate_frame": self._goal_frame_id,
+            })
+            if candidate:
+                candidates.append(candidate)
+        if not candidates:
+            return "No reachable unvisited frontier observation points found."
+        return "\n".join(f"{c.candidate_id}: frontier observation point ({c.x:.2f}, {c.y:.2f})" for c in candidates)
+
+    @skill
+    def navigate_to_candidate(self, candidate_id: str) -> str | dict[str, Any]:
         """Navigate one bounded segment toward a candidate from the active task.
 
         Args:
@@ -655,6 +698,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         if task is None:
             return "Error: no active navigation task."
         with self._task_lock:
+            if self._task is not task or not task.active:
+                return "Error: navigation task cancelled or replaced."
             candidate = self._candidates.get(candidate_id)
             if candidate is None or candidate.task_id != task.task_id:
                 return "Error: candidate ID is invalid or belongs to another task."
@@ -695,6 +740,11 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 task.last_result = {"status": "failed", "reason": "non-finite odometry"}
                 self._record_terminal(task)
                 return "Error: current odometry is non-finite."
+            if candidate.source == "frontier" and any(
+                math.hypot(candidate.x - x, candidate.y - y) < 0.5
+                for x, y in task.visited_frontiers
+            ):
+                return "Error: this frontier observation point was already visited."
             if candidate_id in task.failed_candidates or any(
                 math.hypot(candidate.x - x, candidate.y - y) < 0.25
                 for x, y in task.failed_positions
@@ -760,7 +810,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 daemon=True,
             )
             worker.start()
-        return f"Task {task.task_id}, step {step} started toward candidate {candidate_id}; segment is capped at {self._max_segment_distance:.1f} m. Await the result before choosing the next step."
+        return {"__dimos_yield_segment__": True, "task_id": task.task_id, "segment_id": task.segment_id, "message": f"Task {task.task_id}, step {step} started toward candidate {candidate_id}; segment is capped at {self._max_segment_distance:.1f} m. Await the result before choosing the next step."}
 
     def _wait_for_segment(
         self,
@@ -874,6 +924,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         with self._task_lock:
             if self._task is not task or not task.active or cancel.is_set():
                 return
+            if result == "arrived" and task.source == "frontier":
+                task.visited_frontiers.append((goal.position.x, goal.position.y))
             if result != "arrived":
                 result_time = time.monotonic()
                 try:
@@ -1009,7 +1061,9 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         remaining_steps = max(0, self._max_steps - task.steps)
         remaining_time = max(0.0, task.deadline - time.monotonic())
         can_continue = task.active and remaining_steps > 0 and remaining_time > 0.0
-        if (
+        if can_continue and full and task.source == "frontier":
+            next_action = "Inspect the image, finish if the target is confirmed, otherwise call search_frontiers for another unvisited point or finish with the coverage and limit reached."
+        elif (
             task.active
             and full
             and remaining_time > 0
@@ -1129,6 +1183,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 except Exception:
                     return "Error: could not stop navigation."
                 task.active = False
+                self._agent_spec.invalidate_navigation(task.task_id)
                 task.phase = "failed"
                 task.last_result = {
                     **task.last_result,
@@ -1136,7 +1191,17 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 }
                 self._record_terminal(task)
                 return f"Task {task.task_id} finished without confirmation. {reason}".strip()
-            if task.goal_type == "place":
+            if task.goal_type == "exploration":
+                if not reason.strip():
+                    return "Error: exploration completion requires a coverage or limit reason."
+                self._navigation_spec.cancel_goal()
+                task.active = False
+                task.phase = "completed"
+                self._agent_spec.invalidate_navigation(task.task_id)
+                task.verification = "coverage_reported"
+                self._record_terminal(task)
+                return f"Task {task.task_id} completed; verification={task.verification}. {reason}"
+            if task.goal_type == "place" and not (task.exploration_allowed and task.source == "frontier"):
                 if task.last_result.get("status") != "arrived":
                     return "Error: success requires geometric arrival at a candidate."
                 if task.source != "saved_location":
@@ -1157,6 +1222,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                     self._navigation_spec.cancel_goal()
                 except Exception:
                     return "Error: could not stop navigation."
+                self._agent_spec.invalidate_navigation(task.task_id)
                 task.verification = "geometric_confirmed"
                 task.active = False
                 task.phase = "completed"
@@ -1178,6 +1244,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 self._navigation_spec.cancel_goal()
             except Exception:
                 return "Error: could not stop navigation."
+            self._agent_spec.invalidate_navigation(task.task_id)
             task.verification = "agent_confirmed"
             task.active = False
             task.phase = "completed"
@@ -1192,6 +1259,10 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             task = self._task
             if task is not None and task.active:
                 task.active = False
+                try:
+                    self._agent_spec.invalidate_navigation(task.task_id)
+                except Exception:
+                    pass
                 task.phase = "cancelled"
                 task.last_result = {**task.last_result, "terminal_reason": "user cancelled"}
                 if task.cancel:
