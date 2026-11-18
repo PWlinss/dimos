@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import math
+import heapq
 import os
 import time
 
@@ -100,7 +101,7 @@ class NxVisualGoalModule(Module):
         adjacent_obstacle = cv2.dilate((grid > 99).astype(np.uint8), neighborhood)
         mask = ((grid == -1) & (adjacent_free != 0) & (adjacent_obstacle == 0)).astype(np.uint8)
         count, _, stats, centers = cv2.connectedComponentsWithStats(mask, connectivity=8)
-        labels = sorted(range(1, count), key=lambda i: stats[i, cv2.CC_STAT_AREA], reverse=True)[:10]
+        labels = heapq.nlargest(10, range(1, count), key=lambda i: stats[i, cv2.CC_STAT_AREA])
         points = []
         for label in labels:
             if stats[label, cv2.CC_STAT_AREA] < max(1, int(0.5 / costmap.resolution)):

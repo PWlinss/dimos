@@ -665,15 +665,33 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
     @skill
     def search_frontiers(self) -> Any:
         """Find reachable unexplored observation points for an explicitly requested exploration or search."""
+        def terminal(message: str) -> dict[str, Any]:
+            return {"dimos_terminal": True, "message": message}
+
         task = self._valid_task()
-        if task is None or not task.exploration_allowed:
+        if task is None:
+            return terminal("探索任务已结束，请重新发起探索。")
+        if not task.exploration_allowed:
             return "Error: frontier exploration requires an explicit user exploration or search request."
+
+        def fail(reason: str, message: str) -> Any:
+            with self._task_lock:
+                if self._task is not task or not task.active:
+                    return terminal("探索任务已结束。")
+                if task.segment_active:
+                    return "Error: wait for the current navigation segment."
+                task.active = False
+                task.phase = "failed"
+                task.last_result = {"status": "failed", "reason": reason}
+                self._record_terminal(task)
+            return terminal(message)
+
         if task.segment_active:
             return "Error: wait for the current navigation segment."
         if task.steps >= self._max_steps:
-            return "Error: exploration step budget exhausted."
+            return fail("exploration step budget exhausted", "探索已停止：达到步数限制。")
         if self._odom_error() or self._latest_odom is None:
-            return "Error: fresh odometry unavailable."
+            return fail("fresh odometry unavailable", "探索已停止：定位数据不可用或已过期。")
         odom = self._latest_odom
         try:
             result = self._visual_goal.frontier_candidates(odom.position.x, odom.position.y)
@@ -681,16 +699,16 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         except Exception as exc:
             reason = f"frontier service unavailable: {type(exc).__name__}"
         if reason:
-            with self._task_lock:
-                if self._task is task and task.active:
-                    task.active = False
-                    task.phase = "failed"
-                    task.last_result = {"status": "failed", "reason": f"frontier search failed: {reason}"}
-                    self._record_terminal(task)
-            return f"Exploration stopped: frontier search failed: {reason}. Report this failure to the user."
+            if reason == "pose_not_safe":
+                message = "探索已停止：当前位置周围没有足够的安全空间。"
+            elif reason == "map_stale_or_unavailable":
+                message = "探索已停止：地图不可用或已过期。"
+            else:
+                message = f"探索已停止：无法获取安全探索点（{reason}）。"
+            return fail(f"frontier search failed: {reason}", message)
         with self._task_lock:
             if self._task is not task or not task.active:
-                return "Error: navigation task cancelled or replaced."
+                return terminal("探索任务已结束。")
             if task.segment_active:
                 return "Error: wait for the current navigation segment."
             if task.steps >= self._max_steps or time.monotonic() >= task.deadline:
@@ -698,7 +716,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 task.phase = "failed"
                 task.last_result = {"status": "timed-out", "reason": "exploration budget exhausted"}
                 self._record_terminal(task)
-                return "Exploration stopped: budget exhausted. Report the coverage and limit to the user."
+                return terminal("探索已停止：达到时间或步数限制。")
             candidates = []
             for row in result.get("candidates", [])[:10]:
                 x, y = row["x"], row["y"]
@@ -714,13 +732,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 if candidate:
                     candidates.append(candidate)
         if not candidates:
-            with self._task_lock:
-                if self._task is task and task.active:
-                    task.active = False
-                    task.phase = "failed"
-                    task.last_result = {"status": "failed", "reason": "no reachable unvisited frontiers"}
-                    self._record_terminal(task)
-            return "Exploration stopped: no reachable unvisited frontier observation points found. Report the coverage and limit to the user."
+            return fail("no reachable unvisited frontiers", "探索已停止：没有可到达且未访问的探索点。")
         yaw = odom.orientation.to_euler().z
         lines = []
         for candidate in candidates:

@@ -301,3 +301,29 @@ def test_immediate_queued_callback_resumes_after_yield():
     agent._process_message(NextGraph(), agent._message_queue.get_nowait())
     assert observed == ["result"]
     agent.stop()
+
+
+def test_frontier_terminal_wrapper_stops_graph_after_all_tool_messages(monkeypatch):
+    from types import SimpleNamespace
+    from langchain_core.messages import HumanMessage, ToolMessage
+    from dimos.agents import agent as agent_module
+    from dimos.core.module import SkillInfo
+    monkeypatch.setattr(agent_module, "RpcCall", lambda *args: lambda **kwargs: {
+        "dimos_terminal": True, "message": "探索已停止：地图不可用或已过期。"})
+    agent = Agent()
+    published, seen = [], []
+    agent.agent_idle = SimpleNamespace(publish=lambda _: None)
+    agent.agent = SimpleNamespace(publish=published.append)
+    tool = agent_module._skill_to_tool(agent, SkillInfo(
+        "NXClosedLoopNavigationSkillContainer", "search_frontiers",
+        '{"type":"object","properties":{}}'), object())
+    result = tool.invoke({"type": "tool_call", "name": "search_frontiers", "args": {}, "id": "a"})
+    class Graph:
+        def stream(self, state, stream_mode):
+            yield {"tools": {"messages": [result, ToolMessage(content="other", tool_call_id="b")]}}
+            seen.append("retried")
+    agent._process_message(Graph(), HumanMessage(content="探索"))
+    assert not seen
+    assert [m.type for m in published] == ["human", "tool", "tool", "ai"]
+    assert published[-1].content == "探索已停止：地图不可用或已过期。"
+    agent.stop()

@@ -790,7 +790,7 @@ def test_frontier_search_requires_explicit_intent_and_respects_visited():
     result = skill.search_frontiers()
     assert "(2.00, 0.00)" in result and "(1.00, 0.00)" not in result
     task.steps = skill._max_steps
-    assert "budget exhausted" in skill.search_frontiers()
+    assert skill.search_frontiers()["dimos_terminal"] is True
 
 
 def test_stop_cancels_before_failing_invalidation_and_finish_survives():
@@ -851,7 +851,21 @@ def test_frontier_failure_is_terminal_and_cannot_retry():
         calls.append(1)
         return {"ok": True, "candidates": []}
     skill._visual_goal = SimpleNamespace(frontier_candidates=lookup)
-    assert "stopped" in skill.search_frontiers()
+    assert skill.search_frontiers()["dimos_terminal"] is True
     assert not task.active and task.last_result["status"] == "failed"
     skill.search_frontiers()
     assert len(calls) == 1
+
+
+def test_frontier_failure_does_not_terminate_new_active_segment():
+    from types import SimpleNamespace
+    skill = _skill()
+    skill._expire_task = lambda task: None
+    task = skill._new_task("explore")
+    task.exploration_allowed = True
+    def lookup(x, y):
+        task.segment_active = True
+        return {"ok": False, "reason": "pose_not_safe"}
+    skill._visual_goal = SimpleNamespace(frontier_candidates=lookup)
+    assert "wait" in skill.search_frontiers()
+    assert task.active
