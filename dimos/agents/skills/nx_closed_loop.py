@@ -675,16 +675,30 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         if self._odom_error() or self._latest_odom is None:
             return "Error: fresh odometry unavailable."
         odom = self._latest_odom
-        result = self._visual_goal.frontier_candidates(odom.position.x, odom.position.y)
-        if not result.get("ok"):
-            return f"Error: frontier search failed: {result.get('reason')}."
+        try:
+            result = self._visual_goal.frontier_candidates(odom.position.x, odom.position.y)
+            reason = None if result.get("ok") else str(result.get("reason", "unknown"))
+        except Exception as exc:
+            reason = f"frontier service unavailable: {type(exc).__name__}"
+        if reason:
+            with self._task_lock:
+                if self._task is task and task.active:
+                    task.active = False
+                    task.phase = "failed"
+                    task.last_result = {"status": "failed", "reason": f"frontier search failed: {reason}"}
+                    self._record_terminal(task)
+            return f"Exploration stopped: frontier search failed: {reason}. Report this failure to the user."
         with self._task_lock:
             if self._task is not task or not task.active:
                 return "Error: navigation task cancelled or replaced."
             if task.segment_active:
                 return "Error: wait for the current navigation segment."
             if task.steps >= self._max_steps or time.monotonic() >= task.deadline:
-                return "Error: exploration budget exhausted."
+                task.active = False
+                task.phase = "failed"
+                task.last_result = {"status": "timed-out", "reason": "exploration budget exhausted"}
+                self._record_terminal(task)
+                return "Exploration stopped: budget exhausted. Report the coverage and limit to the user."
             candidates = []
             for row in result.get("candidates", [])[:10]:
                 x, y = row["x"], row["y"]
@@ -700,7 +714,13 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 if candidate:
                     candidates.append(candidate)
         if not candidates:
-            return "No reachable unvisited frontier observation points found."
+            with self._task_lock:
+                if self._task is task and task.active:
+                    task.active = False
+                    task.phase = "failed"
+                    task.last_result = {"status": "failed", "reason": "no reachable unvisited frontiers"}
+                    self._record_terminal(task)
+            return "Exploration stopped: no reachable unvisited frontier observation points found. Report the coverage and limit to the user."
         yaw = odom.orientation.to_euler().z
         lines = []
         for candidate in candidates:

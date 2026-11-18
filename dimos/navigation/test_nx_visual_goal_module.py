@@ -155,3 +155,15 @@ def test_frontier_viewpoints_are_known_clear_and_reachable(module_and_pose):
         assert point["x"] < 3.2
     module._costmap.ts = NOW - 10
     assert not module.frontier_candidates(0.0, 0.0)["ok"]
+
+
+def test_frontier_large_map_is_bounded_and_uses_reachable_space(module_and_pose):
+    module, _, _, _ = module_and_pose
+    module._costmap = OccupancyGrid(
+        grid=np.zeros((1000, 1000), dtype=np.int8), resolution=0.05,
+        origin=Pose(-25, -25, 0), frame_id="odom", ts=NOW,
+    )
+    module._costmap.grid[:, 650:] = -1
+    result = module.frontier_candidates(0, 0)
+    assert result["ok"] and result["candidates"]
+    assert all(point["x"] < 7.5 for point in result["candidates"])

@@ -838,3 +838,20 @@ def test_frontier_intent_from_user_request(text, expected):
     skill._last_human_input = text
     skill.start_navigation_task(text)
     assert skill._task.exploration_allowed is expected
+
+
+def test_frontier_failure_is_terminal_and_cannot_retry():
+    from types import SimpleNamespace
+    skill = _skill()
+    skill._expire_task = lambda task: None
+    task = skill._new_task("explore")
+    task.exploration_allowed = True
+    calls = []
+    def lookup(x, y):
+        calls.append(1)
+        return {"ok": True, "candidates": []}
+    skill._visual_goal = SimpleNamespace(frontier_candidates=lookup)
+    assert "stopped" in skill.search_frontiers()
+    assert not task.active and task.last_result["status"] == "failed"
+    skill.search_frontiers()
+    assert len(calls) == 1
