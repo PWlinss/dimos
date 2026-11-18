@@ -779,6 +779,7 @@ def test_turn_progress_budget_cannot_allow_unlimited_spinning(monkeypatch) -> No
 def test_frontier_search_requires_explicit_intent_and_respects_visited():
     from types import SimpleNamespace
     skill = _skill()
+    skill._expire_task = lambda task: None
     task = skill._new_task("find target")
     assert task is not None
     skill._visual_goal = SimpleNamespace(frontier_candidates=lambda x, y: {
@@ -790,3 +791,50 @@ def test_frontier_search_requires_explicit_intent_and_respects_visited():
     assert "(2.00, 0.00)" in result and "(1.00, 0.00)" not in result
     task.steps = skill._max_steps
     assert "budget exhausted" in skill.search_frontiers()
+
+
+def test_stop_cancels_before_failing_invalidation_and_finish_survives():
+    skill = _skill()
+    skill._expire_task = lambda task: None
+    task = skill._new_task("explore")
+    task.segment_active = True
+    task.cancel = threading.Event()
+    class FailingAgent:
+        def invalidate_navigation(self, task_id):
+            assert task.cancel.is_set() and skill._navigation_spec.cancelled
+            raise RuntimeError("offline")
+    skill._agent_spec = FailingAgent()
+    assert skill.stop_navigation().startswith("Stopped")
+    assert task.phase == "cancelled" and not task.active
+    skill._human_input_count += 1
+    task = skill._new_task("explore")
+    task.goal_type = "exploration"
+    result = skill.finish_navigation_task("partial coverage", success=True)
+    assert "completed" in result and task.phase == "completed" and not task.active
+
+
+def test_frontier_rpc_rechecks_cancellation_and_segment():
+    from types import SimpleNamespace
+    skill = _skill()
+    skill._expire_task = lambda task: None
+    task = skill._new_task("find target")
+    task.exploration_allowed = True
+    def lookup(x, y):
+        task.segment_active = True
+        return {"ok": True, "candidates": [{"x": 1, "y": 0, "yaw": 0}]}
+    skill._visual_goal = SimpleNamespace(frontier_candidates=lookup)
+    assert "wait" in skill.search_frontiers()
+    assert not skill._candidates
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("找一下杯子", True), ("找找椅子", True), ("去没去过的地方", True),
+    ("不要找杯子", False), ("不去没去过的地方", False), ("仅搜索记忆", False),
+])
+def test_frontier_intent_from_user_request(text, expected):
+    skill = _skill()
+    skill._expire_task = lambda task: None
+    skill._wait_for_post_result_image = lambda *args: None
+    skill._last_human_input = text
+    skill.start_navigation_task(text)
+    assert skill._task.exploration_allowed is expected

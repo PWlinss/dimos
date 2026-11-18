@@ -107,7 +107,9 @@ For each NEW request call start_navigation_task with the exact user goal and goa
 (object, place, or exploration for an explicit area exploration). It returns a fresh image and observation_id; it does not search or move.
 If the object is visible, choose normalized image coordinates [u,v] and call
 navigate_to_visual_point with that observation_id. Never invent object coordinates or depth.
-For a saved place or a nonvisible target use search_memory. Historical poses are viewpoints,
+For an ordinary named saved place use search_memory. For an explicit exploration, search,
+or request to go somewhere unvisited, if the target is unseen use search_frontiers first.
+Historical poses are viewpoints,
 not object positions. Select a candidate and use navigate_to_candidate; do not infer success.
 Wait for the asynchronous segment result and its fresh image; do not poll or start overlapping
 segments. Each result identifies its task, segment and observation. After a safe partial
@@ -120,7 +122,11 @@ is reached; if not, use navigate_to_visual_point on the visible object. For an o
 finish_navigation_task(success=True, reason=your visual assessment). For an exact saved place,
 finish only after geometric arrival. Report the outcome. Idle is not arrival. If image,
 localization, safety, or navigation fails, report the reason; never silently restart a task.
-For explicit exploration or search for an unseen target, use search_frontiers to find reachable observation points and navigate one segment at a time. Inspect each new image. Never treat memory similarity as proof. Finish object or unsaved place searches only on observed evidence; for area exploration report observed coverage and the limit reached. Stop requests take priority. Do not use raw velocities or unlisted motion tools.
+Use frontier points one segment at a time and inspect each new image. Never treat memory
+similarity as proof. Finish object or unsaved place searches only on observed evidence.
+For area exploration report observed partial coverage and why it stopped, such as no reachable
+frontier or the step/time limit. Stop requests take priority. Do not use raw velocities
+or unlisted motion tools.
 State queries call get_navigation_state; tag requests use tag_location.
 """
 

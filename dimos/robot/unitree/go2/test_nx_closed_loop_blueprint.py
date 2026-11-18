@@ -62,6 +62,7 @@ def test_closed_loop_exposes_only_task_tools_and_prompt_describes_feedback() -> 
         "navigate_to_visual_point",
         "navigate_with_text",
         "search_memory",
+        "search_frontiers",
         "navigate_to_candidate",
         "observe",
         "finish_navigation_task",
@@ -72,7 +73,8 @@ def test_closed_loop_exposes_only_task_tools_and_prompt_describes_feedback() -> 
     prompt = next(atom for atom in atoms if atom.module is Agent).kwargs["system_prompt"]
     assert all(name in prompt for name in skills)
     assert "observation_id" in prompt and "asynchronous segment result" in prompt
-    assert "independent verification" in prompt
+    assert "latest fresh image" in prompt and "geometric arrival" in prompt
+    assert "begin_exploration" not in skills and "end_exploration" not in skills
     assert "never silently restart" in prompt
 
 

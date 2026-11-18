@@ -380,12 +380,12 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
 
         Args:
             goal: User's destination or object.
-            goal_type: object or place; a saved named location is a place.
+            goal_type: object, place, or exploration for an explicit area exploration.
         """
         if not self._skill_started:
             return "Error: navigation is not started."
         if not goal.strip() or goal_type not in ("object", "place", "exploration"):
-            return "Error: provide a goal and goal_type object or place."
+            return "Error: provide a goal and goal_type object, place, or exploration."
         error = self._odom_error()
         if error:
             return error
@@ -394,8 +394,14 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             return "Error: a navigation task has already started for the current user request."
         task.goal_type = goal_type
         text = self._last_human_input.lower()
-        task.exploration_allowed = (any(word in text for word in ("探索", "搜寻", "搜索", "寻找", "查找", "explore", "search", "find"))
-                                    and not any(word in text for word in ("不要探索", "不探索", "禁止探索", "不要搜索", "仅搜索记忆", "search memory only", "do not explore", "do not search")))
+        positive = ("探索", "搜寻", "搜索", "寻找", "查找", "找一下", "找找", "没去过",
+                    "explore", "search", "find")
+        negative = ("不要探索", "不探索", "禁止探索", "不要搜索", "不要寻找", "不要找",
+                    "别找", "不要去没去过", "不去没去过", "仅搜索记忆", "search memory only",
+                    "do not explore", "do not search", "don't explore", "don't search")
+        task.exploration_allowed = any(word in text for word in positive) and not any(
+            word in text for word in negative
+        )
         image = self._wait_for_post_result_image(task.started, threading.Event())
         with self._task_lock:
             if self._task is not task or not task.active:
@@ -672,27 +678,48 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         result = self._visual_goal.frontier_candidates(odom.position.x, odom.position.y)
         if not result.get("ok"):
             return f"Error: frontier search failed: {result.get('reason')}."
-        candidates = []
-        for row in result.get("candidates", []):
-            x, y = row["x"], row["y"]
-            if any(math.hypot(x-a, y-b) < 0.5 for a, b in task.visited_frontiers + task.failed_positions):
-                continue
-            candidate = self._add_candidate(task, "frontier", 1.0, {
-                "pos_x": x, "pos_y": y, "pos_z": odom.position.z,
-                "rot_z": row["yaw"], "coordinate_frame": self._goal_frame_id,
-            })
-            if candidate:
-                candidates.append(candidate)
+        with self._task_lock:
+            if self._task is not task or not task.active:
+                return "Error: navigation task cancelled or replaced."
+            if task.segment_active:
+                return "Error: wait for the current navigation segment."
+            if task.steps >= self._max_steps or time.monotonic() >= task.deadline:
+                return "Error: exploration budget exhausted."
+            candidates = []
+            for row in result.get("candidates", [])[:10]:
+                x, y = row["x"], row["y"]
+                excluded = task.visited_frontiers + task.failed_positions + [
+                    (candidate.x, candidate.y) for candidate in candidates
+                ]
+                if any(math.hypot(x - a, y - b) < 0.5 for a, b in excluded):
+                    continue
+                candidate = self._add_candidate(task, "frontier", 1.0, {
+                    "pos_x": x, "pos_y": y, "pos_z": odom.position.z,
+                    "rot_z": row["yaw"], "coordinate_frame": self._goal_frame_id,
+                })
+                if candidate:
+                    candidates.append(candidate)
         if not candidates:
             return "No reachable unvisited frontier observation points found."
-        return "\n".join(f"{c.candidate_id}: frontier observation point ({c.x:.2f}, {c.y:.2f})" for c in candidates)
+        yaw = odom.orientation.to_euler().z
+        lines = []
+        for candidate in candidates:
+            dx, dy = candidate.x - odom.position.x, candidate.y - odom.position.y
+            bearing = math.atan2(math.sin(math.atan2(dy, dx) - yaw),
+                                 math.cos(math.atan2(dy, dx) - yaw))
+            lines.append(
+                f"{candidate.candidate_id}: frontier observation point "
+                f"({candidate.x:.2f}, {candidate.y:.2f}), distance={math.hypot(dx, dy):.2f} m, "
+                f"relative bearing={math.degrees(bearing):.0f} deg (positive left)"
+            )
+        return "\n".join(lines)
 
     @skill
     def navigate_to_candidate(self, candidate_id: str) -> str | dict[str, Any]:
         """Navigate one bounded segment toward a candidate from the active task.
 
         Args:
-            candidate_id: Opaque ID returned by memory search for this active task.
+            candidate_id: Opaque ID returned by memory search or frontier search for this active task.
         """
         task = self._valid_task()
         if task is None:
@@ -810,7 +837,16 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 daemon=True,
             )
             worker.start()
-        return {"__dimos_yield_segment__": True, "task_id": task.task_id, "segment_id": task.segment_id, "message": f"Task {task.task_id}, step {step} started toward candidate {candidate_id}; segment is capped at {self._max_segment_distance:.1f} m. Await the result before choosing the next step."}
+        return {
+            "__dimos_yield_segment__": True,
+            "task_id": task.task_id,
+            "segment_id": task.segment_id,
+            "message": (
+                f"Task {task.task_id}, step {step} started toward candidate {candidate_id}; "
+                f"segment is capped at {self._max_segment_distance:.1f} m. "
+                "Await the result before choosing the next step."
+            ),
+        }
 
     def _wait_for_segment(
         self,
@@ -1163,6 +1199,12 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 "image": image.agent_encode(),
             }
 
+    def _invalidate_callback(self, task_id: str) -> None:
+        try:
+            self._agent_spec.invalidate_navigation(task_id)
+        except Exception:
+            logging.getLogger(__name__).warning("Could not invalidate navigation callback")
+
     @skill
     def finish_navigation_task(self, reason: str = "", success: bool = False) -> str:
         """Finish an object task based on its latest fresh observation.
@@ -1183,23 +1225,26 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 except Exception:
                     return "Error: could not stop navigation."
                 task.active = False
-                self._agent_spec.invalidate_navigation(task.task_id)
                 task.phase = "failed"
                 task.last_result = {
                     **task.last_result,
                     "terminal_reason": reason or "not confirmed",
                 }
                 self._record_terminal(task)
+                self._invalidate_callback(task.task_id)
                 return f"Task {task.task_id} finished without confirmation. {reason}".strip()
             if task.goal_type == "exploration":
                 if not reason.strip():
                     return "Error: exploration completion requires a coverage or limit reason."
-                self._navigation_spec.cancel_goal()
+                try:
+                    self._navigation_spec.cancel_goal()
+                except Exception:
+                    return "Error: could not stop navigation."
                 task.active = False
                 task.phase = "completed"
-                self._agent_spec.invalidate_navigation(task.task_id)
                 task.verification = "coverage_reported"
                 self._record_terminal(task)
+                self._invalidate_callback(task.task_id)
                 return f"Task {task.task_id} completed; verification={task.verification}. {reason}"
             if task.goal_type == "place" and not (task.exploration_allowed and task.source == "frontier"):
                 if task.last_result.get("status") != "arrived":
@@ -1222,11 +1267,11 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                     self._navigation_spec.cancel_goal()
                 except Exception:
                     return "Error: could not stop navigation."
-                self._agent_spec.invalidate_navigation(task.task_id)
                 task.verification = "geometric_confirmed"
                 task.active = False
                 task.phase = "completed"
                 self._record_terminal(task)
+                self._invalidate_callback(task.task_id)
                 return f"Task {task.task_id} completed; verification={task.verification}."
             if not reason.strip():
                 return "Error: object completion requires a reason based on the latest image."
@@ -1244,12 +1289,12 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 self._navigation_spec.cancel_goal()
             except Exception:
                 return "Error: could not stop navigation."
-            self._agent_spec.invalidate_navigation(task.task_id)
             task.verification = "agent_confirmed"
             task.active = False
             task.phase = "completed"
             task.last_result = {**task.last_result, "terminal_reason": reason}
             self._record_terminal(task)
+            self._invalidate_callback(task.task_id)
             return f"Task {task.task_id} completed; verification={task.verification}."
 
     @skill
@@ -1259,10 +1304,6 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             task = self._task
             if task is not None and task.active:
                 task.active = False
-                try:
-                    self._agent_spec.invalidate_navigation(task.task_id)
-                except Exception:
-                    pass
                 task.phase = "cancelled"
                 task.last_result = {**task.last_result, "terminal_reason": "user cancelled"}
                 if task.cancel:
@@ -1273,6 +1314,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                     except Exception:
                         pass
                 self._record_terminal(task)
+                self._invalidate_callback(task.task_id)
         return "Stopped navigation and cancelled the active task."
 
     @skill
