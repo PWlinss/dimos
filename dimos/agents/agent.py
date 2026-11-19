@@ -385,7 +385,7 @@ def _skill_to_tool(agent: Agent, skill: SkillInfo, rpc: RPCSpec) -> StructuredTo
             return json.dumps({"dimos_terminal": True, "message": str(result)})
 
         if (skill.class_name == "NXClosedLoopNavigationSkillContainer"
-                and skill.func_name == "search_frontiers"
+                and skill.func_name in ("search_frontiers", "inspect_arrival")
                 and isinstance(result, dict) and result.get("dimos_terminal") is True):
             return json.dumps(result, ensure_ascii=False)
 

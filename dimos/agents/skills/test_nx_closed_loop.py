@@ -881,3 +881,104 @@ def test_navigation_fence_blocks_old_turn_until_prepared() -> None:
     skill.prepare_agent_turn()
     assert skill._new_task("new") is not None
     assert finished.wait(1)
+
+
+def _inspection_task() -> tuple[Any, Any]:
+    from dimos.agents.skills.nx_closed_loop import _Task
+    skill = _skill(image_timeout=3.0)
+    skill._verifier_model = "test-model"
+    skill._wait_for_post_result_image = lambda start, cancel: FakeImage()
+    task = _Task("inspect-task", "机房", time.monotonic(), time.monotonic() + 20)
+    task.goal_type = "place"
+    task.inspection = True
+    task.source = "saved_location"
+    skill._task = task
+    candidate = skill._add_candidate(task, "saved_location", 1.0, {
+        "pos_x": 0, "pos_y": 0, "coordinate_frame": "odom"
+    })
+    assert candidate is not None
+    task.candidate_id = candidate.candidate_id
+    image = FakeImage()
+    skill._latest_image_received_monotonic = time.monotonic()
+    observation_id = "arrival-frame"
+    task.observation_id = observation_id
+    task.observation = image
+    task.last_observed_image_received_monotonic = time.monotonic()
+    task.last_result = {"status": "arrived", "full_candidate_reached": True,
+                        "observation_id": observation_id}
+    return skill, task
+
+
+def test_inspection_requires_arrival_and_correct_purpose(monkeypatch: Any) -> None:
+    from dimos.agents.skills import site_inspection
+    calls: list[Any] = []
+    monkeypatch.setattr(site_inspection, "inspect_site", lambda *args: calls.append(args))
+    skill, task = _inspection_task()
+    task.last_result["status"] = "partial"
+    assert "Error:" in skill.inspect_arrival()
+    task.last_result["status"] = "arrived"
+    task.inspection = False
+    assert "Error:" in skill.inspect_arrival()
+    assert not calls
+
+
+def test_inspection_reports_once_and_blocks_early_finish(monkeypatch: Any) -> None:
+    from dimos.agents.skills import site_inspection
+    calls: list[Any] = []
+    monkeypatch.setattr(site_inspection, "inspect_site", lambda *args: calls.append(args) or "巡检结果")
+    skill, task = _inspection_task()
+    assert "inspect_arrival" in skill.finish_navigation_task(success=True)
+    assert skill.inspect_arrival() == {"dimos_terminal": True, "message": "巡检结果"}
+    assert len(calls) == 1
+    assert "Error:" in skill.inspect_arrival()
+    assert task.phase == "completed"
+
+
+def test_cancel_during_inspection_discards_late_report(monkeypatch: Any) -> None:
+    from dimos.agents.skills import site_inspection
+    entered, release = threading.Event(), threading.Event()
+    def inspect(*args: Any) -> str:
+        entered.set()
+        assert release.wait(2)
+        return "late report"
+    monkeypatch.setattr(site_inspection, "inspect_site", inspect)
+    skill, task = _inspection_task()
+    output: list[Any] = []
+    thread = threading.Thread(target=lambda: output.append(skill.inspect_arrival()))
+    thread.start()
+    assert entered.wait(2)
+    skill.stop_navigation()
+    release.set()
+    thread.join(2)
+    assert task.phase == "cancelled"
+    assert "discarded" in output[0]
+
+
+def test_inspection_memory_requires_exact_task_name_without_visual_fallback() -> None:
+    skill, task = _inspection_task()
+    queried: list[str] = []
+    skill._spatial_memory.query_by_text = lambda query, limit=5: queried.append(query) or []
+    assert "exact" in skill.search_memory("other")
+    assert "not found" in skill.search_memory(task.query)
+    assert not queried
+
+
+def test_inspection_uses_new_frame_after_arrival(monkeypatch: Any) -> None:
+    from dimos.agents.skills import site_inspection
+    skill, task = _inspection_task()
+    arrival_image = task.observation
+    new_image = FakeImage()
+    skill._wait_for_post_result_image = lambda start, cancel: new_image
+    used: list[Any] = []
+    monkeypatch.setattr(site_inspection, "inspect_site", lambda model, image, location: used.append(image) or "ok")
+    assert skill.inspect_arrival()["message"] == "ok"
+    assert used == [new_image] and used[0] is not arrival_image
+
+
+def test_inspection_blocks_motion_and_frontier_after_start() -> None:
+    skill, task = _inspection_task()
+    task.inspection_attempted = True
+    task.exploration_allowed = True
+    assert "navigation is unavailable" in skill.navigate_to_candidate(task.candidate_id)
+    assert "exact saved location" in skill.search_frontiers()
+    assert not skill._navigation_spec.goals

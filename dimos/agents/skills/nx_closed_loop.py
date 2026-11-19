@@ -18,6 +18,7 @@ import json
 import logging
 import math
 import os
+import re
 from pathlib import Path
 import threading
 import time
@@ -123,6 +124,8 @@ class _Task:
     session_id: str = ""
     input_generation: int = 0
     ledger_written: bool = False
+    inspection: bool = False
+    inspection_attempted: bool = False
 
 
 class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
@@ -376,12 +379,13 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         return task.observation_id
 
     @skill
-    def start_navigation_task(self, goal: str, goal_type: str = "object") -> Any:
+    def start_navigation_task(self, goal: str, goal_type: str = "object", inspection: bool = False) -> Any:
         """Start a navigation task and receive a fresh image; no memory search or motion.
 
         Args:
             goal: User's destination or object.
             goal_type: object, place, or exploration for an explicit area exploration.
+            inspection: True only when the user explicitly requests inspection at a saved place.
         """
         if not self._skill_started:
             return "Error: navigation is not started."
@@ -395,6 +399,14 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             return "Error: a navigation task has already started for the current user request."
         task.goal_type = goal_type
         text = self._last_human_input.lower()
+        inspection_positive = re.search(r"巡检|巡视|检查|\binspect(?:ion)?\b", text)
+        inspection_negative = re.search(
+            r"(?:不要|不用|无需|不必|禁止|别|不进行|不做).{0,6}(?:巡检|巡视|检查)|"
+            r"(?:do not|don't|never|no|without)\s+(?:an?\s+)?inspect(?:ion)?\b", text
+        )
+        task.inspection = bool(inspection and inspection_positive and not inspection_negative)
+        if task.inspection:
+            task.goal_type = "place"
         positive = ("探索", "搜寻", "搜索", "寻找", "查找", "找一下", "找找", "没去过",
                     "explore", "search", "find")
         negative = ("不要探索", "不探索", "禁止探索", "不要搜索", "不要寻找", "不要找",
@@ -431,6 +443,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         task = self._valid_task()
         if task is None:
             return "Error: no active navigation task."
+        if task.inspection:
+            return "Error: inspection requires an exact saved location."
         if task.segment_active or observation_id != task.observation_id:
             return "Error: observation is stale or navigation is active."
         if len(point) != 2 or not all(math.isfinite(v) and 0 <= v <= 1 for v in point):
@@ -574,6 +588,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             return "Error: no active navigation task. Start one with start_navigation_task."
         if not query.strip():
             return "Error: query must not be empty."
+        if task.inspection and query.strip() != task.query:
+            return "Error: inspection requires the exact requested saved place name."
         # Scene-scoped persistent memory must be explicitly selected by the launcher.
         if not os.getenv("DIMOS_NX_SCENE_MEMORY") and query.strip() not in getattr(
             self, "_session_tags", {}
@@ -587,6 +603,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 for row in locations
                 if isinstance(row, dict) and row.get("name") == query.strip()
             ]
+            if task.inspection and not exact:
+                return "Error: requested saved place not found; no motion was sent."
             rows = [] if exact else self._spatial_memory.query_by_text(query.strip(), limit=5)
             previews = (
                 {}
@@ -672,6 +690,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         task = self._valid_task()
         if task is None:
             return terminal("探索任务已结束，请重新发起探索。")
+        if task.inspection:
+            return "Error: inspection requires an exact saved location."
         if not task.exploration_allowed:
             return "Error: frontier exploration requires an explicit user exploration or search request."
 
@@ -760,9 +780,13 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         with self._task_lock:
             if self._task is not task or not task.active:
                 return "Error: navigation task cancelled or replaced."
+            if task.inspection_attempted:
+                return "Error: inspection has started; navigation is unavailable."
             candidate = self._candidates.get(candidate_id)
             if candidate is None or candidate.task_id != task.task_id:
                 return "Error: candidate ID is invalid or belongs to another task."
+            if task.inspection and candidate.source != "saved_location":
+                return "Error: inspection requires an exact saved location."
             if task.segment_active:
                 return "Error: a navigation segment is already active."
             if task.steps >= self._max_steps:
@@ -1074,6 +1098,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                     "task_id": task.task_id,
                     "segment_id": task.segment_id,
                     "status": result,
+                    "full_candidate_reached": full_reached,
                     "reason": result,
                     "start_pose": task.segment_start,
                     "final_pose": pose,
@@ -1144,6 +1169,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 "otherwise call navigate_to_visual_point if visible, search another candidate, "
                 "or finish unsuccessfully."
             )
+        elif task.active and full and remaining_time > 0 and task.inspection and task.source == "saved_location":
+            next_action = "Call inspect_arrival now to inspect this saved place."
         elif task.active and full and remaining_time > 0:
             next_action = "Inspect the image and call finish_navigation_task with your decision and reason."
         elif can_continue and task.phase == "recovering":
@@ -1238,6 +1265,66 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         except Exception:
             logging.getLogger(__name__).warning("Could not invalidate navigation callback")
 
+    def _saved_place_arrival_error(self, task: _Task) -> str | None:
+        if task.last_result.get("status") != "arrived":
+            return "Error: success requires geometric arrival at a candidate."
+        if task.source != "saved_location":
+            return "Error: place completion requires arrival at an exact saved location."
+        candidate = self._candidates.get(task.candidate_id or "")
+        current = self._latest_odom
+        if (self._odom_error() or current is None or candidate is None
+                or math.hypot(current.position.x - candidate.x, current.position.y - candidate.y) > 0.25):
+            return "Error: fresh odometry does not confirm arrival at the saved place."
+        return None
+
+    @skill
+    def inspect_arrival(self) -> str | dict[str, Any]:
+        """Inspect the fresh post-arrival image at the requested saved place."""
+        with self._task_lock:
+            task = self._valid_task()
+            if (task is None or self._turn_fenced or task.input_generation != self._human_input_count
+                    or not task.inspection or task.goal_type != "place"):
+                return "Error: no active saved-place inspection task."
+            if task.segment_active or task.inspection_attempted:
+                return "Error: inspection unavailable or already attempted."
+            error = self._saved_place_arrival_error(task)
+            if error:
+                return error
+            if not task.last_result.get("full_candidate_reached"):
+                return "Error: full arrival at the saved place is required."
+            task.inspection_attempted = True
+            cancel = threading.Event()
+            task.cancel = cancel
+            capture_start = time.monotonic()
+        image = self._wait_for_post_result_image(capture_start, cancel)
+        with self._task_lock:
+            if (self._valid_task() is not task or self._turn_fenced or cancel.is_set()
+                    or task.input_generation != self._human_input_count):
+                return "Error: inspection cancelled or replaced."
+            if self._saved_place_arrival_error(task):
+                return "Error: fresh odometry does not confirm arrival at the saved place."
+            if image is None:
+                return "Error: a fresh post-arrival camera image is required."
+        succeeded = False
+        try:
+            from dimos.agents.skills.site_inspection import inspect_site
+            report = inspect_site(self._verifier_model, image, task.query)
+            succeeded = True
+        except Exception as exc:
+            logging.getLogger(__name__).error("Site inspection failed (%s)", type(exc).__name__)
+            report = "巡检未完成：模型调用失败或结果格式无效。"
+        with self._task_lock:
+            if (self._valid_task() is not task or self._turn_fenced
+                    or task.input_generation != self._human_input_count):
+                return "Error: inspection result discarded because task was cancelled or replaced."
+            task.active = False
+            task.phase = "completed" if succeeded else "failed"
+            task.verification = "inspection_reported" if task.phase == "completed" else "inspection_failed"
+            task.last_result = {**task.last_result, "terminal_reason": report}
+            self._record_terminal(task)
+            self._invalidate_callback(task.task_id)
+            return {"dimos_terminal": True, "message": report}
+
     @skill
     def finish_navigation_task(self, reason: str = "", success: bool = False) -> str:
         """Finish an object task based on its latest fresh observation.
@@ -1280,22 +1367,11 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 self._invalidate_callback(task.task_id)
                 return f"Task {task.task_id} completed; verification={task.verification}. {reason}"
             if task.goal_type == "place" and not (task.exploration_allowed and task.source == "frontier"):
-                if task.last_result.get("status") != "arrived":
-                    return "Error: success requires geometric arrival at a candidate."
-                if task.source != "saved_location":
-                    return "Error: place completion requires arrival at an exact saved location."
-                candidate = self._candidates.get(task.candidate_id or "")
-                current = self._latest_odom
-                if (
-                    self._odom_error()
-                    or current is None
-                    or candidate is None
-                    or math.hypot(
-                        current.position.x - candidate.x, current.position.y - candidate.y
-                    )
-                    > 0.25
-                ):
-                    return "Error: fresh odometry does not confirm arrival at the saved place."
+                if task.inspection:
+                    return "Error: this inspection task must call inspect_arrival after arrival."
+                error = self._saved_place_arrival_error(task)
+                if error:
+                    return error
                 try:
                     self._navigation_spec.cancel_goal()
                 except Exception:

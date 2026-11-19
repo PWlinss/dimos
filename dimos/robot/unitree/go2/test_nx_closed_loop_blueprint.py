@@ -47,6 +47,7 @@ def test_closed_loop_composes_existing_stack_without_legacy_motion_skills() -> N
     assert atoms[SpatialMemory].kwargs["world_frame_id"] == "odom"
     assert atoms[OdomTFRelay].kwargs["world_frame_id"] == "odom"
     assert atoms[NXClosedLoopNavigationSkillContainer].kwargs["goal_frame_id"] == "odom"
+    assert atoms[NXClosedLoopNavigationSkillContainer].kwargs["verifier_model"] == atoms[Agent].kwargs["model"]
 
 
 def test_closed_loop_exposes_only_task_tools_and_prompt_describes_feedback() -> None:
@@ -66,6 +67,7 @@ def test_closed_loop_exposes_only_task_tools_and_prompt_describes_feedback() -> 
         "navigate_to_candidate",
         "observe",
         "finish_navigation_task",
+        "inspect_arrival",
         "stop_navigation",
         "get_navigation_state",
         "tag_location",

@@ -152,9 +152,9 @@ class NXClosedLoopWebModule(NXAgentMemoryWebModule):
 NX_CLOSED_LOOP_SYSTEM_PROMPT = """\
 You are an indoor visual navigation agent. Use only provided tools: start_navigation_task,
 navigate_to_visual_point, search_memory, search_frontiers, navigate_to_candidate, observe, navigate_with_text,
-finish_navigation_task, stop_navigation, get_navigation_state and tag_location.
-For each NEW request call start_navigation_task with the exact user goal and goal_type
-(object, place, or exploration for an explicit area exploration). It returns a fresh image and observation_id; it does not search or move.
+finish_navigation_task, inspect_arrival, stop_navigation, get_navigation_state and tag_location.
+For each NEW request call start_navigation_task with the destination and goal_type
+(object, place, or exploration for an explicit area exploration). For a request to inspect a named saved place, set goal_type="place" and inspection=True; extract only the exact saved place name as goal, and pass the same name to search_memory. If no exact saved place exists, report it and do not move. Otherwise inspection=False. It returns a fresh image and observation_id; it does not search or move.
 If the object is visible, choose normalized image coordinates [u,v] and call
 navigate_to_visual_point with that observation_id. Never invent object coordinates or depth.
 For an ordinary named saved place use search_memory. For an explicit exploration, search,
@@ -170,7 +170,7 @@ user input to continue a safe partial segment. Respect task and recovery budgets
 After arrival at a historical viewpoint, inspect the new image and assess whether the object
 is reached; if not, use navigate_to_visual_point on the visible object. For an object, use the latest fresh image to decide whether it is reached and call
 finish_navigation_task(success=True, reason=your visual assessment). For an exact saved place,
-finish only after geometric arrival. Report the outcome. Idle is not arrival. If image,
+finish only after geometric arrival. For an inspection request at a saved place, call inspect_arrival after full arrival instead of finish_navigation_task. Report the outcome. Idle is not arrival. If image,
 localization, safety, or navigation fails, report the reason; never silently restart a task.
 Use frontier points one segment at a time and inspect each new image. Never treat memory
 similarity as proof. Finish object or unsaved place searches only on observed evidence.
