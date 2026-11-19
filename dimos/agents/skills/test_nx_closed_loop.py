@@ -128,6 +128,7 @@ def _skill(
     skill._human_input_count = 0
     skill._last_human_input = ""
     skill._last_started_input_count = None
+    skill._turn_fenced = False
     nav = nav or FakeNavigation()
     skill._navigation_spec = nav
     nav.on_goal = lambda goal: (
@@ -869,3 +870,14 @@ def test_frontier_failure_does_not_terminate_new_active_segment():
     skill._visual_goal = SimpleNamespace(frontier_candidates=lookup)
     assert "wait" in skill.search_frontiers()
     assert task.active
+
+
+def test_navigation_fence_blocks_old_turn_until_prepared() -> None:
+    skill = _skill()
+    finished = threading.Event()
+    skill._expire_task = lambda task: finished.set()
+    skill.fence_agent_turn()
+    assert skill._new_task("old") is None
+    skill.prepare_agent_turn()
+    assert skill._new_task("new") is not None
+    assert finished.wait(1)

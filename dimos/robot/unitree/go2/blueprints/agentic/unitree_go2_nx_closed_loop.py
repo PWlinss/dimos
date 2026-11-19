@@ -43,6 +43,13 @@ from dimos.web.websocket_vis.websocket_vis_module import WebsocketVisModule
 class ClosedLoopStopSpec(Spec, Protocol):
     def stop_navigation(self) -> str: ...
     def get_navigation_snapshot(self) -> dict: ...
+    def fence_agent_turn(self) -> None: ...
+    def cancel_agent_navigation(self) -> None: ...
+    def prepare_agent_turn(self) -> None: ...
+
+
+class AgentCancelSpec(Spec, Protocol):
+    def cancel_current_turn(self) -> None: ...
 
 
 class SceneMapSpec(Spec, Protocol):
@@ -57,8 +64,50 @@ class NXClosedLoopWebModule(NXAgentMemoryWebModule):
     """Route the existing Stop button to task cancellation, without an LLM call."""
 
     _navigation: ClosedLoopStopSpec
+    _cancel_agent: AgentCancelSpec
     _scene_map: SceneMapSpec
     _scene_memory: SceneMemorySpec
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._cancel_pending = False
+        self._needs_prepare = False
+        self._cancel_lock = asyncio.Lock()
+
+    def _connection_state(self) -> dict:
+        state = super()._connection_state()
+        state["agent_cancel_supported"] = True
+        return state
+
+    async def _on_agent_send(self, sid, payload):
+        if self._cancel_pending:
+            return {"ok": False, "error": "Agent cancellation is still pending"}
+        async with self._cancel_lock:
+            if self._cancel_pending:
+                return {"ok": False, "error": "Agent cancellation is still pending"}
+            text = payload.get("text") if isinstance(payload, dict) else None
+            valid = isinstance(text, str) and bool(text.strip()) and len(text) <= 4000
+            with self.state_lock:
+                ready = self._agent_available() and self._agent_idle is True
+            if self._needs_prepare and valid and ready:
+                await asyncio.to_thread(self._navigation.prepare_agent_turn)
+                self._needs_prepare = False
+            return await super()._on_agent_send(sid, payload)
+
+    async def _on_agent_cancel(self, _sid, _payload=None):
+        if self._cancel_lock.locked():
+            return {"ok": False, "error": "Agent cancellation is already in progress"}
+        async with self._cancel_lock:
+            self._cancel_pending = True
+            try:
+                await asyncio.to_thread(self._navigation.fence_agent_turn)
+                self._needs_prepare = True
+                await asyncio.to_thread(self._cancel_agent.cancel_current_turn)
+                await asyncio.to_thread(self._navigation.cancel_agent_navigation)
+                self._cancel_pending = False
+                return {"ok": True}
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
 
     def read_navigation_snapshot(self) -> dict:
         return self._navigation.get_navigation_snapshot()
@@ -71,6 +120,7 @@ class NXClosedLoopWebModule(NXAgentMemoryWebModule):
             await asyncio.to_thread(self._navigation.stop_navigation)
 
         self.sio.on("stop_explore", stop_task)
+        self.sio.on("agent_cancel", self._on_agent_cancel)
 
         async def scene_list(_sid, _payload=None):
             try:

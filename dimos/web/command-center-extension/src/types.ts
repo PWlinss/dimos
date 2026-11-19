@@ -97,6 +97,7 @@ export interface FullStateData {
   path?: EncodedPath;
   navigation_task_supported?: boolean;
   agent_available?: boolean;
+  agent_cancel_supported?: boolean;
   memory_available?: boolean;
   agent_idle?: boolean | null;
   agent_messages?: ChatMessage[];
@@ -207,6 +208,7 @@ export interface AppState {
   socketConnected: boolean;
   navigationTaskSupported: boolean | null;
   agentAvailable: boolean | null;
+  agentCancelSupported: boolean;
   agentStateReady: boolean;
   memoryAvailable: boolean | null;
   agentPanelSeen: boolean;

@@ -30,7 +30,7 @@ function appReducer(state: AppState, action: AppAction): AppState {
     case "RESET_AGENT_CONNECTION":
       return action.payload
         ? { ...state, socketConnected: true }
-        : { ...state, socketConnected: false, navigationTaskSupported: null, agentAvailable: null, memoryAvailable: null, agentStateReady: false,
+        : { ...state, socketConnected: false, navigationTaskSupported: null, agentAvailable: null, agentCancelSupported: false, memoryAvailable: null, agentStateReady: false,
           agentIdle: null, agentModel: null, agentResponseDurationSeconds: null };
     case "SET_MEMORY":
       return { ...state, memoryRecords: action.payload.records, memoryLocations: action.payload.locations, memoryStats: action.payload.stats };
@@ -117,7 +117,7 @@ function sportModeLabel(mode: number | null): string {
 
 const initialState: AppState = {
   costmap: null, robotPose: null, gpsLocation: null, gpsTravelGoalPoints: null, path: null, cameraFrame: null,
-  socketConnected: false, navigationTaskSupported: null, agentAvailable: null, agentStateReady: false, memoryAvailable: null,
+  socketConnected: false, navigationTaskSupported: null, agentAvailable: null, agentCancelSupported: false, agentStateReady: false, memoryAvailable: null,
   agentPanelSeen: false, agentPanelAgentVisible: false, agentPanelMemoryVisible: false, agentIdle: null,
   agentMessages: [], agentModel: null, agentResponseDurationSeconds: null,
   memoryRecords: [], memoryLocations: [], memoryStats: {},
@@ -237,6 +237,7 @@ export default function App(): React.ReactElement {
       connectionRef.current?.worldClick(state.robotPose.coords[0]!, state.robotPose.coords[1]!);
     }
   }, [state.navigationTaskSupported, state.robotPose]);
+  const handleAgentCancel = React.useCallback(() => connectionRef.current!.cancelAgent(), []);
   const handleAgentSend = React.useCallback((text: string) => connectionRef.current!.sendAgentMessage(text), []);
   const handleUsePrompt = React.useCallback((prompt: string) => {
     setAgentDraft((draft) => draft.trim() ? `${draft.trim()}\n\n${prompt}` : prompt);
@@ -542,7 +543,7 @@ export default function App(): React.ReactElement {
             </div>
             <AgentMemoryPanel connected={state.socketConnected} agentVisible={state.agentPanelAgentVisible} memoryVisible={state.agentPanelMemoryVisible}
               agentEnabled={state.agentStateReady && state.agentAvailable === true} memoryEnabled={state.memoryAvailable === true}
-              agentIdle={state.agentIdle} tab={agentTab} draft={agentDraft} onDraftChange={setAgentDraft} onTabChange={setAgentTab}
+              agentIdle={state.agentIdle} cancelSupported={state.agentCancelSupported} navigationActive={navigation?.active === true} onCancel={handleAgentCancel} tab={agentTab} draft={agentDraft} onDraftChange={setAgentDraft} onTabChange={setAgentTab}
               messages={state.agentMessages} records={state.memoryRecords} locations={state.memoryLocations}
               stats={state.memoryStats} onSendMessage={handleAgentSend} onRefreshMemory={handleMemoryRefresh} onSearchMemory={handleMemorySearch} />
           </div>

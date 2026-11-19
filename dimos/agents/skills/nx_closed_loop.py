@@ -184,6 +184,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         self._human_input_count = 0
         self._last_human_input = ""
         self._last_started_input_count: int | None = None
+        self._turn_fenced = False
 
     def _valid_task(self) -> _Task | None:
         with self._task_lock:
@@ -194,7 +195,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
 
     def _new_task(self, query: str) -> _Task | None:
         with self._task_lock:
-            if self._last_started_input_count == self._human_input_count:
+            if self._turn_fenced or self._last_started_input_count == self._human_input_count:
                 return None
             self._last_started_input_count = self._human_input_count
             previous = self._task
@@ -1329,25 +1330,45 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             self._invalidate_callback(task.task_id)
             return f"Task {task.task_id} completed; verification={task.verification}."
 
-    @skill
-    def stop_navigation(self) -> str:
-        """Cancel the active bounded task and stop the current navigation segment."""
+    @rpc
+    def fence_agent_turn(self) -> None:
+        with self._task_lock:
+            self._turn_fenced = True
+
+    @rpc
+    def cancel_agent_navigation(self) -> None:
+        self._stop_navigation(strict=True)
+
+    @rpc
+    def prepare_agent_turn(self) -> None:
+        with self._task_lock:
+            self._turn_fenced = False
+
+    def _stop_navigation(self, *, strict: bool = False) -> str:
         with self._task_lock:
             task = self._task
             if task is not None and task.active:
+                if task.segment_active:
+                    try:
+                        cancelled = self._navigation_spec.cancel_goal()
+                        if strict and cancelled is not True:
+                            raise RuntimeError("navigation cancellation was not confirmed")
+                    except Exception:
+                        if strict:
+                            raise
+                if task.cancel:
+                    task.cancel.set()
                 task.active = False
                 task.phase = "cancelled"
                 task.last_result = {**task.last_result, "terminal_reason": "user cancelled"}
-                if task.cancel:
-                    task.cancel.set()
-                if self._task is task and task.segment_active:
-                    try:
-                        self._navigation_spec.cancel_goal()
-                    except Exception:
-                        pass
                 self._record_terminal(task)
                 self._invalidate_callback(task.task_id)
         return "Stopped navigation and cancelled the active task."
+
+    @skill
+    def stop_navigation(self) -> str:
+        """Cancel the active bounded task and stop the current navigation segment."""
+        return self._stop_navigation()
 
     @skill
     def get_navigation_state(self) -> str:

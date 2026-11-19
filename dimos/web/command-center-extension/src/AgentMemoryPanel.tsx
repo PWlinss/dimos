@@ -10,6 +10,9 @@ interface Props {
   agentEnabled: boolean;
   memoryEnabled: boolean;
   agentIdle: boolean | null;
+  cancelSupported: boolean;
+  navigationActive: boolean;
+  onCancel: () => Promise<void>;
   tab: "chat" | "memory";
   draft: string;
   messages: ChatMessage[];
@@ -61,10 +64,13 @@ function MemoryCard({ record }: { record: MemoryRecord }): React.ReactElement {
 
 export default function AgentMemoryPanel(props: Props): React.ReactElement {
   const { connected, agentVisible, memoryVisible, agentEnabled, memoryEnabled, agentIdle, tab, draft, messages, records, locations, stats,
-    onSendMessage, onDraftChange, onTabChange, onRefreshMemory, onSearchMemory } = props;
+    cancelSupported, navigationActive, onCancel, onSendMessage, onDraftChange, onTabChange, onRefreshMemory, onSearchMemory } = props;
   const chatVisible = agentVisible || Boolean(draft.trim());
   const [query, setQuery] = React.useState("");
   const [busy, setBusy] = React.useState(false);
+  const [stopping, setStopping] = React.useState(false);
+  const [cancelAccepted, setCancelAccepted] = React.useState(false);
+  const [cancelFailed, setCancelFailed] = React.useState(false);
   const [memoryBusy, setMemoryBusy] = React.useState(false);
   const [error, setError] = React.useState("");
   const [memoryError, setMemoryError] = React.useState("");
@@ -100,10 +106,25 @@ export default function AgentMemoryPanel(props: Props): React.ReactElement {
     if (tab === "memory" && !memoryVisible && agentVisible) onTabChange("chat");
   }, [tab, draft, agentVisible, memoryVisible, onTabChange]);
 
+  React.useEffect(() => {
+    if (!connected || (cancelAccepted && agentIdle === true && !navigationActive)) {
+      setStopping(false);
+      setCancelAccepted(false);
+    }
+  }, [connected, cancelAccepted, agentIdle, navigationActive]);
+
+  const stop = async () => {
+    if (stopping) return;
+    setStopping(true);
+    setError("");
+    try { await onCancel(); setCancelFailed(false); setCancelAccepted(true); }
+    catch (err) { setStopping(false); setCancelFailed(true); setError(err instanceof Error ? err.message : "停止失败"); }
+  };
+
   const send = async (event: React.FormEvent) => {
     event.preventDefault();
     const text = draft.trim();
-    if (!text || !connected || !agentEnabled || agentIdle !== true || busy) return;
+    if (!text || !connected || !agentEnabled || agentIdle !== true || busy || stopping || cancelFailed) return;
     setBusy(true);
     setError("");
     try { await onSendMessage(text); onDraftChange(""); }
@@ -123,7 +144,7 @@ export default function AgentMemoryPanel(props: Props): React.ReactElement {
     finally { memoryBusyRef.current = false; setMemoryBusy(false); }
   };
 
-  const canSend = connected && agentEnabled && agentIdle === true && !busy;
+  const canSend = connected && agentEnabled && agentIdle === true && !busy && !stopping && !cancelFailed;
   return (
     <section className="agent-memory-panel" aria-label="Agent 与空间记忆">
       <nav className="memory-tabs" aria-label="Agent 面板">
@@ -145,6 +166,8 @@ export default function AgentMemoryPanel(props: Props): React.ReactElement {
           <textarea id="agent-message" value={draft} onChange={(event) => onDraftChange(event.target.value)} rows={2} maxLength={4000}
             placeholder="输入消息…" />
           <button type="submit" disabled={!canSend || !draft.trim()}>发送</button>
+          {connected && cancelSupported && <button type="button" disabled={stopping} onClick={() => void stop()}>{stopping ? "停止中…" : "停止本轮"}</button>}
+          {stopping && <small role="status">正在停止本轮，请稍候…</small>}
           {connected && !agentEnabled && agentIdle === true && <small role="status">草稿已保留；当前连接未启用 Agent</small>}
           {!connected && <small role="status">连接后可发送</small>}
           {connected && agentIdle === null && <small role="status">等待 Agent 状态…</small>}

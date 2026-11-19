@@ -71,6 +71,7 @@ export default class Connection {
         path: Path;
         navigationTaskSupported: boolean;
         agentAvailable: boolean;
+        agentCancelSupported: boolean;
         memoryAvailable: boolean;
         agentIdle: boolean | null;
         agentMessages: ChatMessage[];
@@ -92,6 +93,7 @@ export default class Connection {
         state.path = Path.decode(data.path);
       }
       state.navigationTaskSupported = data.navigation_task_supported ?? false;
+      state.agentCancelSupported = data.agent_cancel_supported === true;
       if (data.agent_available != undefined) state.agentAvailable = data.agent_available;
       if (data.memory_available != undefined) state.memoryAvailable = data.memory_available;
       if (data.agent_idle !== undefined) state.agentIdle = data.agent_idle;
@@ -181,6 +183,20 @@ export default class Connection {
 
   sendAgentMessage(text: string): Promise<void> {
     return this.request("agent_send", { text });
+  }
+
+  cancelAgent(): Promise<void> {
+    return new Promise((resolve, reject) => {
+      if (!this.socket.connected) {
+        reject(new Error("连接已断开，请重新连接后重试。"));
+        return;
+      }
+      this.socket.timeout(135000).emit("agent_cancel", {}, (error: Error | null, response: { ok?: boolean; error?: string }) => {
+        if (error) reject(new Error("停止请求超时或连接断开，请重试。"));
+        else if (!response?.ok) reject(new Error(response?.error || "停止失败。"));
+        else resolve();
+      });
+    });
   }
 
   fetchNavigationSnapshot(): Promise<NavigationSnapshot | null> {

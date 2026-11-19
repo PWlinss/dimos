@@ -327,3 +327,87 @@ def test_frontier_terminal_wrapper_stops_graph_after_all_tool_messages(monkeypat
     assert [m.type for m in published] == ["human", "tool", "tool", "ai"]
     assert published[-1].content == "探索已停止：地图不可用或已过期。"
     agent.stop()
+
+
+def test_cancel_blocked_async_turn_allows_next_turn():
+    import asyncio
+    import threading
+    from types import SimpleNamespace
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    agent = Agent(reset_history_on_human_input=True)
+    published = []
+    agent.agent = SimpleNamespace(publish=published.append)
+    agent.agent_idle = SimpleNamespace(publish=lambda _: None)
+    entered = threading.Event()
+    class Blocked:
+        async def astream(self, state, stream_mode):
+            entered.set()
+            await asyncio.Event().wait()
+            yield {"model": {"messages": [AIMessage(content="late")]}}
+    runner = asyncio.new_event_loop()
+    thread = threading.Thread(target=agent._process_message, args=(Blocked(), HumanMessage(
+        content="first", additional_kwargs={"dimos_user_input": True, "dimos_input_generation": 1}), runner))
+    try:
+        agent._input_generation = 1
+        thread.start()
+        assert entered.wait(2)
+        agent.cancel_current_turn()
+        thread.join(2)
+        assert not thread.is_alive()
+        assert all(message.content != "late" for message in published)
+        assert agent._history == []
+        class Next:
+            async def astream(self, state, stream_mode):
+                yield {"model": {"messages": [AIMessage(content="next reply")]}}
+        agent._input_generation = 2
+        agent._process_message(Next(), HumanMessage(content="next", additional_kwargs={
+            "dimos_user_input": True, "dimos_input_generation": 2}), runner)
+        assert published[-1].content == "next reply"
+    finally:
+        agent.cancel_current_turn()
+        if thread.ident is not None:
+            thread.join(5)
+        try:
+            runner.close()
+        finally:
+            agent.stop()
+
+
+
+def test_failed_turn_and_cancelled_queued_input_do_not_block_next_turn():
+    import asyncio
+    from contextlib import closing
+    from types import SimpleNamespace
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    agent = Agent()
+    try:
+        published, idle = [], []
+        agent.agent = SimpleNamespace(publish=published.append)
+        agent.agent_idle = SimpleNamespace(publish=idle.append)
+        class Failed:
+            async def astream(self, state, stream_mode):
+                raise RuntimeError("model error")
+                yield
+        class Next:
+            async def astream(self, state, stream_mode):
+                yield {"model": {"messages": [AIMessage(content="recovered")]}}
+        with closing(asyncio.new_event_loop()) as runner:
+            agent._input_generation = 1
+            agent._process_message(Failed(), HumanMessage(content="bad", additional_kwargs={
+                "dimos_user_input": True, "dimos_input_generation": 1}), runner)
+            assert "model error" in published[-1].content
+            assert agent._history == [] and idle[-1] is True
+            agent._input_generation = 2
+            agent.cancel_current_turn()
+            count = len(published)
+            agent._process_message(Next(), HumanMessage(content="cancelled", additional_kwargs={
+                "dimos_user_input": True, "dimos_input_generation": 2}), runner)
+            assert len(published) == count and idle[-1] is True
+            agent._input_generation = 3
+            agent._process_message(Next(), HumanMessage(content="next", additional_kwargs={
+                "dimos_user_input": True, "dimos_input_generation": 3}), runner)
+            assert published[-1].content == "recovered"
+    finally:
+        agent.stop()

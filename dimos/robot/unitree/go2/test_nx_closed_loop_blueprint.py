@@ -172,3 +172,40 @@ def test_voxel_latest_frame_worker_drops_backlog() -> None:
             mapper._frame_condition.notify()
         worker.join(3)
         assert not worker.is_alive()
+
+
+def test_cancel_blocks_send_until_navigation_cancelled() -> None:
+    import threading
+    from types import SimpleNamespace
+
+    calls = []
+    entered, release = threading.Event(), threading.Event()
+
+    def stop():
+        calls.append("stop")
+        entered.set()
+        assert release.wait(3)
+
+    web = object.__new__(NXClosedLoopWebModule)
+    web._cancel_lock = asyncio.Lock()
+    web._cancel_pending = False
+    web.state_lock = threading.RLock()
+    web._agent_idle = False
+    web._navigation = SimpleNamespace(
+        fence_agent_turn=lambda: calls.append("fence"),
+        cancel_agent_navigation=stop,
+    )
+    web._cancel_agent = SimpleNamespace(cancel_current_turn=lambda: calls.append("cancel"))
+
+    async def run() -> None:
+        task = asyncio.create_task(web._on_agent_cancel("sid", {}))
+        assert await asyncio.to_thread(entered.wait, 3)
+        assert calls == ["fence", "cancel", "stop"]
+        assert not (await web._on_agent_send("sid", {"text": "new"}))["ok"]
+        assert not task.done()
+        release.set()
+        assert await task == {"ok": True}
+        assert web._agent_idle is False
+        assert not web._cancel_pending
+
+    asyncio.run(run())

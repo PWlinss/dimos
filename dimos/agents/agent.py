@@ -12,10 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
+from contextlib import aclosing
 from dataclasses import dataclass, field
 import json
 from queue import Empty, Queue
-from threading import Event, RLock, Thread
+from threading import Event, Lock, RLock, Thread
 from typing import TYPE_CHECKING, Any, Protocol
 import uuid
 
@@ -66,6 +68,12 @@ class Agent(Module[AgentConfig]):
         self._state_graph = None
         self._message_queue = Queue()
         self._input_generation = 0
+        self._cancel_lock = Lock()
+        self._cancelled_generation = None
+        self._turn_cancel = Event()
+        self._turn_loop = None
+        self._turn_task = None
+        self._tool_tasks: set[asyncio.Task[Any]] = set()
         self._cancelled_navigation_task: str | None = None
         self._history = []
         self._thread = Thread(
@@ -80,10 +88,12 @@ class Agent(Module[AgentConfig]):
         super().start()
 
         def _on_human_input(string: str) -> None:
-            if string.strip():
-                self._input_generation += 1
+            with self._cancel_lock:
+                if string.strip():
+                    self._input_generation += 1
+                generation = self._input_generation
             self._message_queue.put(
-                HumanMessage(content=string, additional_kwargs={"dimos_user_input": True})
+                HumanMessage(content=string, additional_kwargs={"dimos_user_input": True, "dimos_input_generation": generation})
             )
 
         self._disposables.add(Disposable(self.human_input.subscribe(_on_human_input)))
@@ -91,6 +101,7 @@ class Agent(Module[AgentConfig]):
     @rpc
     def stop(self) -> None:
         self._stop_event.set()
+        self.cancel_current_turn()
         if self._thread.is_alive():
             self._thread.join(timeout=2.0)
         super().stop()
@@ -133,28 +144,59 @@ class Agent(Module[AgentConfig]):
 
     @rpc
     def add_message(self, message: BaseMessage) -> None:
+        if "dimos_navigation_generation" not in message.additional_kwargs:
+            with self._cancel_lock:
+                generation = self._input_generation
+            message = message.model_copy(update={"additional_kwargs": {
+                **message.additional_kwargs, "dimos_input_generation": generation
+            }})
         self._message_queue.put(message)
 
     @rpc
     def invalidate_navigation(self, task_id: str) -> None:
         self._cancelled_navigation_task = task_id
 
-    def _thread_loop(self) -> None:
-        while not self._stop_event.is_set():
-            try:
-                message = self._message_queue.get(timeout=0.5)
-            except Empty:
-                continue
+    @rpc
+    def cancel_current_turn(self) -> None:
+        with self._cancel_lock:
+            self._cancelled_generation = self._input_generation
+            already_cancelled = self._turn_cancel.is_set()
+            self._turn_cancel.set()
+            if not already_cancelled and self._turn_loop is not None and self._turn_task is not None:
+                self._turn_loop.call_soon_threadsafe(self._turn_task.cancel)
 
-            with self._lock:
-                if not self._state_graph:
-                    raise ValueError("No state graph initialized")
-                self._process_message(self._state_graph, message)
+    def _thread_loop(self) -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        try:
+            while not self._stop_event.is_set():
+                try:
+                    message = self._message_queue.get(timeout=0.5)
+                except Empty:
+                    continue
+
+                with self._lock:
+                    if not self._state_graph:
+                        raise ValueError("No state graph initialized")
+                    self._process_message(self._state_graph, message, loop)
+        finally:
+            loop.run_until_complete(loop.shutdown_asyncgens())
+            loop.run_until_complete(loop.shutdown_default_executor())
+            loop.close()
+            asyncio.set_event_loop(None)
 
     def _process_message(
-        self, state_graph: CompiledStateGraph[Any, Any, Any, Any], message: BaseMessage
+        self, state_graph: CompiledStateGraph[Any, Any, Any, Any], message: BaseMessage,
+        loop: asyncio.AbstractEventLoop | None = None,
     ) -> None:
         generation = message.additional_kwargs.get("dimos_navigation_generation")
+        input_generation = message.additional_kwargs.get("dimos_input_generation", generation)
+        with self._cancel_lock:
+            if input_generation is not None and input_generation == self._cancelled_generation:
+                if self._message_queue.empty():
+                    self.agent_idle.publish(True)
+                return
+            self._turn_cancel = Event()
         task_id = message.additional_kwargs.get("dimos_navigation_task_id")
         if task_id is not None and task_id == self._cancelled_navigation_task:
             if self._message_queue.empty():
@@ -164,63 +206,119 @@ class Agent(Module[AgentConfig]):
             if self._message_queue.empty():
                 self.agent_idle.publish(True)
             return
-        self.agent_idle.publish(False)
-        if self.config.reset_history_on_human_input and message.additional_kwargs.get(
-            "dimos_user_input"
-        ):
-            self._history.clear()
-        self._history.append(message)
-        pretty_print_langchain_message(message)
-        self.agent.publish(message)
+        with self._cancel_lock:
+            if self._turn_cancel.is_set():
+                if self._message_queue.empty():
+                    self.agent_idle.publish(True)
+                return
+            self.agent_idle.publish(False)
+            previous_history = list(self._history)
+            if self.config.reset_history_on_human_input and message.additional_kwargs.get(
+                "dimos_user_input"
+            ):
+                self._history.clear()
+            self._history.append(message)
+            pretty_print_langchain_message(message)
+            self.agent.publish(message)
 
         terminal = False
         yield_segment = False
-        for update in state_graph.stream({"messages": self._history}, stream_mode="updates"):
-            for node_output in update.values():
-                for msg in node_output.get("messages", []):
-                    self._history.append(msg)
-                    pretty_print_langchain_message(msg)
-                    self.agent.publish(msg)
-                    if _is_yield_segment_message(msg):
-                        yield_segment = True
-                    if _is_terminal_tool_message(msg):
-                        terminal = True
-                        result = json.loads(msg.content)["message"]
-                        text = (
-                            "地图数据过期，本次导航未启动，请等待地图恢复后重试。"
-                            if "map_stale" in result else result
-                        )
-            if terminal:
-                reply = AIMessage(content=text)
-                self._history.append(reply)
-                pretty_print_langchain_message(reply)
-                self.agent.publish(reply)
-                break
-            if yield_segment:
-                break
+        async def run_turn():
+            nonlocal terminal, yield_segment
+            async def updates():
+                if hasattr(state_graph, "astream"):
+                    async with aclosing(state_graph.astream(
+                        {"messages": self._history}, stream_mode="updates"
+                    )) as stream:
+                        async for update in stream:
+                            yield update
+                else:
+                    for update in state_graph.stream({"messages": self._history}, stream_mode="updates"):
+                        yield update
+            async with aclosing(updates()) as update_stream:
+                async for update in update_stream:
+                    with self._cancel_lock:
+                        if self._turn_cancel.is_set():
+                            return
+                        for node_output in update.values():
+                            for msg in node_output.get("messages", []):
+                                self._history.append(msg)
+                                pretty_print_langchain_message(msg)
+                                self.agent.publish(msg)
+                                if _is_yield_segment_message(msg):
+                                    yield_segment = True
+                                if _is_terminal_tool_message(msg):
+                                    terminal = True
+                                    result = json.loads(msg.content)["message"]
+                                    text = (
+                                        "地图数据过期，本次导航未启动，请等待地图恢复后重试。"
+                                        if "map_stale" in result else result
+                                    )
+                        if terminal:
+                            reply = AIMessage(content=text)
+                            self._history.append(reply)
+                            pretty_print_langchain_message(reply)
+                            self.agent.publish(reply)
+                            return
+                        if yield_segment:
+                            return
 
-        if self.config.reset_history_on_human_input:
-            # Keep text facts but bound retained image payloads to the two newest.
-            images_seen = 0
-            for index in range(len(self._history) - 1, -1, -1):
-                msg = self._history[index]
-                if not isinstance(msg.content, list):
-                    continue
-                content = []
-                for block in reversed(msg.content):
-                    is_image = isinstance(block, dict) and block.get("type") in (
-                        "image",
-                        "image_url",
+        async def tracked():
+            with self._cancel_lock:
+                self._turn_loop = asyncio.get_running_loop()
+                self._turn_task = asyncio.current_task()
+                if self._turn_cancel.is_set():
+                    self._turn_task.cancel()
+            try:
+                await run_turn()
+            finally:
+                if self._tool_tasks:
+                    await asyncio.gather(*self._tool_tasks, return_exceptions=True)
+                with self._cancel_lock:
+                    self._turn_loop = None
+                    self._turn_task = None
+
+        failed = False
+        try:
+            if loop is None:
+                asyncio.run(tracked())
+            else:
+                loop.run_until_complete(tracked())
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            failed = True
+            with self._cancel_lock:
+                if not self._turn_cancel.is_set():
+                    self.agent.publish(AIMessage(content=f"处理失败：{exc}"))
+
+        with self._cancel_lock:
+            if self._turn_cancel.is_set() or failed:
+                self._history = previous_history
+
+            if self.config.reset_history_on_human_input:
+                # Keep text facts but bound retained image payloads to the two newest.
+                images_seen = 0
+                for index in range(len(self._history) - 1, -1, -1):
+                    msg = self._history[index]
+                    if not isinstance(msg.content, list):
+                        continue
+                    content = []
+                    for block in reversed(msg.content):
+                        is_image = isinstance(block, dict) and block.get("type") in (
+                            "image",
+                            "image_url",
+                        )
+                        if is_image:
+                            images_seen += 1
+                        if not is_image or images_seen <= 2:
+                            content.append(block)
+                    self._history[index] = msg.model_copy(
+                        update={"content": list(reversed(content)) or "[image omitted]"}
                     )
-                    if is_image:
-                        images_seen += 1
-                    if not is_image or images_seen <= 2:
-                        content.append(block)
-                self._history[index] = msg.model_copy(
-                    update={"content": list(reversed(content)) or "[image omitted]"}
-                )
-        if self._message_queue.empty():
-            self.agent_idle.publish(True)
+            if self._message_queue.empty():
+                self.agent_idle.publish(True)
+
 
 
 class AgentSpec(Spec, Protocol):
@@ -257,13 +355,18 @@ def _get_tools_from_modules(
 def _skill_to_tool(agent: Agent, skill: SkillInfo, rpc: RPCSpec) -> StructuredTool:
     rpc_call = RpcCall(None, rpc, skill.func_name, skill.class_name, [])
 
-    def wrapped_func(*args: Any, **kwargs: Any) -> str | list[dict[str, Any]]:
+    def invoke(cancel_event: Event, args: tuple[Any, ...], kwargs: dict[str, Any]) -> str | list[dict[str, Any]]:
         result = None
 
         try:
+            if cancel_event.is_set():
+                return "Error: turn cancelled."
             result = rpc_call(*args, **kwargs)
         except Exception as e:
             return f"Exception: Error: {e}"
+
+        if cancel_event.is_set():
+            return "Error: turn cancelled."
 
         terminal_stop = skill.func_name == "stop_navigation"
         terminal_stale = (
@@ -302,9 +405,20 @@ def _skill_to_tool(agent: Agent, skill: SkillInfo, rpc: RPCSpec) -> StructuredTo
 
         return str(result)
 
+    def wrapped_func(*args: Any, **kwargs: Any) -> str | list[dict[str, Any]]:
+        return invoke(agent._turn_cancel, args, kwargs)
+
+    async def wrapped_async(*args: Any, **kwargs: Any) -> str | list[dict[str, Any]]:
+        cancel_event = agent._turn_cancel
+        task = asyncio.create_task(asyncio.to_thread(invoke, cancel_event, args, kwargs))
+        agent._tool_tasks.add(task)
+        task.add_done_callback(agent._tool_tasks.discard)
+        return await asyncio.shield(task)
+
     return StructuredTool(
         name=skill.func_name,
         func=wrapped_func,
+        coroutine=wrapped_async,
         args_schema=json.loads(skill.args_schema),
     )
 
