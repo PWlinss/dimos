@@ -9,6 +9,7 @@ interface KeyboardControlPanelProps {
 
 const linearSpeed = 0.5;
 const angularSpeed = 0.8;
+const yawSpeed = 1.2;
 const publishRate = 10.0; // Hz
 
 const controlKeys = new Set([
@@ -61,9 +62,9 @@ function calculateVelocities(keys: Set<string>) {
 
   // Angular Z (yaw/turn) - A/D
   if (keys.has("a")) {
-    angularZ = angularSpeed * speedMultiplier;
+    angularZ = yawSpeed * speedMultiplier;
   } else if (keys.has("d")) {
-    angularZ = -angularSpeed * speedMultiplier;
+    angularZ = -yawSpeed * speedMultiplier;
   }
 
   // Linear Y (strafe) - Left/Right arrows

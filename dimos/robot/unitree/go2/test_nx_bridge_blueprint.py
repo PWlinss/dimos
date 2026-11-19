@@ -900,7 +900,7 @@ def test_pusai_start_script_uses_isolated_topics_and_daemon_mode() -> None:
     assert "DIMOS_NX_CMD_VEL_TOPIC=/dimos/cmd_vel" in script
     assert 'DIMOS_NX_COSTMAP_ALGO="${DIMOS_NX_COSTMAP_ALGO:-height_cost}"' in script
     assert 'DIMOS_NX_PLANNER_LINEAR_SPEED="${DIMOS_NX_PLANNER_LINEAR_SPEED:-0.4}"' in script
-    assert 'DIMOS_NX_PLANNER_ANGULAR_SPEED="${DIMOS_NX_PLANNER_ANGULAR_SPEED:-0.55}"' in script
+    assert 'DIMOS_NX_PLANNER_ANGULAR_SPEED="${DIMOS_NX_PLANNER_ANGULAR_SPEED:-1.2}"' in script
     assert 'DIMOS_NX_COSTMAP_MARK_FREE_RADIUS="${DIMOS_NX_COSTMAP_MARK_FREE_RADIUS:-0.25}"' in script
     assert 'DIMOS_NX_VOXEL_SIZE="${DIMOS_NX_VOXEL_SIZE:-0.1}"' in script
     assert "unitree-go2-nx-bridge" in script

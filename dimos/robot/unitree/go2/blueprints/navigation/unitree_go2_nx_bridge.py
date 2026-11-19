@@ -109,7 +109,7 @@ _rerun_pointcloud_interval = _float(
     "DIMOS_NX_RERUN_POINTCLOUD_INTERVAL", _rerun_heavy_interval
 )
 _planner_linear_speed = _float("DIMOS_NX_PLANNER_LINEAR_SPEED", 0.4)
-_planner_angular_speed = _float("DIMOS_NX_PLANNER_ANGULAR_SPEED", 0.55)
+_planner_angular_speed = _float("DIMOS_NX_PLANNER_ANGULAR_SPEED", 1.2)
 _costmap_algo = os.getenv("DIMOS_NX_COSTMAP_ALGO", "general")
 
 

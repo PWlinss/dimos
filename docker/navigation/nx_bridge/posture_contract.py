@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 
-POSTURE_API_IDS = {"stand": 1004, "sit": 1005}
+POSTURE_API_IDS = {"stand": 1006, "sit": 1005}
 
 
 def posture_api_id(command: Any) -> int | None:

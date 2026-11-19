@@ -133,7 +133,7 @@ Pusai /dimos/cmd_vel
 The gateway sends `MOVE` while receiving non-zero guarded commands and
 `STOPMOVE` on a zero command, timeout, or explicit disable. It also accepts only
 loopback posture packets with the exact `{"action":"stand"}` or
-`{"action":"sit"}` shape, maps them to `StandUp` or `StandDown`, and drops
+`{"action":"sit"}` shape, maps them to `RecoveryStand` or `StandDown`, and drops
 them unless its existing `enabled` gate is open. This path does not report
 whether the robot completed the posture; the UI must use fresh native mode
 feedback or show `unknown`.

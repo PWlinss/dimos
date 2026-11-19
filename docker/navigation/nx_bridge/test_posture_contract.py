@@ -31,7 +31,7 @@ def _extract_method(source_path, class_name, method_name, namespace):
 
 
 def test_posture_contract_is_exact_and_maps_stand_and_sit_to_approved_api_ids():
-    assert posture_contract.posture_api_id({"action": "stand"}) == 1004
+    assert posture_contract.posture_api_id({"action": "stand"}) == 1006
     assert posture_contract.posture_api_id({"action": "sit"}) == 1005
     assert posture_contract.posture_api_id({"action": "sit", "x": 1}) is None
     assert posture_contract.posture_api_id({"action": "unknown"}) is None
