@@ -23,9 +23,9 @@ Visual navigation environment (export before starting):
   DIMOS_NX_VISUAL_STANDOFF_M       Distance from target surface in metres (default 1.0).
   DIMOS_NX_MAP_PUBLISH_INTERVAL   Global map publication interval in seconds (default 0.5).
   DIMOS_NX_WEB_MAP_INTERVAL       Web costmap update interval in seconds (default 0.5).
-  DIMOS_NX_WEB_CAMERA_INTERVAL    Minimum web frame interval in seconds (default 0.16).
-  DIMOS_NX_WEB_CAMERA_WIDTH       Maximum web frame width (default 1280).
-  DIMOS_NX_WEB_CAMERA_HEIGHT      Maximum web frame height (default 720).
+  DIMOS_NX_WEB_CAMERA_INTERVAL    Minimum web frame interval in seconds (default 0.05).
+  DIMOS_NX_WEB_CAMERA_WIDTH       Maximum raw-path web frame width (default 1280).
+  DIMOS_NX_WEB_CAMERA_HEIGHT      Maximum raw-path web frame height (default 720).
 
 Without verified calibration, visual movement is refused. User-accepted defaults
 are not measured calibration. The 640x360 Go2 candidate is for preview only and has not been measured
@@ -61,10 +61,11 @@ export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
 export DIMOS_NX_LIDAR_TOPIC=/dimos/registered_scan DIMOS_NX_ODOM_TOPIC=/dimos/odom
 export DIMOS_NX_WORLD_FRAME_ID="${DIMOS_NX_WORLD_FRAME_ID:-odom}"
 export DIMOS_NX_COLOR_IMAGE_TOPIC=/dimos/color_image
-# Leave scheduling margin for the 5 fps source.
+export DIMOS_NX_WEB_COMPRESSED_CAMERA="${DIMOS_NX_WEB_COMPRESSED_CAMERA:-1}"
 export DIMOS_NX_MAP_PUBLISH_INTERVAL="${DIMOS_NX_MAP_PUBLISH_INTERVAL:-0.5}"
 export DIMOS_NX_WEB_MAP_INTERVAL="${DIMOS_NX_WEB_MAP_INTERVAL:-0.5}"
-export DIMOS_NX_WEB_CAMERA_INTERVAL="${DIMOS_NX_WEB_CAMERA_INTERVAL:-0.16}"
+# Allow the 10 fps source through without interval-gate drops.
+export DIMOS_NX_WEB_CAMERA_INTERVAL="${DIMOS_NX_WEB_CAMERA_INTERVAL:-0.05}"
 export DIMOS_NX_WEB_CAMERA_WIDTH="${DIMOS_NX_WEB_CAMERA_WIDTH:-1280}" DIMOS_NX_WEB_CAMERA_HEIGHT="${DIMOS_NX_WEB_CAMERA_HEIGHT:-720}"
 if [[ -z "${DIMOS_NX_VISUAL_CALIBRATION:-}" && -f "${HOME}/.config/dimos/go2-camera-user-defaults.json" ]]; then
   DIMOS_NX_VISUAL_CALIBRATION="${HOME}/.config/dimos/go2-camera-user-defaults.json"

@@ -157,7 +157,8 @@ case "${action}" in
     if ros_python -c 'import sys; assert sys.version_info[:2] == (3, 8); import cv2, numpy, rclpy; from sensor_msgs.msg import CompressedImage, Image'; then
       start_process image_decoder "${decoder_script}" "${decoder_script}" --ros-args \
         -p input_topic:=/camera/image_raw/compressed \
-        -p output_topic:=/dimos/color_image
+        -p output_topic:=/dimos/color_image \
+        -p max_rate_hz:=5.0
     else
       echo "image_decoder: skipped (Foxy Python lacks cv2/numpy/ROS image dependencies)" >&2
     fi

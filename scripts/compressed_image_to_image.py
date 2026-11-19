@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import array
+import time
 
 import cv2
 import numpy as np
@@ -32,9 +33,13 @@ class CompressedImageToImage(Node):
         super().__init__("dimos_compressed_image_to_image")
         self.declare_parameter("input_topic", "/dimos/color_image/compressed")
         self.declare_parameter("output_topic", "/dimos/color_image")
+        self.declare_parameter("max_rate_hz", 0.0)
 
         input_topic = self.get_parameter("input_topic").value
         output_topic = self.get_parameter("output_topic").value
+        rate = float(self.get_parameter("max_rate_hz").value)
+        self.min_interval = 1.0 / rate if rate > 0 else 0.0
+        self.last_decode = float("-inf")
         qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
 
         self.publisher = self.create_publisher(Image, output_topic, qos)
@@ -48,6 +53,10 @@ class CompressedImageToImage(Node):
         self.get_logger().info(f"compressed image decoder started: {input_topic} -> {output_topic}")
 
     def _decode_and_publish(self, message: CompressedImage) -> None:
+        now = time.monotonic()
+        if now - self.last_decode < max(0.0, self.min_interval - 0.015):
+            return
+        self.last_decode = now
         encoded = np.frombuffer(bytes(message.data), dtype=np.uint8)
         image = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
         if image is None:

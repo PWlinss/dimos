@@ -121,23 +121,28 @@ class NXAgentMemoryWebModule(WebsocketVisModule):
         super().start()
         self._disposables.add(Disposable(self.agent.subscribe(self._on_agent_message)))
         self._disposables.add(Disposable(self.agent_idle.subscribe(self._on_agent_idle)))
+        self._subscribe_camera()
+
+    def _subscribe_camera(self) -> None:
         self._disposables.add(Disposable(self.color_image.subscribe(self._on_color_image)))
 
     def _on_color_image(self, image: Image) -> None:
+        self._emit_camera_frame(
+            lambda: image.to_base64(
+                quality=70,
+                max_width=int(os.environ.get("DIMOS_NX_WEB_CAMERA_WIDTH", "960")),
+                max_height=int(os.environ.get("DIMOS_NX_WEB_CAMERA_HEIGHT", "540")),
+            ),
+            image.ts,
+        )
+
+    def _emit_camera_frame(self, encode: Callable[[], str], ts: float) -> None:
         now = time.monotonic()
         with self.state_lock:
             if now - self._last_camera_emit < float(os.environ.get("DIMOS_NX_WEB_CAMERA_INTERVAL", "0.2")):
                 return
             self._last_camera_emit = now
-            encoded = image.to_base64(
-                quality=70,
-                max_width=int(os.environ.get("DIMOS_NX_WEB_CAMERA_WIDTH", "960")),
-                max_height=int(os.environ.get("DIMOS_NX_WEB_CAMERA_HEIGHT", "540")),
-            )
-            frame = {
-                "src": f"data:image/jpeg;base64,{encoded}",
-                "ts": image.ts,
-            }
+            frame = {"src": f"data:image/jpeg;base64,{encode()}", "ts": ts}
             self.vis_state["camera_frame"] = frame
         self._emit("camera_frame", frame)
 

@@ -130,6 +130,7 @@ def test_viewer_none_still_starts_command_center_web_server(monkeypatch) -> None
         color_image=stream,
     )
 
+    fake._subscribe_camera = lambda: NXAgentMemoryWebModule._subscribe_camera(fake)
     NXAgentMemoryWebModule.start(fake)
 
     assert started == [True]
@@ -146,6 +147,8 @@ def test_camera_stream_emits_at_most_five_frames_per_second(monkeypatch) -> None
         _last_camera_emit=0.0,
         _emit=lambda event, frame: events.append((event, frame)),
     )
+
+    fake._emit_camera_frame = lambda encode, ts: NXAgentMemoryWebModule._emit_camera_frame(fake, encode, ts)
 
     class Frame:
         ts = 123.0

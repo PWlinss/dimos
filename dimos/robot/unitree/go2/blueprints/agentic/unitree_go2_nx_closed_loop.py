@@ -16,6 +16,7 @@
 """Opt-in, bounded observe--navigate--observe loop for the NX deployment."""
 
 import asyncio
+import base64
 from math import radians
 import os
 from typing import Protocol
@@ -73,6 +74,34 @@ class NXClosedLoopWebModule(NXAgentMemoryWebModule):
         self._cancel_pending = False
         self._needs_prepare = False
         self._cancel_lock = asyncio.Lock()
+
+    def _subscribe_camera(self) -> None:
+        if os.environ.get("DIMOS_NX_WEB_COMPRESSED_CAMERA") != "1":
+            super()._subscribe_camera()
+            return
+        from sensor_msgs.msg import CompressedImage
+        from reactivex.disposable import Disposable
+        from dimos.protocol.pubsub.impl.rospubsub import RawROS, RawROSTopic
+
+        ros = RawROS(queue_depth=1, reliability="best_effort")
+        try:
+            ros.start()
+            unsubscribe = ros.subscribe(
+                RawROSTopic(topic="/camera/image_raw/compressed", ros_type=CompressedImage),
+                self._on_compressed_camera,
+            )
+        except Exception:
+            ros.stop()
+            raise
+        self._disposables.add(Disposable(unsubscribe))
+        self._disposables.add(Disposable(ros.stop))
+
+    def _on_compressed_camera(self, message, _topic) -> None:
+        stamp = message.header.stamp
+        self._emit_camera_frame(
+            lambda: base64.b64encode(bytes(message.data)).decode("ascii"),
+            stamp.sec + stamp.nanosec / 1e9,
+        )
 
     def _connection_state(self) -> dict:
         state = super()._connection_state()
