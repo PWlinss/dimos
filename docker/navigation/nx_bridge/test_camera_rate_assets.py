@@ -25,3 +25,10 @@ def test_go2_systemd_dropin_replaces_execstart_at_ten_fps() -> None:
     assert "ExecStart=\n" in CAMERA_DROPIN
     assert "target_fps:=10.0" in CAMERA_DROPIN
     assert "target_fps:=2.0" not in CAMERA_DROPIN
+
+
+def test_onboard_web_intervals_follow_camera_source() -> None:
+    script = (ROOT.parents[2] / "scripts" / "start_nx_closed_loop.sh").read_text(encoding="utf-8")
+    assert 'DIMOS_NX_WEB_COMPRESSED_CAMERA:-1' in script
+    assert 'DIMOS_NX_WEB_CAMERA_INTERVAL:-0}' in script
+    assert 'DIMOS_NX_WEB_CAMERA_INTERVAL:-0.16}' in script

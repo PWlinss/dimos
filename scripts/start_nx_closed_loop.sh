@@ -23,7 +23,7 @@ Visual navigation environment (export before starting):
   DIMOS_NX_VISUAL_STANDOFF_M       Distance from target surface in metres (default 1.0).
   DIMOS_NX_MAP_PUBLISH_INTERVAL   Global map publication interval in seconds (default 0.5).
   DIMOS_NX_WEB_MAP_INTERVAL       Web costmap update interval in seconds (default 0.5).
-  DIMOS_NX_WEB_CAMERA_INTERVAL    Minimum web frame interval in seconds (default 0.05).
+  DIMOS_NX_WEB_CAMERA_INTERVAL    Minimum web frame interval in seconds (default 0 compressed, 0.16 raw).
   DIMOS_NX_WEB_CAMERA_WIDTH       Maximum raw-path web frame width (default 1280).
   DIMOS_NX_WEB_CAMERA_HEIGHT      Maximum raw-path web frame height (default 720).
 
@@ -64,8 +64,11 @@ export DIMOS_NX_COLOR_IMAGE_TOPIC=/dimos/color_image
 export DIMOS_NX_WEB_COMPRESSED_CAMERA="${DIMOS_NX_WEB_COMPRESSED_CAMERA:-1}"
 export DIMOS_NX_MAP_PUBLISH_INTERVAL="${DIMOS_NX_MAP_PUBLISH_INTERVAL:-0.5}"
 export DIMOS_NX_WEB_MAP_INTERVAL="${DIMOS_NX_WEB_MAP_INTERVAL:-0.5}"
-# Allow the 10 fps source through without interval-gate drops.
-export DIMOS_NX_WEB_CAMERA_INTERVAL="${DIMOS_NX_WEB_CAMERA_INTERVAL:-0.05}"
+if [[ "${DIMOS_NX_WEB_COMPRESSED_CAMERA}" == "1" ]]; then
+  export DIMOS_NX_WEB_CAMERA_INTERVAL="${DIMOS_NX_WEB_CAMERA_INTERVAL:-0}"
+else
+  export DIMOS_NX_WEB_CAMERA_INTERVAL="${DIMOS_NX_WEB_CAMERA_INTERVAL:-0.16}"
+fi
 export DIMOS_NX_WEB_CAMERA_WIDTH="${DIMOS_NX_WEB_CAMERA_WIDTH:-1280}" DIMOS_NX_WEB_CAMERA_HEIGHT="${DIMOS_NX_WEB_CAMERA_HEIGHT:-720}"
 if [[ -z "${DIMOS_NX_VISUAL_CALIBRATION:-}" && -f "${HOME}/.config/dimos/go2-camera-user-defaults.json" ]]; then
   DIMOS_NX_VISUAL_CALIBRATION="${HOME}/.config/dimos/go2-camera-user-defaults.json"
