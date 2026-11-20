@@ -19,25 +19,33 @@ WantedBy=default.target
 
 Enable linger for the NX user, then `systemctl --user daemon-reload` and `systemctl --user enable --now dimos-nx-manager.service`. Launches use a named transient user service, and the two startup scripts use separate transient user scopes. Restarting the manager does not terminate the worker or launched processes. Inspect failures with `journalctl --user -u dimos-nx-web-launch.service`.
 
-Add `127.0.0.1:17780` to BOTH the existing ECS sshd `PermitListen` policy and the NX key's authorized_keys `permitlisten` restrictions, preserving existing 17779. Add `-R 127.0.0.1:17780:127.0.0.1:7780` to the existing NX reverse tunnel and restart that tunnel during an authorized maintenance window. Verify both forwards after reconnect.
+Add `127.0.0.1:17780` to both the existing ECS sshd `PermitListen` policy and the NX key's `authorized_keys` restrictions, preserving the existing 17779 permission. Use a separate enabled NX user service for the management tunnel. Reuse the console tunnel's SSH config with `-R 127.0.0.1:17780:127.0.0.1:7780` and `Restart=always`. Verify both loopback forwards.
 
 In the existing TLS server block, retain its Basic Auth directives and add these locations; if auth is currently configured only inside another location, explicitly apply the same `auth_basic` and `auth_basic_user_file` here:
 
 ```nginx
-location = /manage { proxy_pass http://127.0.0.1:17780; proxy_set_header Host $host; }
-location ^~ /manage/ { proxy_pass http://127.0.0.1:17780; proxy_set_header Host $host; }
+location ~ ^/manage(/|$) {
+    proxy_pass http://127.0.0.1:17780;
+    proxy_set_header Host $http_host;
+    proxy_set_header Authorization "";
+}
 ```
 
 Keep the existing 17779 command center and Socket.IO proxy unchanged. Check `nginx -t` before an authorized reload. Validate authentication, `/manage` status, and forwarding separately. A startup requires both existing ROS gate nodes to report exact false; no gate state is changed. This service has no stop or motion endpoint.
 
 
-Optional: to make the existing `/command-center` entry lead to the manager when the app is unavailable, add this exact-match location to the same authenticated TLS server. Keep the existing general proxy and Socket.IO locations unchanged. Apply the same Basic Auth directives here if they are not inherited from the server block.
+To send visitors to the manager when DimOS is stopped, copy the existing Command Center proxy settings into an exact `/command-center` location in the same authenticated TLS server. Set its upstream error handler as shown below. Keep the general proxy and Socket.IO locations unchanged.
 
 ```nginx
 location = /command-center {
     proxy_pass http://127.0.0.1:17779;
-    proxy_set_header Host $host;
+    proxy_set_header Host $http_host;
+    proxy_set_header Authorization "";
     proxy_intercept_errors on;
-    error_page 502 504 =302 /manage/;
+    error_page 502 504 = @nx_manage;
+}
+
+location @nx_manage {
+    return 302 /manage/;
 }
 ```
