@@ -31,7 +31,7 @@ location ~ ^/manage(/|$) {
 }
 ```
 
-Keep the existing 17779 command center and Socket.IO proxy unchanged. Check `nginx -t` before an authorized reload. Validate authentication, `/manage` status, and forwarding separately. A startup requires both existing ROS gate nodes to report exact false; no gate state is changed. This service has no stop or motion endpoint.
+Keep the existing 17779 command center and Socket.IO proxy unchanged. Check `nginx -t` before an authorized reload. Validate authentication, `/manage` status, and forwarding separately. A startup requires both existing ROS gate nodes to report exact false; no gate state is changed. The stop endpoint targets the sole NX closed-loop run and does not change gates or stop the manager, tunnels, or sensor services. Inspect stop failures with `journalctl --user -u dimos-nx-web-stop.service`.
 
 
 To send visitors to the manager when DimOS is stopped, copy the existing Command Center proxy settings into an exact `/command-center` location in the same authenticated TLS server. Set its upstream error handler as shown below. Keep the general proxy and Socket.IO locations unchanged.

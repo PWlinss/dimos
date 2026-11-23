@@ -70,6 +70,85 @@ class ManagerTest(unittest.TestCase):
                 self.assertEqual(self.post("saved"), 409)
             self.assertEqual(run.call_count, 1)
 
+    def test_stop_interlock_and_repeated_request(self):
+        entry = SimpleNamespace(blueprint=m.BLUEPRINT, run_id="run", pid=123)
+
+        def post_stop(origin="https://nx.example"):
+            conn = http.client.HTTPConnection("127.0.0.1", self.server.server_port)
+            conn.request(
+                "POST", "/manage/stop", "{}", {"Origin": origin, "Content-Type": "application/json"}
+            )
+            response = conn.getresponse()
+            response.read()
+            conn.close()
+            return response.status
+
+        with (
+            patch.object(m, "launch_state", return_value="inactive"),
+            patch.object(m, "runs", return_value=[entry]),
+            patch.object(m.subprocess, "run") as run,
+        ):
+            self.assertEqual(post_stop("https://evil.example"), 403)
+            self.assertEqual(post_stop(), 202)
+            self.assertIn("--stop", run.call_args.args[0])
+            with patch.object(
+                m,
+                "launch_state",
+                side_effect=lambda unit=m.UNIT: "active" if unit == m.STOP_UNIT else "inactive",
+            ):
+                self.assertEqual(post_stop(), 202)
+                self.assertEqual(m.current()["status"], "stopping")
+                self.assertEqual(self.post("__new__"), 409)
+            self.assertEqual(run.call_count, 1)
+
+    def test_stop_outcome_and_identity(self):
+        original = [
+            "/checkout/dimos/robot/cli/dimos.py",
+            "--viewer",
+            "none",
+            "run",
+            m.BLUEPRINT,
+            "--daemon",
+        ]
+        entry = SimpleNamespace(
+            blueprint=m.BLUEPRINT, run_id="run", pid=123, original_argv=original
+        )
+        cmdline = b"/venv/bin/python\0-m\0dimos.robot.cli.dimos\0--viewer\0none\0run\0unitree-go2-nx-closed-loop\0--daemon\0"
+        with (
+            patch.object(m, "runs", side_effect=[[entry], []]),
+            patch.object(m.Path, "read_bytes", return_value=cmdline),
+            patch.object(m.os, "kill") as kill,
+            patch.object(m, "is_pid_alive", return_value=False),
+            patch.object(m, "port_open", return_value=False),
+        ):
+            m.stop("run", 123)
+            kill.assert_called_once_with(123, m.signal.SIGTERM)
+        with (
+            patch.object(m, "runs", return_value=[entry]),
+            patch.object(m.Path, "read_bytes", return_value=b"python\0other\0"),
+            patch.object(m.os, "kill") as kill,
+        ):
+            with self.assertRaises(RuntimeError):
+                m.stop("run", 123)
+            kill.assert_not_called()
+        with (
+            patch.object(m, "runs", return_value=[entry]),
+            patch.object(m.Path, "read_bytes", return_value=cmdline),
+            patch.object(m.os, "kill") as kill,
+            patch.object(m.time, "monotonic", side_effect=[0, 61]),
+        ):
+            with self.assertRaises(RuntimeError):
+                m.stop("run", 123)
+            kill.assert_called_once_with(123, m.signal.SIGTERM)
+        with (
+            patch.object(m, "runs", return_value=[]),
+            patch.object(m, "port_open", return_value=False),
+            patch.object(m, "is_pid_alive", return_value=False),
+            patch.object(m.os, "kill") as kill,
+        ):
+            m.stop("run", 123)
+            kill.assert_not_called()
+
     def test_page_frame_protection(self):
         conn = http.client.HTTPConnection("127.0.0.1", self.server.server_port)
         try:

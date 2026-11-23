@@ -18,6 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import signal
 import socket
 import subprocess
 import sys
@@ -34,7 +35,9 @@ ROOT = Path(__file__).resolve().parents[1]
 ORIGIN = os.environ.get("DIMOS_NX_PUBLIC_ORIGIN", "").rstrip("/")
 DDS = "file:///home/unitree/cyclonedds_ws/cyclonedds.xml"
 UNIT = "dimos-nx-web-launch.service"
+STOP_UNIT = "dimos-nx-web-stop.service"
 BLUEPRINT = "unitree-go2-nx-closed-loop"
+ACTIVE_STATES = ("active", "activating", "reloading")
 lock = threading.Lock()
 
 
@@ -51,9 +54,9 @@ def runs() -> list[RunEntry]:
     return entries
 
 
-def launch_state() -> str:
+def launch_state(unit: str = UNIT) -> str:
     result = subprocess.run(
-        ["systemctl", "--user", "show", UNIT, "--property=ActiveState", "--value"],
+        ["systemctl", "--user", "show", unit, "--property=ActiveState", "--value"],
         capture_output=True,
         text=True,
         timeout=5,
@@ -63,6 +66,29 @@ def launch_state() -> str:
             return "inactive"
         raise RuntimeError("无法读取启动服务状态")
     return result.stdout.strip()
+
+
+def queue_action(unit: str, state: str, *args: str) -> None:
+    if state == "failed":
+        subprocess.run(["systemctl", "--user", "reset-failed", unit], check=True, timeout=5)
+    subprocess.run(
+        [
+            "systemd-run",
+            "--user",
+            f"--unit={unit}",
+            "--no-block",
+            f"--working-directory={ROOT}",
+            "--",
+            sys.executable,
+            "-m",
+            "scripts.nx_web_manager",
+            *args,
+        ],
+        cwd=ROOT,
+        check=True,
+        timeout=10,
+        capture_output=True,
+    )
 
 
 def port_open() -> bool:
@@ -131,17 +157,65 @@ def launch(scene: str) -> None:
     raise RuntimeError("DimOS readiness timed out")
 
 
+def stop(run_id: str, pid: int) -> None:
+    entries = runs()
+    if not entries and not port_open() and not is_pid_alive(pid):
+        return
+    if len(entries) != 1 or entries[0].blueprint != BLUEPRINT:
+        raise RuntimeError("DimOS target is ambiguous")
+    entry = entries[0]
+    if entry.run_id != run_id or entry.pid != pid:
+        raise RuntimeError("DimOS target changed")
+    cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+    args = [arg.decode() for arg in cmdline if arg]
+    original = entry.original_argv
+    if args[1:3] == ["-m", "dimos.robot.cli.dimos"]:
+        tail = args[3:]
+    elif original and args[1:2] == original[:1]:
+        tail = args[2:]
+    else:
+        tail = []
+    if (
+        not original
+        or BLUEPRINT not in original[1:]
+        or not ({"--daemon", "-d"} & set(original[1:]))
+        or tail != original[1:]
+    ):
+        raise RuntimeError("DimOS process identity mismatch")
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        if not is_pid_alive(pid) and not port_open() and not runs():
+            return
+        time.sleep(1)
+    raise RuntimeError("DimOS did not stop")
+
+
 def current() -> dict:
     try:
         active = launch_state()
-        if active in ("active", "activating", "reloading"):
+        stopping = launch_state(STOP_UNIT)
+        entries = runs()
+        target = len(entries) == 1 and entries[0].blueprint == BLUEPRINT
+        if stopping in ACTIVE_STATES:
+            return {"status": "stopping", "error": "", "can_stop": False}
+        if stopping == "failed" and target:
+            return {"status": "error", "error": "关闭失败, 请检查关闭服务日志", "can_stop": True}
+        if active in ACTIVE_STATES:
             return {"status": "starting", "error": ""}
         if ready():
-            return {"status": "ready", "error": ""}
-        if active == "failed":
+            return {"status": "ready", "error": "", "can_stop": target}
+        if active == "failed" and not target:
             return {"status": "error", "error": "启动失败, 请检查启动服务日志"}
-        if port_open() or runs():
-            return {"status": "error", "error": "DimOS 已运行但页面尚未就绪, 请检查状态"}
+        if port_open() or entries:
+            return {
+                "status": "error",
+                "error": "DimOS 已运行但页面尚未就绪, 请检查状态",
+                "can_stop": target,
+            }
         return {"status": "stopped", "error": ""}
     except (OSError, subprocess.SubprocessError, RuntimeError, ValueError, TypeError, KeyError):
         return {"status": "error", "error": "无法读取 DimOS 状态"}
@@ -178,6 +252,7 @@ PAGE = """<!doctype html>
     #error { margin: 12px 0 0; color: #b42318; font-size: 14px; line-height: 1.5; }
     #error:empty { display: none; }
     .action { margin-top: 24px; }
+    #stop { background: #fff; color: #b42318; border: 1px solid #d9a4a0; }
     [hidden] { display: none !important; }
     @media (max-width: 480px) { main { padding: 40px 24px 32px; border-radius: 20px; } }
   </style>
@@ -194,8 +269,9 @@ PAGE = """<!doctype html>
       <label for="scene">启动场景</label>
       <select id="scene"></select>
       <button id="start" disabled>启动 DimOS</button>
-      <p id="error" role="alert"></p>
       <a class="action" id="open" href="/command-center" hidden>打开 Command Center</a>
+      <button id="stop" hidden>关闭 DimOS</button>
+      <p id="error" role="alert"></p>
     </div>
   </main>
   <script>
@@ -210,9 +286,11 @@ PAGE = """<!doctype html>
         el('online').dataset.state = 'online';
         el('status').dataset.state = data.status;
         el('status').textContent =
-          {stopped: '已停止', starting: '启动中', ready: '已就绪', error: '错误'}[data.status];
+          {stopped: '已停止', starting: '启动中', ready: '已就绪', stopping: '关闭中', error: '错误'}[data.status];
         el('error').textContent = data.error || '';
-        el('start').disabled = data.status === 'starting' || data.status === 'ready';
+        el('start').disabled = data.status !== 'stopped' && data.status !== 'error' || data.can_stop;
+        el('stop').hidden = !data.can_stop;
+        el('stop').disabled = data.status === 'stopping';
         el('start').hidden = data.status === 'ready';
         el('open').hidden = data.status !== 'ready';
         if (!initialized) {
@@ -233,6 +311,7 @@ PAGE = """<!doctype html>
         el('start').disabled = true;
         el('start').hidden = false;
         el('open').hidden = true;
+        el('stop').hidden = true;
       }
     }
     el('start').onclick = async () => {
@@ -253,6 +332,21 @@ PAGE = """<!doctype html>
       } catch (error) {
         await refresh();
         el('error').textContent = '启动请求失败, 请检查连接';
+      }
+    };
+    el('stop').onclick = async () => {
+      if (!confirm('关闭 DimOS 将丢失当前未保存的地图和记忆, 确定关闭吗?')) return;
+      el('stop').disabled = true;
+      try {
+        const response = await fetch('/manage/stop', {
+          method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'
+        });
+        const data = await response.json();
+        await refresh();
+        if (!response.ok) el('error').textContent = data.error || '关闭请求失败';
+      } catch (error) {
+        await refresh();
+        el('error').textContent = '关闭请求失败, 请检查连接';
       }
     };
     refresh();
@@ -287,7 +381,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         if (
-            self.path != "/manage/start"
+            self.path not in ("/manage/start", "/manage/stop")
             or not ORIGIN
             or self.headers.get("Origin") != ORIGIN
             or self.headers.get("Content-Type") != "application/json"
@@ -298,49 +392,57 @@ class Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", "0"))
             if not 0 < length <= 1024:
                 raise ValueError()
-            scene = json.loads(self.rfile.read(length))["scene"]
+            payload = json.loads(self.rfile.read(length))
+            if self.path == "/manage/stop":
+                with lock:
+                    active = launch_state()
+                    stopping = launch_state(STOP_UNIT)
+                    if stopping in ACTIVE_STATES:
+                        self.reply(202, {"status": "stopping"})
+                        return
+                    if active in ACTIVE_STATES:
+                        self.reply(409, {"error": "DimOS 正在启动"})
+                        return
+                    entries = runs()
+                    if not entries and not port_open():
+                        self.reply(200, {"status": "stopped"})
+                        return
+                    if len(entries) != 1 or entries[0].blueprint != BLUEPRINT:
+                        self.reply(409, {"error": "无法确定 DimOS 目标"})
+                        return
+                    entry = entries[0]
+                    queue_action(STOP_UNIT, stopping, "--stop", entry.run_id, str(entry.pid))
+                self.reply(202, {"status": "stopping"})
+                return
+            scene = payload["scene"]
             if not isinstance(scene, str) or (
                 scene != "__new__" and scene not in list_scenes()["scenes"]
             ):
                 raise ValueError()
             with lock:
                 active = launch_state()
-                if active in ("active", "activating", "reloading") or port_open() or runs():
+                if (
+                    launch_state(STOP_UNIT) in ACTIVE_STATES
+                    or active in ACTIVE_STATES
+                    or port_open()
+                    or runs()
+                ):
                     self.reply(409, {"error": "DimOS 正在运行或启动中"})
                     return
-                if active == "failed":
-                    subprocess.run(
-                        ["systemctl", "--user", "reset-failed", UNIT], check=True, timeout=5
-                    )
-                subprocess.run(
-                    [
-                        "systemd-run",
-                        "--user",
-                        "--unit=dimos-nx-web-launch",
-                        "--no-block",
-                        f"--working-directory={ROOT}",
-                        "--",
-                        sys.executable,
-                        "-m",
-                        "scripts.nx_web_manager",
-                        "--launch",
-                        scene,
-                    ],
-                    cwd=ROOT,
-                    check=True,
-                    timeout=10,
-                    capture_output=True,
-                )
+                queue_action(UNIT, active, "--launch", scene)
             self.reply(202, {"status": "starting"})
         except (ValueError, KeyError, TypeError, json.JSONDecodeError):
             self.reply(400, {"error": "场景无效"})
         except (OSError, subprocess.SubprocessError, RuntimeError):
-            self.reply(503, {"error": "启动服务不可用"})
+            action = "关闭" if self.path == "/manage/stop" else "启动"
+            self.reply(503, {"error": f"{action}服务不可用"})
 
 
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--launch":
         launch(sys.argv[2])
+    elif len(sys.argv) == 4 and sys.argv[1] == "--stop":
+        stop(sys.argv[2], int(sys.argv[3]))
     else:
         if not ORIGIN:
             raise RuntimeError("DIMOS_NX_PUBLIC_ORIGIN is required")
