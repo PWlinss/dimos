@@ -51,6 +51,7 @@ class GlobalConfig(BaseSettings):
     planner_robot_speed: float | None = None
     planner_min_linear_velocity: float | None = None
     planner_min_angular_velocity: float | None = None
+    planner_proportional_tracking: bool = False
     planner_max_angular_velocity: float | None = None
     mcp_port: int = 9990
     mcp_host: str = "0.0.0.0"

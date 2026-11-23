@@ -559,6 +559,7 @@ def make_unitree_go2_nx_bridge(world_frame_id: str, *, publish_raw_lidar: bool =
             robot_model="unitree_go2",
             planner_robot_speed=_planner_linear_speed,
             planner_min_linear_velocity=_planner_linear_speed,
+            planner_proportional_tracking=True,
             planner_min_angular_velocity=_planner_angular_speed,
             planner_max_angular_velocity=_planner_angular_speed,
         )
@@ -613,6 +614,7 @@ unitree_go2_nx_map_bridge = (
         robot_model="unitree_go2",
         planner_robot_speed=_planner_linear_speed,
         planner_min_linear_velocity=_planner_linear_speed,
+        planner_proportional_tracking=True,
         planner_min_angular_velocity=_planner_angular_speed,
         planner_max_angular_velocity=_planner_angular_speed,
     )

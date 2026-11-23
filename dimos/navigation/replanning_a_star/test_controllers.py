@@ -68,3 +68,22 @@ def test_local_planner_defaults_remain_unchanged() -> None:
     assert getattr(planner._controller, "_min_linear_velocity") == pytest.approx(0.2)
     assert getattr(planner._controller, "_min_angular_velocity") == pytest.approx(0.2)
     assert getattr(planner._controller, "_max_angular_velocity") == pytest.approx(0.55)
+
+
+def test_proportional_tracking_preserves_stationary_turn_floor() -> None:
+    controller = PController(
+        GlobalConfig(planner_proportional_tracking=True),
+        speed=0.4,
+        control_frequency=10,
+        min_angular_velocity=1.2,
+        max_angular_velocity=1.2,
+    )
+    odom = PoseStamped(position=(0.0, 0.0, 0.0), orientation=(0.0, 0.0, 0.0, 1.0))
+    for angle in (np.deg2rad(5), np.deg2rad(-5)):
+        command = controller.advance(np.array([np.cos(angle), np.sin(angle)]), odom)
+        assert command.linear.x > 0
+        assert command.angular.z == pytest.approx(0.5 * angle)
+    assert controller.rotate(0.1).angular.z == pytest.approx(1.2)
+    turning = controller.advance(np.array([-1.0, 0.0]), odom)
+    assert turning.linear.x == 0
+    assert abs(turning.angular.z) == pytest.approx(1.2)

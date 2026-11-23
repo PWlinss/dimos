@@ -80,11 +80,13 @@ class PController:
         desired_yaw = np.arctan2(direction[1], direction[0])
         yaw_error = angle_diff(desired_yaw, robot_yaw)
 
-        angular_velocity = self._compute_angular_velocity(yaw_error)
-
         # Rotate-then-drive: if heading error is large, rotate in place first
         if abs(yaw_error) > self._rotation_threshold:
-            return self._angular_twist(angular_velocity)
+            return self.rotate(yaw_error)
+
+        angular_velocity = self._compute_angular_velocity(
+            yaw_error, apply_floor=not self._global_config.planner_proportional_tracking
+        )
 
         # When aligned, drive forward with proportional angular correction
         linear_velocity = self._speed * (1.0 - abs(yaw_error) / self._rotation_threshold)
@@ -99,12 +101,13 @@ class PController:
         angular_velocity = self._compute_angular_velocity(yaw_error)
         return self._angular_twist(angular_velocity)
 
-    def _compute_angular_velocity(self, yaw_error: float) -> float:
+    def _compute_angular_velocity(self, yaw_error: float, *, apply_floor: bool = True) -> float:
         angular_velocity = self._k_angular * yaw_error
         angular_velocity = np.clip(
             angular_velocity, -self._max_angular_velocity, self._max_angular_velocity
         )
-        angular_velocity = self._apply_min_velocity(angular_velocity, self._min_angular_velocity)
+        if apply_floor:
+            angular_velocity = self._apply_min_velocity(angular_velocity, self._min_angular_velocity)
         return float(angular_velocity)
 
     def reset_errors(self) -> None:
@@ -167,7 +170,7 @@ class PdController(PController):
     def reset_yaw_error(self, value: float) -> None:
         self._prev_yaw_error = value
 
-    def _compute_angular_velocity(self, yaw_error: float) -> float:
+    def _compute_angular_velocity(self, yaw_error: float, *, apply_floor: bool = True) -> float:
         dt = 1.0 / self._control_frequency
 
         # PD control: proportional + derivative damping
@@ -185,7 +188,8 @@ class PdController(PController):
         angular_velocity = np.clip(
             angular_velocity, -self._max_angular_velocity, self._max_angular_velocity
         )
-        angular_velocity = self._apply_min_velocity(angular_velocity, self._min_angular_velocity)
+        if apply_floor:
+            angular_velocity = self._apply_min_velocity(angular_velocity, self._min_angular_velocity)
 
         self._prev_yaw_error = yaw_error
         self._prev_angular_velocity = angular_velocity
