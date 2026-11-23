@@ -125,6 +125,7 @@ class _Task:
     input_generation: int = 0
     ledger_written: bool = False
     inspection: bool = False
+    inspection_question: str = ""
     inspection_attempted: bool = False
 
 
@@ -379,13 +380,17 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         return task.observation_id
 
     @skill
-    def start_navigation_task(self, goal: str, goal_type: str = "object", inspection: bool = False) -> Any:
+    def start_navigation_task(
+        self, goal: str, goal_type: str = "object", inspection: bool = False,
+        inspection_question: str = "",
+    ) -> Any:
         """Start a navigation task and receive a fresh image; no memory search or motion.
 
         Args:
             goal: User's destination or object.
             goal_type: object, place, or exploration for an explicit area exploration.
             inspection: True only when the user explicitly requests inspection at a saved place.
+            inspection_question: Exact visual question from the user, or empty for the standard site report.
         """
         if not self._skill_started:
             return "Error: navigation is not started."
@@ -394,27 +399,41 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         error = self._odom_error()
         if error:
             return error
-        task = self._new_task(goal.strip())
-        if task is None:
-            return "Error: a navigation task has already started for the current user request."
-        task.goal_type = goal_type
-        text = self._last_human_input.lower()
-        inspection_positive = re.search(r"巡检|巡视|检查|\binspect(?:ion)?\b", text)
-        inspection_negative = re.search(
-            r"(?:不要|不用|无需|不必|禁止|别|不进行|不做).{0,6}(?:巡检|巡视|检查)|"
-            r"(?:do not|don't|never|no|without)\s+(?:an?\s+)?inspect(?:ion)?\b", text
-        )
-        task.inspection = bool(inspection and inspection_positive and not inspection_negative)
-        if task.inspection:
-            task.goal_type = "place"
-        positive = ("探索", "搜寻", "搜索", "寻找", "查找", "找一下", "找找", "没去过",
-                    "explore", "search", "find")
-        negative = ("不要探索", "不探索", "禁止探索", "不要搜索", "不要寻找", "不要找",
-                    "别找", "不要去没去过", "不去没去过", "仅搜索记忆", "search memory only",
-                    "do not explore", "do not search", "don't explore", "don't search")
-        task.exploration_allowed = any(word in text for word in positive) and not any(
-            word in text for word in negative
-        )
+        with self._task_lock:
+            question = inspection_question.strip()
+            text = self._last_human_input.casefold()
+            if inspection and question and question.casefold() not in text:
+                return ("Error: inspection_question must be an exact contiguous excerpt of "
+                        "the user request; correct the arguments.")
+            task = self._new_task(goal.strip())
+            if task is None:
+                return "Error: a navigation task has already started for the current user request."
+            task.goal_type = goal_type
+            inspection_positive = re.search(r"巡检|巡视|检查|\binspect(?:ion)?\b", text)
+            inspection_negative = re.search(
+                r"(?:不要|不用|无需|不必|禁止|别|不进行|不做).{0,6}(?:巡检|巡视|检查)|"
+                r"(?:do not|don't|never|no|without)\s+(?:an?\s+)?inspect(?:ion)?\b", text
+            )
+            question_requested = bool(inspection and question)
+            question_negative = question_requested and re.search(
+                r"(?:不要|不用|无需|不必|禁止|别|不进行|不做).{0,6}(?:看|确认|查看|观察|判断|检查|巡检|巡视)|"
+                r"(?:do not|don't|never|no|without)\s+(?:look|check|confirm|inspect|observe)", text
+            )
+            task.inspection = bool(
+                inspection and (inspection_positive or question_requested)
+                and not inspection_negative and not question_negative
+            )
+            task.inspection_question = question if task.inspection and question_requested else ""
+            if task.inspection:
+                task.goal_type = "place"
+            positive = ("探索", "搜寻", "搜索", "寻找", "查找", "找一下", "找找", "没去过",
+                        "explore", "search", "find")
+            negative = ("不要探索", "不探索", "禁止探索", "不要搜索", "不要寻找", "不要找",
+                        "别找", "不要去没去过", "不去没去过", "仅搜索记忆", "search memory only",
+                        "do not explore", "do not search", "don't explore", "don't search")
+            task.exploration_allowed = any(word in text for word in positive) and not any(
+                word in text for word in negative
+            )
         image = self._wait_for_post_result_image(task.started, threading.Event())
         with self._task_lock:
             if self._task is not task or not task.active:
@@ -1307,8 +1326,12 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 return "Error: a fresh post-arrival camera image is required."
         succeeded = False
         try:
-            from dimos.agents.skills.site_inspection import inspect_site
-            report = inspect_site(self._verifier_model, image, task.query)
+            from dimos.agents.skills.site_inspection import inspect_question, inspect_site
+            report = (
+                inspect_question(self._verifier_model, image, task.query, task.inspection_question)
+                if task.inspection_question
+                else inspect_site(self._verifier_model, image, task.query)
+            )
             succeeded = True
         except Exception as exc:
             logging.getLogger(__name__).error("Site inspection failed (%s)", type(exc).__name__)

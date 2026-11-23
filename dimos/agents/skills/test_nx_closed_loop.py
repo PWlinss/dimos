@@ -982,3 +982,36 @@ def test_inspection_blocks_motion_and_frontier_after_start() -> None:
     assert "navigation is unavailable" in skill.navigate_to_candidate(task.candidate_id)
     assert "exact saved location" in skill.search_frontiers()
     assert not skill._navigation_spec.goals
+
+@pytest.mark.parametrize("text,question,enabled", [
+    ("去巡检点 A，看看冰箱门是否关闭", "看看冰箱门是否关闭", True),
+    ("去巡检点 A 巡检", "", True),
+    ("去巡检点 A，不要检查冰箱", "检查冰箱", False),
+    ("去巡检点 A，不要看看冰箱", "看看冰箱", False),
+])
+def test_inspection_question_intent(text, question, enabled):
+    skill = _skill()
+    skill._expire_task = lambda task: None
+    skill._wait_for_post_result_image = lambda *args: None
+    skill._last_human_input = text
+    skill.start_navigation_task("巡检点 A", "place", True, question)
+    assert skill._task.inspection is enabled
+    assert skill._task.inspection_question == (question if enabled else "")
+
+
+def test_inspection_question_dispatch(monkeypatch):
+    from dimos.agents.skills import site_inspection
+    skill, task = _inspection_task()
+    task.inspection_question = "检查冰箱门是否关闭"
+    calls = []
+    monkeypatch.setattr(site_inspection, "inspect_question", lambda *args: calls.append(args) or "回答")
+    assert skill.inspect_arrival()["message"] == "回答"
+    assert calls[0][2:] == (task.query, task.inspection_question)
+
+
+def test_invalid_inspection_question_does_not_start_task():
+    skill = _skill()
+    skill._last_human_input = "去巡检点 A 检查"
+    result = skill.start_navigation_task("巡检点 A", "place", True, "检查冰箱")
+    assert "exact contiguous excerpt" in result
+    assert skill._task is None
