@@ -25,10 +25,12 @@ from dimos.agents.agent import agent
 from dimos.agents.skills.nx_closed_loop import nx_closed_loop_navigation_skill
 from dimos.core.blueprints import autoconnect
 from dimos.core.transport import LCMTransport
+from dimos.mapping.nx_loop_shadow import NXLoopShadowMapper
+from dimos.mapping.nx_scenes import list_scenes, save_scene, select_scene
+from dimos.mapping.odom_tf_relay import odom_tf_relay
+from dimos.msgs.geometry_msgs import PoseStamped
 from dimos.msgs.nav_msgs import OccupancyGrid
 from dimos.msgs.sensor_msgs import Image, PointCloud2
-from dimos.mapping.odom_tf_relay import odom_tf_relay
-from dimos.mapping.nx_scenes import list_scenes, save_scene, select_scene
 from dimos.navigation.frontier_exploration import WavefrontFrontierExplorer
 from dimos.navigation.nx_visual_goal_module import nx_visual_goal
 from dimos.perception.spatial_perception import spatial_memory
@@ -211,6 +213,7 @@ State queries call get_navigation_state; tag requests use tag_location.
 
 NX_AGENT_MODEL = "openai:" + os.getenv("QWEN_MODEL", "qwen3.8-omni-flash")
 _scene_memory = os.getenv("DIMOS_NX_SCENE_MEMORY")
+_shadow_enabled = os.getenv("DIMOS_NX_LOOP_CLOSURE") == "1"
 _memory_paths = (
     {
         "db_path": os.path.join(_scene_memory, "chromadb_data"),
@@ -225,6 +228,10 @@ unitree_go2_nx_closed_loop = (
     autoconnect(
         make_unitree_go2_nx_bridge("odom", publish_raw_lidar=False).disabled_modules(
             WavefrontFrontierExplorer, WebsocketVisModule, RerunBridgeModule
+        ),
+        *(
+            [NXLoopShadowMapper.blueprint(reference_path=os.getenv("DIMOS_NX_LOOP_REFERENCE", ""))]
+            if _shadow_enabled else []
         ),
         NXClosedLoopWebModule.blueprint(agent_model=NX_AGENT_MODEL),
         spatial_memory(
@@ -257,6 +264,16 @@ unitree_go2_nx_closed_loop = (
         ("color_image", Image): LCMTransport("/color_image", Image, queue_capacity=1),
         ("global_map", PointCloud2): LCMTransport("/global_map", PointCloud2, queue_capacity=1),
         ("global_costmap", OccupancyGrid): LCMTransport("/global_costmap", OccupancyGrid, queue_capacity=1),
+        **(
+            {
+                ("shadow_global_map", PointCloud2): LCMTransport(
+                    "/shadow_global_map", PointCloud2, queue_capacity=1
+                ),
+                ("shadow_map_odom", PoseStamped): LCMTransport(
+                    "/shadow_map_odom", PoseStamped, queue_capacity=1
+                ),
+            } if _shadow_enabled else {}
+        ),
     })
     .remappings([(NXClosedLoopWebModule, "cmd_vel", "cmd_vel")])
     .global_config(n_workers=9)

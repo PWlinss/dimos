@@ -1,0 +1,217 @@
+# Copyright 2025 Dimensional Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Opt-in, isolated CPU shadow replay of odom-registered NX scans."""
+
+from dataclasses import dataclass
+import math
+import threading
+
+import numpy as np
+from reactivex.disposable import Disposable
+
+from dimos.core.core import rpc
+from dimos.core.module import Module, ModuleConfig
+from dimos.core.stream import In, Out
+from dimos.mapping.nx_loop_backend import (
+    align_cloud,
+    compose,
+    load_reference,
+    save_reference,
+    transform,
+)
+from dimos.mapping.nx_loop_replay import replay
+from dimos.msgs.geometry_msgs import PoseStamped
+from dimos.msgs.sensor_msgs import PointCloud2
+from dimos.utils.logging_config import setup_logger
+
+logger = setup_logger()
+MAX_REFERENCE_POINTS = 20000
+
+
+def _bounded(points, limit):
+    if len(points) <= limit:
+        return points
+    return points[np.linspace(0, len(points) - 1, limit, dtype=int)]
+
+
+@dataclass
+class Config(ModuleConfig):
+    reference_path: str = ""
+    interval: float = 2.0
+    max_keyframes: int = 40
+    max_points: int = 500
+    max_pose_age: float = 0.25
+
+
+class NXLoopShadowMapper(Module):
+    default_config = Config
+    config: Config
+    lidar: In[PointCloud2]
+    odom: In[PoseStamped]
+    shadow_global_map: Out[PointCloud2]
+    shadow_map_odom: Out[PoseStamped]
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self._lock = threading.Lock()
+        self._latest_pose = None
+        self._poses = []
+        self._scans = []
+        self._result = None
+        self._last_time = 0.0
+        self._busy = False
+        self._reference = None
+        self._session_alignment = None
+        self._map_points = None
+        self._worker = None
+        self._stopping = False
+
+    def __getstate__(self):
+        state = super().__getstate__()
+        state.pop("_lock", None)
+        state.pop("_worker", None)
+        return state
+
+    def __setstate__(self, state):
+        super().__setstate__(state)
+        self._lock = threading.Lock()
+        self._worker = None
+
+    @rpc
+    def start(self):
+        reference = (
+            _bounded(load_reference(self.config.reference_path), MAX_REFERENCE_POINTS)
+            if self.config.reference_path
+            else None
+        )
+        with self._lock:
+            self._latest_pose = None
+            self._poses, self._scans = [], []
+            self._result = self._map_points = self._session_alignment = None
+            self._last_time = 0.0
+            self._busy = self._stopping = False
+            self._reference = reference
+        if self._reference is not None:
+            logger.info("NX shadow relocalization assumes initial map-from-odom pose [0, 0, 0]")
+        super().start()
+        self._disposables.add(Disposable(self.odom.subscribe(self._on_odom)))
+        self._disposables.add(Disposable(self.lidar.subscribe(self._on_lidar)))
+
+    @rpc
+    def stop(self):
+        with self._lock:
+            self._stopping = True
+            worker = self._worker
+        if worker is not None:
+            worker.join()
+        super().stop()
+
+    def _on_odom(self, pose):
+        with self._lock:
+            self._latest_pose = pose
+
+    def _on_lidar(self, scan):
+        if scan.frame_id != "odom" or scan.ts is None:
+            return
+        with self._lock:
+            pose = self._latest_pose
+            if (
+                self._stopping
+                or self._busy
+                or pose is None
+                or abs(scan.ts - pose.ts) > self.config.max_pose_age
+                or scan.ts - self._last_time < self.config.interval
+                or len(self._poses) >= self.config.max_keyframes
+            ):
+                return
+            p = np.array([pose.x, pose.y, pose.yaw])
+            if self._poses:
+                d = p - self._poses[-1]
+                if (
+                    np.linalg.norm(d[:2]) < 0.4
+                    and abs(math.atan2(math.sin(d[2]), math.cos(d[2]))) < 0.25
+                ):
+                    return
+            self._last_time = scan.ts
+            self._busy = True
+            ts, z = scan.ts, pose.z
+            poses, scans = [*self._poses, p], list(self._scans)
+            self._worker = threading.Thread(
+                target=self._process, args=(poses, scans, scan, ts, z), daemon=True
+            )
+            self._worker.start()
+
+    def _process(self, poses, scans, scan, ts, z):
+        try:
+            points = scan.pointcloud_tensor.point["positions"].cpu().numpy()
+            points = points[np.isfinite(points).all(axis=1)]
+            if len(points) < 30:
+                return
+            scans.append(_bounded(points, self.config.max_points).copy())
+            alignment = self._session_alignment
+            if self._reference is not None and alignment is None:
+                reference = _bounded(self._reference, self.config.max_points)
+                match = align_cloud(
+                    scans[-1], reference, np.zeros(3), max_distance=0.8, iterations=30
+                )
+                if match.inliers < 30 or match.inlier_ratio < 0.55 or match.rmse > 0.15:
+                    return
+                alignment = match.map_from_odom
+            if alignment is None:
+                alignment = np.zeros(3)
+            result = replay(poses, scans, max_points=self.config.max_points)
+            corrected = compose(alignment, compose(result.map_from_odom, poses[-1]))
+            mapped = np.column_stack((transform(result.points, alignment), result.points[:, 2]))
+            points = _bounded(
+                mapped if self._reference is None else np.concatenate((self._reference, mapped)),
+                MAX_REFERENCE_POINTS,
+            )
+            with self._lock:
+                if self._stopping:
+                    return
+                self._poses, self._scans = poses, scans
+                self._session_alignment = alignment
+                self._result = result
+                self._map_points = points
+            if len(poses) == self.config.max_keyframes:
+                logger.info(
+                    "NX shadow keyframe limit reached (%s); recording stopped",
+                    self.config.max_keyframes,
+                )
+            self.shadow_global_map.publish(
+                PointCloud2.from_numpy(points, frame_id="map", timestamp=ts)
+            )
+            self.shadow_map_odom.publish(
+                PoseStamped(
+                    ts=ts,
+                    frame_id="map",
+                    position=[corrected[0], corrected[1], z],
+                    orientation=[0.0, 0.0, math.sin(corrected[2] / 2), math.cos(corrected[2] / 2)],
+                )
+            )
+        except Exception:
+            logger.exception("NX shadow replay failed; no corrected output published")
+        finally:
+            with self._lock:
+                self._busy = False
+
+    @rpc
+    def save_shadow_reference(self, path: str) -> str:
+        with self._lock:
+            if self._result is None:
+                raise RuntimeError("No aligned shadow map is available")
+            points = self._map_points
+        save_reference(path, points)
+        return path

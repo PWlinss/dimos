@@ -1,0 +1,120 @@
+# Copyright 2025 Dimensional Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Focused shadow replay state test without robot transports."""
+
+import importlib.util
+from pathlib import Path
+import sys
+import types
+
+import numpy as np
+
+
+def test_relocalization_retries_and_is_fixed(monkeypatch):
+    class Generic:
+        def __class_getitem__(cls, item):
+            return cls
+
+    class Module:
+        def __init__(self, **kwargs):
+            self.config = types.SimpleNamespace(
+                interval=2.0, max_keyframes=40, max_points=500, max_pose_age=0.25, reference_path=""
+            )
+            self._disposables = types.SimpleNamespace(add=lambda value: None)
+
+        def start(self):
+            pass
+
+        def stop(self):
+            pass
+
+    class Cloud:
+        @classmethod
+        def from_numpy(cls, points, frame_id, timestamp):
+            return types.SimpleNamespace(points=points, frame_id=frame_id, ts=timestamp)
+
+    class Pose:
+        def __init__(self, **kwargs):
+            self.__dict__.update(kwargs)
+
+    class Output:
+        def __init__(self):
+            self.items = []
+
+        def publish(self, item):
+            self.items.append(item)
+
+    def stub(name, **kwargs):
+        module = types.ModuleType(name)
+        module.__dict__.update(kwargs)
+        monkeypatch.setitem(sys.modules, name, module)
+
+    stub("reactivex.disposable", Disposable=lambda fn: fn)
+    stub("dimos.core.core", rpc=lambda fn: fn)
+    stub("dimos.core.module", Module=Module, ModuleConfig=object)
+    stub("dimos.core.stream", In=Generic, Out=Generic)
+    stub("dimos.msgs.geometry_msgs", PoseStamped=Pose)
+    stub("dimos.msgs.sensor_msgs", PointCloud2=Cloud)
+    stub(
+        "dimos.utils.logging_config",
+        setup_logger=lambda: types.SimpleNamespace(exception=lambda *args: None),
+    )
+    spec = importlib.util.spec_from_file_location(
+        "nx_shadow_test_module", Path(__file__).with_name("nx_loop_shadow.py")
+    )
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    spec.loader.exec_module(module)
+    mapper = module.NXLoopShadowMapper()
+    mapper.shadow_global_map, mapper.shadow_map_odom = Output(), Output()
+    points = np.random.default_rng(3).random((100, 3))
+    mapper._reference = points.copy()
+    calls = []
+
+    def align(*args, **kwargs):
+        calls.append(1)
+        return types.SimpleNamespace(
+            inliers=0 if len(calls) == 1 else 100,
+            inlier_ratio=0 if len(calls) == 1 else 1.0,
+            rmse=0.0,
+            map_from_odom=np.array([1.0, 0.0, 0.0]),
+        )
+
+    monkeypatch.setattr(module, "align_cloud", align)
+
+    def frame(ts, x):
+        mapper._on_odom(types.SimpleNamespace(x=x, y=0.0, z=0.0, yaw=0.0, ts=ts))
+        tensor = types.SimpleNamespace(cpu=lambda: types.SimpleNamespace(numpy=lambda: points))
+        mapper._on_lidar(
+            types.SimpleNamespace(
+                frame_id="odom",
+                ts=ts,
+                pointcloud_tensor=types.SimpleNamespace(point={"positions": tensor}),
+            )
+        )
+        mapper._worker.join(timeout=10)
+        assert not mapper._worker.is_alive()
+
+    frame(10.0, 0.0)
+    assert not mapper._poses and not mapper.shadow_global_map.items
+    frame(12.0, 0.0)
+    assert len(mapper._poses) == 1 and len(mapper.shadow_global_map.items) == 1
+    frame(14.0, 1.0)
+    assert len(calls) == 2 and len(mapper._poses) == 2
+    assert np.allclose(mapper.shadow_map_odom.items[-1].position, [2.0, 0.0, 0.0])
+    mapper.stop()
+    mapper.odom = mapper.lidar = types.SimpleNamespace(subscribe=lambda callback: lambda: None)
+    mapper.start()
+    assert not mapper._poses and mapper._result is None and mapper._session_alignment is None
