@@ -153,16 +153,51 @@ PAGE = """<!doctype html>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width">
   <title>NX 管理</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px 16px; background: #f2f5f8; color: #1e293b; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+    main { width: min(100%, 420px); background: #fff; border: 1px solid #e2e8f0; border-radius: 24px; padding: 48px 32px 40px; box-shadow: 0 12px 36px rgba(30, 41, 59, .06); }
+    h1 { margin: 0 0 38px; font-size: 28px; letter-spacing: -.03em; text-align: center; }
+    .panel { padding: 20px; border: 1px solid #e2e8f0; border-radius: 16px; background: #f8fafb; }
+    .panel h2 { margin: 0 0 14px; font-size: 14px; }
+    .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 11px 0; font-size: 14px; }
+    .row + .row { border-top: 1px solid #e2e8f0; }
+    .row > span { color: #64748b; }
+    .state { margin: 0; color: #475569; font-weight: 600; text-align: right; }
+    .state[data-state="online"], .state[data-state="ready"] { color: #137344; }
+    .state[data-state="error"], .state[data-state="offline"] { color: #b42318; }
+    .control { margin-top: 38px; }
+    label { display: block; margin-bottom: 10px; font-size: 14px; font-weight: 700; }
+    select, button, .action { width: 100%; min-height: 48px; border-radius: 10px; font: inherit; }
+    select { padding: 0 12px; border: 1px solid #cbd5e1; color: #1e293b; background: #fff; }
+    button, .action { display: block; padding: 13px 16px; border: 0; background: #16804a; color: #fff; font-weight: 700; text-align: center; text-decoration: none; cursor: pointer; }
+    button { margin-top: 24px; }
+    button:hover:not(:disabled), .action:hover { background: #116b3e; }
+    button:disabled { background: #dce4e1; color: #53685d; cursor: not-allowed; }
+    :focus-visible { outline: 3px solid #55b985; outline-offset: 3px; }
+    #error { margin: 12px 0 0; color: #b42318; font-size: 14px; line-height: 1.5; }
+    #error:empty { display: none; }
+    .action { margin-top: 24px; }
+    [hidden] { display: none !important; }
+    @media (max-width: 480px) { main { padding: 40px 24px 32px; border-radius: 20px; } }
+  </style>
 </head>
 <body>
-  <h1>NX 管理</h1>
-  <p id="online" role="status">连接中</p>
-  <p id="status" role="status"></p>
-  <label for="scene">启动场景</label>
-  <select id="scene"></select>
-  <button id="start" disabled>启动 DimOS</button>
-  <p id="error" role="alert"></p>
-  <a id="open" href="/command-center" hidden>打开 Command Center</a>
+  <main>
+    <h1>NX 管理</h1>
+    <section class="panel" aria-labelledby="status-title">
+      <h2 id="status-title">运行状态</h2>
+      <div class="row"><span>NX</span><p class="state" id="online" role="status">连接中</p></div>
+      <div class="row"><span>DimOS</span><p class="state" id="status" role="status">等待连接</p></div>
+    </section>
+    <div class="control">
+      <label for="scene">启动场景</label>
+      <select id="scene"></select>
+      <button id="start" disabled>启动 DimOS</button>
+      <p id="error" role="alert"></p>
+      <a class="action" id="open" href="/command-center" hidden>打开 Command Center</a>
+    </div>
+  </main>
   <script>
     let initialized = false;
     const el = id => document.getElementById(id);
@@ -171,11 +206,14 @@ PAGE = """<!doctype html>
         const response = await fetch('/manage/status');
         if (!response.ok) throw new Error();
         const data = await response.json();
-        el('online').textContent = 'NX 在线';
-        el('status').textContent = 'DimOS: ' +
+        el('online').textContent = '在线';
+        el('online').dataset.state = 'online';
+        el('status').dataset.state = data.status;
+        el('status').textContent =
           {stopped: '已停止', starting: '启动中', ready: '已就绪', error: '错误'}[data.status];
         el('error').textContent = data.error || '';
         el('start').disabled = data.status === 'starting' || data.status === 'ready';
+        el('start').hidden = data.status === 'ready';
         el('open').hidden = data.status !== 'ready';
         if (!initialized) {
           for (const [value, label] of [['__new__', '空白场景'], ...data.scenes.map(x => [x, x])]) {
@@ -188,9 +226,12 @@ PAGE = """<!doctype html>
           initialized = true;
         }
       } catch (error) {
-        el('online').textContent = 'NX 连接断开';
-        el('status').textContent = '';
+        el('online').textContent = '连接断开';
+        el('online').dataset.state = 'offline';
+        el('status').textContent = '未知';
+        el('status').dataset.state = '';
         el('start').disabled = true;
+        el('start').hidden = false;
         el('open').hidden = true;
       }
     }
