@@ -14,6 +14,9 @@
 
 import http.client
 import json
+import os
+import shutil
+import subprocess
 import threading
 from types import SimpleNamespace
 import unittest
@@ -180,6 +183,47 @@ class ManagerTest(unittest.TestCase):
         ):
             self.assertFalse(m.ready())
             request.assert_not_called()
+
+    def test_gate_close_and_fail_closed_launch(self):
+        with patch.object(m.subprocess, "run") as run:
+            m.gates_closed()
+        command = run.call_args.args[0][2]
+        command = "\n".join(line for line in command.splitlines() if not line.startswith("source "))
+        bash = r"C:\Program Files\Git\bin\bash.exe" if os.name == "nt" else shutil.which("bash")
+        if not bash:
+            self.skipTest("bash unavailable")
+        mock = """
+timeout() {
+  echo "$3 $4 $5 $6" >&2
+  if [[ "$4" == set ]]; then
+    if [[ "$5" == /nx_cmd_vel_relay && "$FAIL_RELAY" == 1 ]]; then return 1; fi
+    echo "Set parameter successful"
+  else
+    echo "Boolean value is: False"
+  fi
+}
+"""
+        for fail in (0, 1):
+            result = subprocess.run(
+                [bash, "-c", f"FAIL_RELAY={fail}\n{mock}\n{command}", "test", "test"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, fail)
+            self.assertIn("param set /udp_to_sport_request enabled", result.stderr)
+            self.assertIn("param get /udp_to_sport_request enabled", result.stderr)
+        with (
+            patch.object(m, "port_open", return_value=False),
+            patch.object(m, "runs", return_value=[]),
+            patch.object(m, "gates_closed", side_effect=subprocess.CalledProcessError(1, "gate")),
+            patch.object(m, "select_scene") as select,
+            patch.object(m.subprocess, "run") as launch_run,
+        ):
+            with self.assertRaises(subprocess.CalledProcessError):
+                m.launch("__new__")
+            select.assert_not_called()
+            launch_run.assert_not_called()
 
 
 if __name__ == "__main__":

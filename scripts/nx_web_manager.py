@@ -117,14 +117,22 @@ unset PYTHONPATH ROS_DOMAIN_ID
 source /opt/ros/foxy/setup.bash
 source /home/unitree/cyclonedds_ws/install/setup.bash
 export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp CYCLONEDDS_URI="$1"
+failed=0
 for node in /nx_cmd_vel_relay /udp_to_sport_request; do
-  result=$(timeout 6 ros2 param get "$node" enabled)
-  [[ "$result" == "Boolean value is: False" ]] || exit 1
+  if ! result=$(timeout 6 ros2 param set "$node" enabled false) || [[ "$result" != "Set parameter successful" ]]; then
+    echo "Failed to close gate $node: $result" >&2
+    failed=1
+  fi
 done
+for node in /nx_cmd_vel_relay /udp_to_sport_request; do
+  if ! result=$(timeout 6 ros2 param get "$node" enabled) || [[ "$result" != "Boolean value is: False" ]]; then
+    echo "Gate $node is not confirmed closed: $result" >&2
+    failed=1
+  fi
+done
+exit "$failed"
 """
-    subprocess.run(
-        ["bash", "-c", command, "gate-check", DDS], check=True, timeout=25, capture_output=True
-    )
+    subprocess.run(["bash", "-c", command, "gate-check", DDS], check=True, timeout=40)
 
 
 def launch(scene: str) -> None:
