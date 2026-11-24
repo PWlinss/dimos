@@ -45,10 +45,13 @@ MAX_REFERENCE_POINTS = 20000
 def _align_local(source, target, initial, cap_deg, max_distance=0.5, iterations=20):
     if cap_deg is None:
         return align_cloud(source, target, initial, max_distance=max_distance, iterations=iterations)
-    candidate = align_cloud(source, target, initial, max_distance=max_distance, iterations=iterations)
+    candidate = align_cloud(
+        source, target, initial, max_distance=max_distance, iterations=iterations
+    )
     pose = np.asarray(initial, dtype=float).copy()
     yaw = candidate.map_from_odom[2]
-    pose[2] = np.clip(np.arctan2(np.sin(yaw), np.cos(yaw)), -np.deg2rad(cap_deg), np.deg2rad(cap_deg))
+    cap = np.deg2rad(cap_deg)
+    pose[2] = np.clip(np.arctan2(np.sin(yaw), np.cos(yaw)), -cap, cap)
     source, target = np.asarray(source)[:, :2], np.asarray(target)[:, :2]
     tree = cKDTree(target)
     for _ in range(iterations):
@@ -64,7 +67,11 @@ def _align_local(source, target, initial, cap_deg, max_distance=0.5, iterations=
     distances, _ = tree.query(transform(source, pose))
     mask = distances < max_distance
     count = int(mask.sum())
-    return Alignment(pose, count / len(source), float(np.sqrt(np.mean(distances[mask] ** 2))) if count else float("inf"), count)
+    return Alignment(
+        pose, count / len(source),
+        float(np.sqrt(np.mean(distances[mask] ** 2))) if count else float("inf"),
+        count,
+    )
 
 
 def _bounded(points, limit):
@@ -132,7 +139,7 @@ class NXLoopShadowMapper(Module):
 
     @rpc
     def start(self):
-        cap = getattr(self.config, "local_yaw_cap_deg", None)
+        cap = self.config.local_yaw_cap_deg
         if cap is not None:
             if not np.isfinite(cap) or not 0 < cap <= 180:
                 raise ValueError("local_yaw_cap_deg must be finite and in (0, 180]")
@@ -242,7 +249,8 @@ class NXLoopShadowMapper(Module):
             reseeded = False
             if self._recent:
                 match = _align_local(
-                    points, np.concatenate(self._recent), local, getattr(self.config, "local_yaw_cap_deg", None), max_distance=0.5, iterations=20
+                    points, np.concatenate(self._recent), local, self.config.local_yaw_cap_deg,
+                    max_distance=0.5, iterations=20
                 )
                 accepted = self._acceptable(match, local, pose)
                 if not accepted:
@@ -256,7 +264,8 @@ class NXLoopShadowMapper(Module):
                             and np.linalg.norm(pose[:2] - candidate[1][:2]) <= 1.0
                         ):
                             match = _align_local(
-                                points, candidate[2], local, getattr(self.config, "local_yaw_cap_deg", None), max_distance=0.5, iterations=20
+                                points, candidate[2], local, self.config.local_yaw_cap_deg,
+                                max_distance=0.5, iterations=20
                             )
                             accepted = self._acceptable(match, local, pose)
                             reseeded = accepted

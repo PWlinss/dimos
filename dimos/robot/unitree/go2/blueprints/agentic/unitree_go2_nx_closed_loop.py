@@ -253,12 +253,16 @@ unitree_go2_nx_closed_loop = (
             WavefrontFrontierExplorer, WebsocketVisModule, RerunBridgeModule
         ),
         *(
-            [NXLoopShadowMapper.blueprint(
-                reference_path=os.getenv("DIMOS_NX_LOOP_REFERENCE", ""),
-                local_yaw_cap_deg=float(os.environ["DIMOS_NX_LOCAL_YAW_CAP_DEG"])
-                if "DIMOS_NX_LOCAL_YAW_CAP_DEG" in os.environ else None,
-            )]
-            if _shadow_enabled else []
+            [
+                NXLoopShadowMapper.blueprint(
+                    reference_path=os.getenv("DIMOS_NX_LOOP_REFERENCE", ""),
+                    local_yaw_cap_deg=float(os.environ["DIMOS_NX_LOCAL_YAW_CAP_DEG"])
+                    if "DIMOS_NX_LOCAL_YAW_CAP_DEG" in os.environ
+                    else None,
+                )
+            ]
+            if _shadow_enabled
+            else []
         ),
         NXClosedLoopWebModule.blueprint(agent_model=NX_AGENT_MODEL),
         spatial_memory(
