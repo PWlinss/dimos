@@ -988,6 +988,11 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
 
     @skill
     def navigate_to_candidate(self, candidate_id: str) -> str | dict[str, Any]:
+        """Navigate one bounded segment toward a candidate from the active task.
+
+        Args:
+            candidate_id: Opaque ID returned by memory search or frontier search for this active task.
+        """
         return self._navigate_to_candidate(candidate_id)
 
     def _navigate_to_candidate(self, candidate_id: str, *, relative: bool = False) -> str | dict[str, Any]:

@@ -21,6 +21,7 @@ from dimos.agents.agent import Agent
 from dimos.agents.skills.navigation import NavigationSkillContainer
 from dimos.agents.skills.nx_closed_loop import NXClosedLoopNavigationSkillContainer
 from dimos.agents.skills.nx_read_only import NavigationSnapshotSpec, NXReadOnlySkill
+from dimos.core.module import ModuleConfig
 from dimos.core.transport import LCMTransport
 from dimos.mapping.odom_tf_relay import OdomTFRelay
 from dimos.msgs.nav_msgs import OccupancyGrid
@@ -77,6 +78,11 @@ def test_closed_loop_exposes_only_task_tools_and_prompt_describes_feedback() -> 
         "get_navigation_state",
         "tag_location",
     }
+    instances = [object.__new__(cls) for cls in (NXClosedLoopNavigationSkillContainer, NXReadOnlySkill)]
+    for instance in instances:
+        instance.config = ModuleConfig()
+    registered = {skill.func_name for instance in instances for skill in instance.get_skills()}
+    assert registered == skills
     prompt = next(atom for atom in atoms if atom.module is Agent).kwargs["system_prompt"]
     assert all(name in prompt for name in skills)
     assert "observation_id" in prompt and "asynchronous segment result" in prompt
