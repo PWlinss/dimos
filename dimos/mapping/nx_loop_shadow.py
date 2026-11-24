@@ -32,7 +32,6 @@ from dimos.mapping.nx_loop_backend import (
     save_reference,
     transform,
 )
-from dimos.mapping.nx_loop_backend import align_cloud as align_local_cloud
 from dimos.mapping.nx_loop_replay import replay
 from dimos.msgs.geometry_msgs import PoseStamped
 from dimos.msgs.sensor_msgs import PointCloud2
@@ -84,6 +83,9 @@ class NXLoopShadowMapper(Module):
         self._local = np.zeros(3)
         self._global = np.zeros(3)
         self._last_tracking = 0.0
+        self._last_map_time = 0.0
+        self._mismatch_since = None
+        self._candidate = None
 
     def __getstate__(self):
         state = super().__getstate__()
@@ -109,6 +111,8 @@ class NXLoopShadowMapper(Module):
             self._result = self._map_points = self._session_alignment = None
             self._last_time = self._last_tracking = 0.0
             self._recent = []
+            self._last_map_time = 0.0
+            self._mismatch_since = self._candidate = None
             self._local = np.zeros(3)
             self._global = np.zeros(3)
             self._busy = self._stopping = False
@@ -138,10 +142,12 @@ class NXLoopShadowMapper(Module):
         with self._lock:
             pose = self._latest_pose
             if (
-                self._stopping or self._busy or pose is None
+                self._stopping
+                or self._busy
+                or pose is None
                 or abs(scan.ts - pose.ts) > self.config.max_pose_age
                 or scan.ts <= self._last_tracking
-                or scan.ts - self._last_tracking < getattr(self.config, "tracking_interval", 0.25)
+                or scan.ts - self._last_tracking < self.config.tracking_interval
             ):
                 return
             p = np.array([pose.x, pose.y, pose.yaw])
@@ -161,8 +167,13 @@ class NXLoopShadowMapper(Module):
             points = _bounded(points, self.config.max_points).copy()
             alignment = self._session_alignment
             if self._reference is not None and alignment is None:
-                match = align_cloud(points, _bounded(self._reference, self.config.max_points),
-                                    np.zeros(3), max_distance=0.8, iterations=30)
+                match = align_cloud(
+                    points,
+                    _bounded(self._reference, self.config.max_points),
+                    np.zeros(3),
+                    max_distance=0.8,
+                    iterations=30,
+                )
                 if match.inliers < 30 or match.inlier_ratio < 0.55 or match.rmse > 0.15:
                     return
                 alignment = match.map_from_odom
@@ -171,58 +182,109 @@ class NXLoopShadowMapper(Module):
 
             local = self._local
             accepted = True
+            reseeded = False
             if self._recent:
-                # Bounded independent recent scans; never insert rejected matches.
-                target = np.concatenate(self._recent)
-                match = align_local_cloud(points, target, local, max_distance=0.5, iterations=20)
-                innovation = compose(inverse(local), match.map_from_odom)
-                accepted = (match.inliers >= 30 and match.inlier_ratio >= 0.55
-                            and match.rmse <= 0.15 and np.linalg.norm(innovation[:2]) <= 0.3
-                            and abs(innovation[2]) <= 0.2)
+                match = align_cloud(
+                    points, np.concatenate(self._recent), local, max_distance=0.5, iterations=20
+                )
+                accepted = self._acceptable(match, local)
+                if not accepted:
+                    if self._mismatch_since is None:
+                        self._mismatch_since = ts
+                    if ts - self._mismatch_since >= 2.0:
+                        candidate = self._candidate
+                        if (
+                            candidate is not None
+                            and ts - candidate[0] <= 1.0
+                            and np.linalg.norm(pose[:2] - candidate[1][:2]) <= 1.0
+                        ):
+                            match = align_cloud(
+                                points, candidate[2], local, max_distance=0.5, iterations=20
+                            )
+                            accepted = self._acceptable(match, local)
+                            reseeded = accepted
+                        if not accepted:
+                            predicted = np.column_stack((transform(points, local), points[:, 2]))
+                            self._candidate = (ts, pose.copy(), predicted)
                 if accepted:
                     local = match.map_from_odom
             local_points = np.column_stack((transform(points, local), points[:, 2]))
             local_pose = compose(local, pose)
             if accepted:
-                self._recent = [*self._recent[-4:], local_points]
+                if reseeded:
+                    self._recent = [self._candidate[2], local_points]
+                else:
+                    self._recent = [*self._recent[-4:], local_points]
                 self._local = local
+                self._mismatch_since = self._candidate = None
             graph_due = ts - self._last_time >= self.config.interval
             if self._poses:
                 d = local_pose - self._poses[-1]
-                graph_due &= (np.linalg.norm(d[:2]) >= 0.4 or
-                              abs(math.atan2(math.sin(d[2]), math.cos(d[2]))) >= 0.25)
-            if accepted and graph_due and len(self._poses) < self.config.max_keyframes:
+                graph_due &= (
+                    np.linalg.norm(d[:2]) >= 0.4
+                    or abs(math.atan2(math.sin(d[2]), math.cos(d[2]))) >= 0.25
+                )
+            graph_updated = accepted and graph_due and len(self._poses) < self.config.max_keyframes
+            if graph_updated:
                 poses, scans = [*self._poses, local_pose], [*self._scans, local_points]
                 result = replay(poses, scans, max_points=self.config.max_points)
                 self._poses, self._scans = poses, scans
                 self._result = result
                 self._global = result.map_from_odom
                 self._last_time = ts
+                if len(poses) == self.config.max_keyframes:
+                    logger.info("NX shadow graph keyframe limit reached; local tracking continues")
             if self._result is None:
                 return
             corrected = compose(alignment, compose(self._global, local_pose))
-            mapped = np.column_stack((transform(self._result.points, alignment), self._result.points[:, 2]))
-            recent = np.concatenate(self._recent)
-            recent = np.column_stack((transform(recent, compose(alignment, self._global)), recent[:, 2]))
-            output = np.concatenate((mapped, recent))
-            if self._reference is not None:
-                output = np.concatenate((self._reference, output))
-            output = _bounded(output, MAX_REFERENCE_POINTS)
             with self._lock:
                 if self._stopping:
                     return
                 self._session_alignment = alignment
-                self._map_points = output
-            self.shadow_global_map.publish(PointCloud2.from_numpy(output, frame_id="map", timestamp=ts))
-            self.shadow_map_odom.publish(PoseStamped(
-                ts=ts, frame_id="map", position=[corrected[0], corrected[1], z],
-                orientation=[0.0, 0.0, math.sin(corrected[2] / 2), math.cos(corrected[2] / 2)],
-            ))
+            if accepted and (graph_updated or ts - self._last_map_time >= 1.0):
+                mapped = np.column_stack(
+                    (transform(self._result.points, alignment), self._result.points[:, 2])
+                )
+                recent = np.concatenate(self._recent)
+                recent = np.column_stack(
+                    (transform(recent, compose(alignment, self._global)), recent[:, 2])
+                )
+                output = np.concatenate((mapped, recent))
+                if self._reference is not None:
+                    output = np.concatenate((self._reference, output))
+                output = _bounded(output, MAX_REFERENCE_POINTS)
+                with self._lock:
+                    if self._stopping:
+                        return
+                    self._map_points = output
+                    self._last_map_time = ts
+                self.shadow_global_map.publish(
+                    PointCloud2.from_numpy(output, frame_id="map", timestamp=ts)
+                )
+            self.shadow_map_odom.publish(
+                PoseStamped(
+                    ts=ts,
+                    frame_id="map",
+                    position=[corrected[0], corrected[1], z],
+                    orientation=[0.0, 0.0, math.sin(corrected[2] / 2), math.cos(corrected[2] / 2)],
+                )
+            )
         except Exception:
             logger.exception("NX shadow replay failed; no corrected output published")
         finally:
             with self._lock:
                 self._busy = False
+
+    @staticmethod
+    def _acceptable(match, initial):
+        innovation = compose(inverse(initial), match.map_from_odom)
+        return (
+            match.inliers >= 30
+            and match.inlier_ratio >= 0.55
+            and match.rmse <= 0.15
+            and np.linalg.norm(innovation[:2]) <= 0.3
+            and abs(innovation[2]) <= 0.2
+        )
 
     @rpc
     def save_shadow_reference(self, path: str) -> str:

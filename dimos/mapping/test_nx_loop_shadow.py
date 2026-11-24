@@ -30,7 +30,12 @@ def test_relocalization_retries_and_is_fixed(monkeypatch):
     class Module:
         def __init__(self, **kwargs):
             self.config = types.SimpleNamespace(
-                interval=2.0, max_keyframes=40, max_points=500, max_pose_age=0.25, reference_path=""
+                interval=2.0,
+                max_keyframes=40,
+                max_points=500,
+                max_pose_age=0.25,
+                reference_path="",
+                tracking_interval=0.25,
             )
             self._disposables = types.SimpleNamespace(add=lambda value: None)
 
@@ -69,7 +74,9 @@ def test_relocalization_retries_and_is_fixed(monkeypatch):
     stub("dimos.msgs.sensor_msgs", PointCloud2=Cloud)
     stub(
         "dimos.utils.logging_config",
-        setup_logger=lambda: types.SimpleNamespace(exception=lambda *args: None),
+        setup_logger=lambda: types.SimpleNamespace(
+            exception=lambda *args: None, info=lambda *args: None
+        ),
     )
     spec = importlib.util.spec_from_file_location(
         "nx_shadow_test_module", Path(__file__).with_name("nx_loop_shadow.py")
@@ -83,7 +90,11 @@ def test_relocalization_retries_and_is_fixed(monkeypatch):
     mapper._reference = points.copy()
     calls = []
 
+    original_align = module.align_cloud
+
     def align(*args, **kwargs):
+        if kwargs.get("max_distance") != 0.8:
+            return original_align(*args, **kwargs)
         calls.append(1)
         return types.SimpleNamespace(
             inliers=0 if len(calls) == 1 else 100,
@@ -119,6 +130,8 @@ def test_relocalization_retries_and_is_fixed(monkeypatch):
     mapper.start()
     assert not mapper._poses and mapper._result is None and mapper._session_alignment is None
 
+    monkeypatch.setattr(module, "align_cloud", original_align)
+
     # A translating odometry bias is corrected before any revisit, even after
     # the graph has reached its configured cap.
     mapper.config.max_keyframes = 2
@@ -139,3 +152,27 @@ def test_relocalization_retries_and_is_fixed(monkeypatch):
     points = world + [0.26, 0, 0]
     frame(46.0, 6.76)
     assert abs(mapper.shadow_map_odom.items[-1].position[0] - 6.5) < 0.04
+
+    # Loss of overlap uses odometry prediction until two nearby new scans agree.
+    new_world = world + [20, 0, 0]
+    points = new_world + [0.28, 0, 0]
+    frame(48.0, 7.28)
+    frame(50.0, 7.4)
+    assert mapper._candidate is not None
+    points = new_world + [0.30, 0, 0]
+    frame(50.5, 7.5)
+    assert mapper._candidate is None and len(mapper._recent) == 2
+    assert abs(mapper._local[0] + 0.28) < 0.04
+    frame(50.75, 7.6)
+    assert mapper.shadow_global_map.items[-1].ts == 50.5
+    assert mapper.shadow_map_odom.items[-1].ts == 50.75
+
+    # Reference, graph and local corrections are composed once each.
+    mapper._session_alignment = np.array([1.0, -0.3, 0.2])
+    mapper._global = np.array([-0.2, 0.4, -0.1])
+    frame(51.0, 7.7)
+    expected = module.compose(
+        mapper._session_alignment,
+        module.compose(mapper._global, module.compose(mapper._local, [7.7, 0, 0])),
+    )
+    assert np.allclose(mapper.shadow_map_odom.items[-1].position[:2], expected[:2])
