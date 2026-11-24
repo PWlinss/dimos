@@ -390,12 +390,15 @@ class GlobalPlanner(Resource):
             if not current_goal or not current_odom:
                 continue
 
+            final_tolerance = self._global_config.planner_final_orientation_tolerance
+            if final_tolerance is None:
+                final_tolerance = self._rotation_tolerance
             if (
                 current_goal.position.distance(current_odom.position) < self._goal_tolerance
                 and abs(
                     angle_diff(current_goal.orientation.euler[2], current_odom.orientation.euler[2])
                 )
-                < (self._global_config.planner_final_orientation_tolerance or self._rotation_tolerance)
+                < final_tolerance
             ):
                 logger.info("Close enough to goal. Accepting as arrived.")
                 with self._command_lock:
@@ -489,7 +492,10 @@ class GlobalPlanner(Resource):
         yaw_aligned = final_tolerance is None or abs(
             angle_diff(current_goal.orientation.euler[2], current_odom.orientation.euler[2])
         ) < final_tolerance
-        if current_goal.position.distance(current_odom.position) < self._replan_goal_tolerance and yaw_aligned:
+        if (
+            current_goal.position.distance(current_odom.position) < self._replan_goal_tolerance
+            and yaw_aligned
+        ):
             self.cancel_goal(arrived=True)
             return
 
@@ -532,7 +538,10 @@ class GlobalPlanner(Resource):
             return
 
         resampled_path = smooth_resample_path(path, current_goal, 0.1)
-        if self._global_config.planner_final_orientation_tolerance is not None and resampled_path.poses:
+        if (
+            self._global_config.planner_final_orientation_tolerance is not None
+            and resampled_path.poses
+        ):
             resampled_path.poses[-1].orientation = current_goal.orientation
 
         self.path.on_next(resampled_path)

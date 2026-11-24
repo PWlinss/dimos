@@ -386,7 +386,10 @@ class LocalPlanner(Resource):
         robot_yaw = current_odom.orientation.euler[2]
         yaw_error = angle_diff(goal_yaw, robot_yaw)
 
-        if abs(yaw_error) < (self._global_config.planner_final_orientation_tolerance or self._orientation_tolerance):
+        final_tolerance = self._global_config.planner_final_orientation_tolerance
+        if final_tolerance is None:
+            final_tolerance = self._orientation_tolerance
+        if abs(yaw_error) < final_tolerance:
             logger.info("Final rotation complete, goal reached")
             with self._lock:
                 self._change_state("arrived")
