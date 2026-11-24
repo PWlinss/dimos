@@ -21,13 +21,41 @@ Enable linger for the NX user, then `systemctl --user daemon-reload` and `system
 
 Add `127.0.0.1:17780` to both the existing ECS sshd `PermitListen` policy and the NX key's `authorized_keys` restrictions, preserving the existing 17779 permission. Use a separate enabled NX user service for the management tunnel. Reuse the console tunnel's SSH config with `-R 127.0.0.1:17780:127.0.0.1:7780` and `Restart=always`. Verify both loopback forwards.
 
-In the existing TLS server block, retain its Basic Auth directives and add these locations; if auth is currently configured only inside another location, explicitly apply the same `auth_basic` and `auth_basic_user_file` here:
+Copy the page asset from the checkout to ECS:
+
+```sh
+sudo install -D -m 0644 scripts/nx_web_manager.html /var/www/dimos-nx-manager/index.html
+```
+
+In the existing authenticated TLS server block, retain its Basic Auth directives. If authentication is configured only inside another location, apply the same `auth_basic` and `auth_basic_user_file` to each location below, including the named location. Serve both page URLs locally and proxy only the API through the existing loopback tunnel:
 
 ```nginx
-location ~ ^/manage(/|$) {
+location = /manage {
+    root /var/www/dimos-nx-manager;
+    try_files /index.html =404;
+    add_header Cache-Control "no-store" always;
+    add_header X-Frame-Options "DENY" always;
+}
+location = /manage/ {
+    root /var/www/dimos-nx-manager;
+    try_files /index.html =404;
+    add_header Cache-Control "no-store" always;
+    add_header X-Frame-Options "DENY" always;
+}
+location ~ ^/manage/(status|start|stop)$ {
     proxy_pass http://127.0.0.1:17780;
     proxy_set_header Host $http_host;
     proxy_set_header Authorization "";
+    proxy_connect_timeout 3s;
+    proxy_read_timeout 20s;
+    proxy_intercept_errors on;
+    error_page 502 504 = @nx_manager_unavailable;
+}
+location @nx_manager_unavailable {
+    default_type application/json;
+    add_header Cache-Control "no-store" always;
+    add_header X-Frame-Options "DENY" always;
+    return 503 '{"error":"NX unavailable"}';
 }
 ```
 
