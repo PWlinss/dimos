@@ -160,6 +160,8 @@ export interface MemorySnapshot {
 export interface NavigationSnapshot {
   task_id: string | null;
   goal: string | null;
+  patrol_places?: string[];
+  patrol_reports?: string[];
   phase: string;
   active: boolean;
   source: string | null;

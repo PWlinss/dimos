@@ -78,8 +78,46 @@ function formatDuration(seconds: number | null): string {
   return `${minutes} 分 ${Math.floor(seconds % 60)} 秒`;
 }
 
-function navigationValue(value: unknown): string {
-  return value == null ? "--" : typeof value === "string" ? value : JSON.stringify(value);
+function navigationSummary(task: NavigationSnapshot | null, connected: boolean) {
+  if (!connected) return { status: "未连接", tone: "neutral", goal: "--", detail: "等待连接" };
+  if (!task) return { status: "等待状态", tone: "neutral", goal: "--", detail: "等待任务状态" };
+  if (!task.task_id) return { status: "空闲", tone: "neutral", goal: "--", detail: "暂无导航任务" };
+  const tone = task.phase === "completed" ? "completed" : task.phase === "failed" ? "failed"
+    : task.phase === "cancelled" ? "cancelled" : task.active ? "active" : "neutral";
+  const status = { completed: "已完成", failed: "失败", cancelled: "已取消", active: "执行中", neutral: "已结束" }[tone];
+  const completed = Array.isArray(task.patrol_reports) ? task.patrol_reports.length : null;
+  const patrol = Array.isArray(task.patrol_places) && task.patrol_places.length > 0;
+  const result = task.last_result && typeof task.last_result === "object" ? task.last_result as Record<string, unknown> : {};
+  const reasonLabel = (value: unknown): string | null => {
+    if (typeof value !== "string") return null;
+    const reasons: [RegExp, string][] = [
+      [/fresh.*odometry|odometry.*(unavailable|expired)/i, "定位数据不可用或已过期"],
+      [/no fresh.*camera image|fresh.*camera image is required/i, "无法获取最新相机画面"],
+      [/模型调用失败|结果格式无效/, "巡检模型调用失败或结果格式无效"],
+      [/task deadline expired/i, "任务超时"], [/exploration budget exhausted/i, "探索次数已用尽"],
+      [/step budget exhausted/i, "导航步数已用尽"], [/odometry frame mismatch/i, "里程计坐标系不匹配"],
+      [/non-finite odometry/i, "里程计数据无效"], [/navigation interface rejected segment/i, "导航路线被拒绝"],
+      [/navigation interface error/i, "导航接口出错"], [/replaced by new task/i, "已被新任务替换"],
+      [/user cancelled|^cancelled$|^stopped$/i, "任务已取消"],
+    ];
+    return reasons.find(([pattern]) => pattern.test(value))?.[1] ?? null;
+  };
+  const plainReason = (value: unknown): string | null => {
+    if (typeof value !== "string" || !/[\u4e00-\u9fff]/.test(value)) return null;
+    if (/[\r\n{}\[\]<>]/.test(value) || /(?:报告|巡检结果|task[_ -]?id|segment[_ -]?id|candidate[_ -]?id|observation[_ -]?id|https?:\/\/|[a-f0-9]{16,})/i.test(value)) return null;
+    return value.trim() || null;
+  };
+  const reason = reasonLabel(result.terminal_reason) || reasonLabel(result.reason) || reasonLabel(task.recovery_reason)
+    || plainReason(result.reason) || plainReason(task.recovery_reason);
+  let detail = tone === "failed" || tone === "cancelled" ? reason || (tone === "failed" ? "任务未完成" : "任务已取消")
+    : tone === "completed" ? "导航完成" : tone === "active" ? "正在导航" : "任务已结束";
+  if (patrol && completed !== null) {
+    const count = tone === "completed" && completed > 0 ? `${completed}/${completed} 站` : `已完成 ${completed} 站`;
+    detail = tone === "failed" || tone === "cancelled" ? `${count} · ${detail}` : count;
+  } else if (!patrol && tone === "active" && Number.isFinite(task.steps) && Number.isFinite(task.max_steps) && task.max_steps > 0) {
+    detail = `导航进度 ${task.steps}/${task.max_steps}`;
+  }
+  return { status, tone, goal: task.goal || "--", detail };
 }
 
 function gateLabel(value: boolean | null): string {
@@ -407,6 +445,7 @@ export default function App(): React.ReactElement {
       : state.agentAvailable !== true ? "不可用"
         : state.agentIdle === false ? "运行中"
           : state.agentIdle === true ? "空闲" : "未知";
+  const navigationInfo = navigationSummary(navigation, state.socketConnected);
   const responseDuration = state.agentIdle === true
     ? latestResponseDuration(state.agentMessages) ?? state.agentResponseDurationSeconds
     : state.agentResponseDurationSeconds;
@@ -455,17 +494,11 @@ export default function App(): React.ReactElement {
               </section>
               <section className="control-section navigation-task" aria-label="导航任务状态">
                 <h2>导航任务</h2>
-                {!navigation ? <span>未连接</span> : !navigation.task_id ? <span>无活动任务</span> : <div aria-live="polite">
-                  <div>阶段：{navigation.phase} {navigation.active ? "（进行中）" : "（已结束）"}</div>
-                  <div>目标：{navigation.goal || "--"}</div>
-                  <div>任务：{navigation.task_id}</div>
-                  <div>来源：{navigation.source || "--"} · 候选：{navigation.candidate_id || "--"}</div>
-                  <div>执行段：{navigation.segment_id ?? "--"} · 步数：{navigation.steps}/{navigation.max_steps}</div>
-                  <div>观察：{navigation.observation_id || "--"}</div>
-                  <div>结果：{navigationValue(navigation.last_result)}</div>
-                  <div>恢复原因：{navigation.recovery_reason || "--"}</div>
-                  <div>完成核验：{navigationValue(navigation.verification)}</div>
-                </div>}
+                <div className="navigation-summary" aria-live="polite">
+                  <div><span className={`navigation-status is-${navigationInfo.tone}`}>{navigationInfo.status}</span></div>
+                  <div title={navigationInfo.goal}>目标：{navigationInfo.goal}</div>
+                  <div title={navigationInfo.detail}>{navigationInfo.detail}</div>
+                </div>
               </section>
               <section className="control-section">
                 <h2>Navigation</h2>

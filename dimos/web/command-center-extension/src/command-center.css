@@ -130,4 +130,12 @@
   .agent-card { flex-basis: 300px; }
 }
 
-.navigation-task div { overflow-wrap: anywhere; }
+.navigation-task { box-sizing: border-box; height: 144px; min-height: 144px; overflow: hidden; }
+.navigation-summary { min-width: 0; }
+.navigation-summary > div { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.navigation-status { display: inline-block; padding: 2px 8px; border-radius: 4px; font-weight: 700; color: #515b65; background: #eef0f2; }
+.navigation-status.is-completed { color: #285c43; background: #e3f0e8; }
+.navigation-status.is-failed { color: #803a3a; background: #f5e6e6; }
+.navigation-status.is-active { color: #345d80; background: #e5eef6; }
+.navigation-status.is-cancelled { color: #555d64; background: #e9ebed; }
