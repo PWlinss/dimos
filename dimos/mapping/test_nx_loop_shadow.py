@@ -108,8 +108,8 @@ def test_relocalization_retries_and_is_fixed(monkeypatch):
 
     monkeypatch.setattr(module, "align_cloud", align)
 
-    def frame(ts, x):
-        mapper._on_odom(types.SimpleNamespace(x=x, y=0.0, z=0.0, yaw=0.0, ts=ts))
+    def frame(ts, x, yaw=0.0):
+        mapper._on_odom(types.SimpleNamespace(x=x, y=0.0, z=0.0, yaw=yaw, ts=ts))
         tensor = types.SimpleNamespace(cpu=lambda: types.SimpleNamespace(numpy=lambda: points))
         mapper._on_lidar(
             types.SimpleNamespace(
@@ -121,10 +121,14 @@ def test_relocalization_retries_and_is_fixed(monkeypatch):
         mapper._worker.join(timeout=10)
         assert not mapper._worker.is_alive()
 
+    logs = []
+    monkeypatch.setattr(module.logger, "info", lambda *args: logs.append(args))
     frame(10.0, 0.0)
     assert not mapper._poses and not mapper.shadow_global_map.items
     frame(12.0, 0.0)
     assert len(mapper._poses) == 1 and len(mapper.shadow_global_map.items) == 1
+    assert any(row[1] == "initialized" and row[6] == [1.0, 0.0, 0.0]
+               and row[7] == 100 for row in logs)
     frame(14.0, 1.0)
     assert len(calls) == 2 and len(mapper._poses) == 2
     assert np.allclose(mapper.shadow_map_odom.items[-1].position, [2.0, 0.0, 0.0])
@@ -132,6 +136,7 @@ def test_relocalization_retries_and_is_fixed(monkeypatch):
     mapper.odom = mapper.lidar = types.SimpleNamespace(subscribe=lambda callback: lambda: None)
     mapper.start()
     assert not mapper._poses and mapper._result is None and mapper._session_alignment is None
+    assert mapper._tracked_pose is None
 
     monkeypatch.setattr(module, "align_cloud", original_align)
 
@@ -237,3 +242,15 @@ def test_relocalization_retries_and_is_fixed(monkeypatch):
     assert len(calls) == 1
     frame(60.75, anchor[0] + 0.0121)
     assert len(calls) == 1
+
+    mapper._mismatch_since = 60.7
+    mapper._candidate = (60.7, anchor, points)
+    frame(66.0, anchor[0] + 0.0121)
+    assert mapper._mismatch_since is None and mapper._candidate is None
+    held_log = logs[-1]
+    assert held_log[1] == "held" and held_log[7:] == (None, None, None)
+    frame(66.25, anchor[0] + 0.0121, 0.03)
+    assert len(calls) == 2
+    mapper._tracked_pose[2] = np.pi - 0.005
+    frame(66.5, anchor[0] + 0.0121, -np.pi + 0.005)
+    assert len(calls) == 2

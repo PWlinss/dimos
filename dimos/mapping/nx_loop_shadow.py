@@ -168,19 +168,15 @@ class NXLoopShadowMapper(Module):
             held = False
             if self._tracked_pose is not None and self._result is not None:
                 delta = pose - self._tracked_pose
-                held = (np.linalg.norm(delta[:2]) < self.config.stationary_translation
-                        and abs(math.atan2(math.sin(delta[2]), math.cos(delta[2])))
-                        < self.config.stationary_yaw)
+                held = (
+                    np.linalg.norm(delta[:2]) < self.config.stationary_translation
+                    and abs(math.atan2(math.sin(delta[2]), math.cos(delta[2])))
+                    < self.config.stationary_yaw
+                )
             if held:
-                corrected = compose(self._session_alignment, compose(self._global, compose(self._local, pose)))
-                self._diagnostic(ts, pose, "held", None)
-                with self._lock:
-                    if self._stopping:
-                        return
-                self.shadow_map_odom.publish(PoseStamped(
-                    ts=ts, frame_id="map", position=[corrected[0], corrected[1], z],
-                    orientation=[0.0, 0.0, math.sin(corrected[2] / 2), math.cos(corrected[2] / 2)],
-                ))
+                self._mismatch_since = self._candidate = None
+                self._diagnostic(ts, pose, "held", None, self._session_alignment)
+                self._publish_pose(pose, ts, z, self._session_alignment)
                 return
             points = scan.pointcloud_tensor.point["positions"].cpu().numpy()
             points = points[np.isfinite(points).all(axis=1)]
@@ -188,6 +184,7 @@ class NXLoopShadowMapper(Module):
                 return
             points = _bounded(points, self.config.max_points).copy()
             alignment = self._session_alignment
+            reference_match = None
             if self._reference is not None and alignment is None:
                 match = align_cloud(
                     points,
@@ -196,8 +193,9 @@ class NXLoopShadowMapper(Module):
                     max_distance=0.8,
                     iterations=30,
                 )
+                reference_match = match
                 if match.inliers < 30 or match.inlier_ratio < 0.55 or match.rmse > 0.15:
-                    self._diagnostic(ts, pose, "relocalization_rejected", match)
+                    self._diagnostic(ts, pose, "relocalization_rejected", match, None)
                     return
                 alignment = match.map_from_odom
             if alignment is None:
@@ -266,10 +264,13 @@ class NXLoopShadowMapper(Module):
                         logger.info(
                             "NX shadow graph keyframe limit reached; local tracking continues"
                         )
-            self._diagnostic(ts, pose, "accepted" if accepted else "rejected", match)
+            status = "initialized" if reference_match is not None else (
+                "accepted" if accepted else "rejected"
+            )
+            self._diagnostic(ts, pose, status, reference_match or match, alignment,
+                             force=reference_match is not None)
             if self._result is None:
                 return
-            corrected = compose(alignment, compose(self._global, local_pose))
             with self._lock:
                 if self._stopping:
                     return
@@ -294,28 +295,40 @@ class NXLoopShadowMapper(Module):
                 self.shadow_global_map.publish(
                     PointCloud2.from_numpy(output, frame_id="map", timestamp=ts)
                 )
-            self.shadow_map_odom.publish(
-                PoseStamped(
-                    ts=ts,
-                    frame_id="map",
-                    position=[corrected[0], corrected[1], z],
-                    orientation=[0.0, 0.0, math.sin(corrected[2] / 2), math.cos(corrected[2] / 2)],
-                )
-            )
+            self._publish_pose(pose, ts, z, alignment)
         except Exception:
             logger.exception("NX shadow replay failed; no corrected output published")
         finally:
             with self._lock:
                 self._busy = False
 
-    def _diagnostic(self, ts, pose, status, match):
-        if ts - self._last_diagnostic < 5.0:
+    def _publish_pose(self, pose, ts, z, alignment):
+        corrected = compose(alignment, compose(self._global, compose(self._local, pose)))
+        with self._lock:
+            if self._stopping:
+                return
+        self.shadow_map_odom.publish(
+            PoseStamped(
+                ts=ts,
+                frame_id="map",
+                position=[corrected[0], corrected[1], z],
+                orientation=[0.0, 0.0, math.sin(corrected[2] / 2), math.cos(corrected[2] / 2)],
+            )
+        )
+
+    def _diagnostic(self, ts, pose, status, match, alignment, force=False):
+        if not force and ts - self._last_diagnostic < 5.0:
             return
         self._last_diagnostic = ts
         logger.info(
-            "NX shadow tracking status=%s ts=%.3f raw=%s local=%s graph=%s alignment=%s inliers=%s ratio=%s rmse=%s",
-            status, ts, pose.tolist(), self._local.tolist(), self._global.tolist(),
-            None if self._session_alignment is None else self._session_alignment.tolist(),
+            "NX shadow tracking status=%s ts=%.3f raw=%s local=%s graph=%s "
+            "alignment=%s inliers=%s ratio=%s rmse=%s",
+            status,
+            ts,
+            pose.tolist(),
+            self._local.tolist(),
+            self._global.tolist(),
+            None if alignment is None else alignment.tolist(),
             None if match is None else match.inliers,
             None if match is None else match.inlier_ratio,
             None if match is None else match.rmse,
