@@ -37,6 +37,8 @@ def test_relocalization_retries_and_is_fixed(monkeypatch):
                 max_pose_age=0.25,
                 reference_path="",
                 tracking_interval=0.25,
+                stationary_translation=0.01,
+                stationary_yaw=0.02,
             )
             self._disposables = types.SimpleNamespace(add=lambda value: None)
 
@@ -210,3 +212,28 @@ def test_relocalization_retries_and_is_fixed(monkeypatch):
     assert len(attempts) == 1 and len(mapper.shadow_map_odom.items) == old_pose_count + 2
     frame(56.0, 8.2)
     assert len(attempts) == 2
+
+    # Sub-threshold jitter must not run ICP or mutate the map; displacement
+    # accumulates against the last accepted pose and eventually resumes tracking.
+    monkeypatch.setattr(module, "replay", lambda *args, **kwargs: old_result)
+    calls = []
+    def drifting_match(*args, **kwargs):
+        calls.append(1)
+        return types.SimpleNamespace(inliers=100, inlier_ratio=1.0, rmse=0.01,
+                                     map_from_odom=mapper._local + [0.005, 0, 0.01])
+    monkeypatch.setattr(module, "align_cloud", drifting_match)
+    anchor = mapper._tracked_pose.copy()
+    local = mapper._local.copy()
+    recent = [p.copy() for p in mapper._recent]
+    map_count = len(mapper.shadow_global_map.items)
+    for i in range(1, 17):
+        frame(56.0 + i * 0.25, anchor[0] + 0.0001 * (i % 2))
+    assert not calls and np.array_equal(mapper._local, local)
+    assert all(np.array_equal(a, b) for a, b in zip(recent, mapper._recent, strict=True))
+    assert len(mapper.shadow_global_map.items) == map_count
+    frame(60.25, anchor[0] + 0.006)
+    assert not calls
+    frame(60.5, anchor[0] + 0.012)
+    assert len(calls) == 1
+    frame(60.75, anchor[0] + 0.0121)
+    assert len(calls) == 1

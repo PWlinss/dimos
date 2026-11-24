@@ -54,6 +54,8 @@ class Config(ModuleConfig):
     max_points: int = 500
     max_pose_age: float = 0.25
     tracking_interval: float = 0.25
+    stationary_translation: float = 0.01
+    stationary_yaw: float = 0.02
 
 
 class NXLoopShadowMapper(Module):
@@ -85,6 +87,8 @@ class NXLoopShadowMapper(Module):
         self._last_map_time = 0.0
         self._mismatch_since = None
         self._candidate = None
+        self._tracked_pose = None
+        self._last_diagnostic = 0.0
 
     def __getstate__(self):
         state = super().__getstate__()
@@ -112,6 +116,8 @@ class NXLoopShadowMapper(Module):
             self._recent = []
             self._last_map_time = 0.0
             self._mismatch_since = self._candidate = None
+            self._tracked_pose = None
+            self._last_diagnostic = 0.0
             self._local = np.zeros(3)
             self._global = np.zeros(3)
             self._busy = self._stopping = False
@@ -159,6 +165,23 @@ class NXLoopShadowMapper(Module):
 
     def _process(self, pose, scan, ts, z):
         try:
+            held = False
+            if self._tracked_pose is not None and self._result is not None:
+                delta = pose - self._tracked_pose
+                held = (np.linalg.norm(delta[:2]) < self.config.stationary_translation
+                        and abs(math.atan2(math.sin(delta[2]), math.cos(delta[2])))
+                        < self.config.stationary_yaw)
+            if held:
+                corrected = compose(self._session_alignment, compose(self._global, compose(self._local, pose)))
+                self._diagnostic(ts, pose, "held", None)
+                with self._lock:
+                    if self._stopping:
+                        return
+                self.shadow_map_odom.publish(PoseStamped(
+                    ts=ts, frame_id="map", position=[corrected[0], corrected[1], z],
+                    orientation=[0.0, 0.0, math.sin(corrected[2] / 2), math.cos(corrected[2] / 2)],
+                ))
+                return
             points = scan.pointcloud_tensor.point["positions"].cpu().numpy()
             points = points[np.isfinite(points).all(axis=1)]
             if len(points) < 30:
@@ -174,6 +197,7 @@ class NXLoopShadowMapper(Module):
                     iterations=30,
                 )
                 if match.inliers < 30 or match.inlier_ratio < 0.55 or match.rmse > 0.15:
+                    self._diagnostic(ts, pose, "relocalization_rejected", match)
                     return
                 alignment = match.map_from_odom
             if alignment is None:
@@ -181,6 +205,7 @@ class NXLoopShadowMapper(Module):
 
             local = self._local
             accepted = True
+            match = None
             reseeded = False
             if self._recent:
                 match = align_cloud(
@@ -215,6 +240,7 @@ class NXLoopShadowMapper(Module):
                 else:
                     self._recent = [*self._recent[-4:], local_points]
                 self._local = local
+                self._tracked_pose = pose.copy()
                 self._mismatch_since = self._candidate = None
             graph_due = ts - self._last_time >= self.config.interval
             if self._poses:
@@ -240,6 +266,7 @@ class NXLoopShadowMapper(Module):
                         logger.info(
                             "NX shadow graph keyframe limit reached; local tracking continues"
                         )
+            self._diagnostic(ts, pose, "accepted" if accepted else "rejected", match)
             if self._result is None:
                 return
             corrected = compose(alignment, compose(self._global, local_pose))
@@ -280,6 +307,19 @@ class NXLoopShadowMapper(Module):
         finally:
             with self._lock:
                 self._busy = False
+
+    def _diagnostic(self, ts, pose, status, match):
+        if ts - self._last_diagnostic < 5.0:
+            return
+        self._last_diagnostic = ts
+        logger.info(
+            "NX shadow tracking status=%s ts=%.3f raw=%s local=%s graph=%s alignment=%s inliers=%s ratio=%s rmse=%s",
+            status, ts, pose.tolist(), self._local.tolist(), self._global.tolist(),
+            None if self._session_alignment is None else self._session_alignment.tolist(),
+            None if match is None else match.inliers,
+            None if match is None else match.inlier_ratio,
+            None if match is None else match.rmse,
+        )
 
     @staticmethod
     def _acceptable(match, initial, pose):
