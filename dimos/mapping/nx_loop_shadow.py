@@ -19,12 +19,14 @@ import math
 import threading
 
 import numpy as np
+from scipy.spatial import cKDTree
 from reactivex.disposable import Disposable
 
 from dimos.core.core import rpc
 from dimos.core.module import Module, ModuleConfig
 from dimos.core.stream import In, Out
 from dimos.mapping.nx_loop_backend import (
+    Alignment,
     align_cloud,
     compose,
     load_reference,
@@ -38,6 +40,31 @@ from dimos.utils.logging_config import setup_logger
 
 logger = setup_logger()
 MAX_REFERENCE_POINTS = 20000
+
+
+def _align_local(source, target, initial, cap_deg, max_distance=0.5, iterations=20):
+    if cap_deg is None:
+        return align_cloud(source, target, initial, max_distance=max_distance, iterations=iterations)
+    candidate = align_cloud(source, target, initial, max_distance=max_distance, iterations=iterations)
+    pose = np.asarray(initial, dtype=float).copy()
+    yaw = candidate.map_from_odom[2]
+    pose[2] = np.clip(np.arctan2(np.sin(yaw), np.cos(yaw)), -np.deg2rad(cap_deg), np.deg2rad(cap_deg))
+    source, target = np.asarray(source)[:, :2], np.asarray(target)[:, :2]
+    tree = cKDTree(target)
+    for _ in range(iterations):
+        moved = transform(source, pose)
+        distances, indices = tree.query(moved)
+        mask = distances < max_distance
+        if mask.sum() < 3:
+            break
+        delta = (target[indices[mask]] - moved[mask]).mean(axis=0)
+        pose[:2] += delta
+        if np.linalg.norm(delta) < 1e-6:
+            break
+    distances, _ = tree.query(transform(source, pose))
+    mask = distances < max_distance
+    count = int(mask.sum())
+    return Alignment(pose, count / len(source), float(np.sqrt(np.mean(distances[mask] ** 2))) if count else float("inf"), count)
 
 
 def _bounded(points, limit):
@@ -56,6 +83,7 @@ class Config(ModuleConfig):
     tracking_interval: float = 0.25
     stationary_translation: float = 0.01
     stationary_yaw: float = 0.02
+    local_yaw_cap_deg: float | None = None
 
 
 class NXLoopShadowMapper(Module):
@@ -104,6 +132,11 @@ class NXLoopShadowMapper(Module):
 
     @rpc
     def start(self):
+        cap = getattr(self.config, "local_yaw_cap_deg", None)
+        if cap is not None:
+            if not np.isfinite(cap) or not 0 < cap <= 180:
+                raise ValueError("local_yaw_cap_deg must be finite and in (0, 180]")
+            logger.info("NX shadow local yaw cap: %s degrees", cap)
         reference = (
             _bounded(load_reference(self.config.reference_path), MAX_REFERENCE_POINTS)
             if self.config.reference_path
@@ -208,8 +241,8 @@ class NXLoopShadowMapper(Module):
             match = None
             reseeded = False
             if self._recent:
-                match = align_cloud(
-                    points, np.concatenate(self._recent), local, max_distance=0.5, iterations=20
+                match = _align_local(
+                    points, np.concatenate(self._recent), local, getattr(self.config, "local_yaw_cap_deg", None), max_distance=0.5, iterations=20
                 )
                 accepted = self._acceptable(match, local, pose)
                 if not accepted:
@@ -222,8 +255,8 @@ class NXLoopShadowMapper(Module):
                             and ts - candidate[0] <= 1.0
                             and np.linalg.norm(pose[:2] - candidate[1][:2]) <= 1.0
                         ):
-                            match = align_cloud(
-                                points, candidate[2], local, max_distance=0.5, iterations=20
+                            match = _align_local(
+                                points, candidate[2], local, getattr(self.config, "local_yaw_cap_deg", None), max_distance=0.5, iterations=20
                             )
                             accepted = self._acceptable(match, local, pose)
                             reseeded = accepted
