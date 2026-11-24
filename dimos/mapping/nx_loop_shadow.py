@@ -238,6 +238,7 @@ class NXLoopShadowMapper(Module):
                 self._mismatch_since = self._candidate = None
                 self._diagnostic(ts, pose, "held", None, self._session_alignment)
                 self._publish_pose(pose, ts, z, self._session_alignment)
+                self._refresh_navigation_map(scan)
                 self._publish_navigation_scan(scan)
                 return
             points = scan.pointcloud_tensor.point["positions"].cpu().numpy()
@@ -367,18 +368,21 @@ class NXLoopShadowMapper(Module):
                 if self._reference is not None:
                     output = np.concatenate((self._reference, output))
                 output = _bounded(output, MAX_REFERENCE_POINTS)
+                correction = compose(alignment, compose(self._global, self._local)).copy()
+                map_output = self._navigation_map_overlay(output, scan, correction) if (
+                    self.config.publish_navigation
+                ) else output
                 with self._lock:
                     if self._stopping:
                         return
                     self._map_points = output
                     self._last_map_time = ts
                     self.shadow_global_map.publish(
-                        PointCloud2.from_numpy(output, frame_id="map", timestamp=ts)
+                        PointCloud2.from_numpy(map_output, frame_id="map", timestamp=ts)
                     )
                     if self.config.publish_navigation:
-                        self._navigation_correction = compose(
-                            alignment, compose(self._global, self._local)
-                        ).copy()
+                        self._navigation_correction = correction
+            self._refresh_navigation_map(scan)
             self._publish_pose(pose, ts, z, alignment)
             self._publish_navigation_scan(scan)
         except Exception:
@@ -386,6 +390,37 @@ class NXLoopShadowMapper(Module):
         finally:
             with self._lock:
                 self._busy = False
+
+    @staticmethod
+    def _navigation_map_overlay(base, scan, correction):
+        points = scan.pointcloud_tensor.point["positions"].cpu().numpy()
+        points = points[np.isfinite(points).all(axis=1)]
+        if len(points) < 30:
+            return base
+        points = _bounded(points, 3000)
+        current = np.column_stack((transform(points, correction), points[:, 2]))
+        return np.concatenate((base, current))
+
+    def _refresh_navigation_map(self, scan):
+        if not self.config.publish_navigation:
+            return
+        with self._lock:
+            if (self._stopping or self._navigation_correction is None or self._map_points is None
+                    or scan.ts - self._last_map_time < 1.0):
+                return
+            correction = self._navigation_correction
+            base = self._map_points
+        points = scan.pointcloud_tensor.point["positions"].cpu().numpy()
+        if np.isfinite(points).all(axis=1).sum() < 30:
+            return
+        output = self._navigation_map_overlay(base, scan, correction)
+        with self._lock:
+            if self._stopping:
+                return
+            self.shadow_global_map.publish(
+                PointCloud2.from_numpy(output, frame_id="map", timestamp=scan.ts)
+            )
+            self._last_map_time = scan.ts
 
     def _publish_navigation_scan(self, scan):
         if not self.config.publish_navigation:

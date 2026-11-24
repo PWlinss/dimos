@@ -337,3 +337,24 @@ def test_relocalization_retries_and_is_fixed(monkeypatch):
     raw.x = float("nan")
     fresh._on_odom(raw)
     assert len(fresh.navigation_odom.items) == 1
+
+    # Held scans refresh the map without changing its accumulated anchor or correction.
+    before_map = fresh._map_points.copy()
+    before_correction = fresh._navigation_correction.copy()
+    before_count = len(fresh.shadow_global_map.items)
+    scan.ts = 102.0
+    fresh._process(np.array([1., 2., 0.4]), scan, scan.ts, 3.)
+    assert len(fresh.shadow_global_map.items) == before_count + 1
+    assert fresh.shadow_global_map.items[-1].ts == 102.0
+    assert len(fresh.shadow_global_map.items[-1].points) == len(before_map) + len(points)
+    np.testing.assert_array_equal(fresh._map_points, before_map)
+    np.testing.assert_array_equal(fresh._navigation_correction, before_correction)
+    scan.ts = 103.1
+    scan.pointcloud_tensor.point["positions"] = types.SimpleNamespace(
+        cpu=lambda: types.SimpleNamespace(numpy=lambda: np.full((100, 3), np.nan)))
+    fresh._refresh_navigation_map(scan)
+    assert len(fresh.shadow_global_map.items) == before_count + 1
+    fresh._navigation_correction = None
+    scan.pointcloud_tensor.point["positions"] = tensor
+    fresh._refresh_navigation_map(scan)
+    assert len(fresh.shadow_global_map.items) == before_count + 1
