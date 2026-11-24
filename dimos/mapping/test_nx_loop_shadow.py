@@ -118,3 +118,24 @@ def test_relocalization_retries_and_is_fixed(monkeypatch):
     mapper.odom = mapper.lidar = types.SimpleNamespace(subscribe=lambda callback: lambda: None)
     mapper.start()
     assert not mapper._poses and mapper._result is None and mapper._session_alignment is None
+
+    # A translating odometry bias is corrected before any revisit, even after
+    # the graph has reached its configured cap.
+    mapper.config.max_keyframes = 2
+    world = np.random.default_rng(27).uniform(-3, 3, (300, 3))
+    world[:, 2] = 0
+    for i in range(12):
+        points = world + [0.02 * i, 0, 0]
+        frame(20.0 + 2 * i, i * 0.5 + i * 0.02)
+    assert len(mapper._poses) == 2
+    measured = mapper.shadow_map_odom.items[-1].position[0]
+    assert abs(measured - 5.5) < 0.04
+    previous = mapper._local.copy()
+    recent = [p.copy() for p in mapper._recent]
+    points = world + [20, 0, 0]
+    frame(44.0, 6.24)
+    assert np.allclose(mapper._local, previous)
+    assert all(np.array_equal(a, b) for a, b in zip(recent, mapper._recent, strict=True))
+    points = world + [0.26, 0, 0]
+    frame(46.0, 6.76)
+    assert abs(mapper.shadow_map_odom.items[-1].position[0] - 6.5) < 0.04
