@@ -1,0 +1,35 @@
+"""Fresh input gate tests; all commands stay in process."""
+from threading import RLock
+from types import SimpleNamespace
+
+from dimos.core.global_config import GlobalConfig
+from dimos.msgs.geometry_msgs import Twist
+from dimos.navigation.replanning_a_star.module import ReplanningAStarPlanner
+
+
+def test_output_gate_uses_fresh_matching_inputs(monkeypatch):
+    monkeypatch.setattr("dimos.navigation.replanning_a_star.module.time.monotonic", lambda: 10.0)
+    output = []
+    module = object.__new__(ReplanningAStarPlanner)
+    module._global_config = GlobalConfig(planner_require_fresh_inputs=True)
+    module._planner = SimpleNamespace(
+        _lock=RLock(), _current_odom=SimpleNamespace(frame_id="map"),
+        _navigation_map=SimpleNamespace(binary_costmap=SimpleNamespace(frame_id="map")),
+        _odom_received=10.0, _map_received=10.0,
+    )
+    module.cmd_vel = SimpleNamespace(publish=output.append)
+    cmd = Twist(linear=(0.4, 0, 0))
+    module._publish_cmd_vel(cmd)
+    assert output[-1] is cmd
+    for field, value in (("_odom_received", 9.0), ("_map_received", 6.0)):
+        old = getattr(module._planner, field)
+        setattr(module._planner, field, value)
+        module._publish_cmd_vel(cmd)
+        assert output[-1].linear.x == 0 and output[-1].angular.z == 0
+        setattr(module._planner, field, old)
+    module._planner._current_odom.frame_id = "odom"
+    module._publish_cmd_vel(cmd)
+    assert output[-1].linear.x == 0
+    module._global_config.planner_require_fresh_inputs = False
+    module._publish_cmd_vel(cmd)
+    assert output[-1] is cmd

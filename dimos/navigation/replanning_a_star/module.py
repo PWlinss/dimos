@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import os
+import time
 
 from dimos_lcm.std_msgs import Bool, String
 from reactivex.disposable import Disposable
@@ -71,7 +72,7 @@ class ReplanningAStarPlanner(Module, NavigationInterface):
 
         self._disposables.add(self._planner.path.subscribe(self.path.publish))
 
-        self._disposables.add(self._planner.cmd_vel.subscribe(self.cmd_vel.publish))
+        self._disposables.add(self._planner.cmd_vel.subscribe(self._publish_cmd_vel))
 
         self._disposables.add(self._planner.goal_reached.subscribe(self.goal_reached.publish))
 
@@ -81,6 +82,27 @@ class ReplanningAStarPlanner(Module, NavigationInterface):
             )
 
         self._planner.start()
+
+    def _publish_cmd_vel(self, cmd: Twist) -> None:
+        if not self._global_config.planner_require_fresh_inputs:
+            self.cmd_vel.publish(cmd)
+            return
+        with self._planner._lock:
+            now = time.monotonic()
+            odom = self._planner._current_odom
+            try:
+                grid = self._planner._navigation_map.binary_costmap
+            except ValueError:
+                grid = None
+            fresh = (
+                odom is not None
+                and grid is not None
+                and bool(odom.frame_id)
+                and odom.frame_id == grid.frame_id
+                and 0 <= now - self._planner._odom_received <= 0.75
+                and 0 <= now - self._planner._map_received <= 3.0
+            )
+            self.cmd_vel.publish(cmd if fresh else Twist())
 
     @rpc
     def stop(self) -> None:

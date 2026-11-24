@@ -47,6 +47,7 @@ class GlobalConfig(BaseSettings):
     robot_model: str | None = None
     robot_width: float = 0.3
     robot_rotation_diameter: float = 0.6
+    planner_require_fresh_inputs: bool = False
     planner_strategy: NavigationStrategy = "simple"
     planner_final_orientation_tolerance: float | None = None
     planner_final_rotation_speed_cap: float | None = None

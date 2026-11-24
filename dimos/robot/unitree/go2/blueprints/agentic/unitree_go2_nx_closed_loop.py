@@ -373,7 +373,7 @@ unitree_go2_nx_closed_loop = (
         (NXLoopShadowMapper, "navigation_lidar", "lidar"),
         (NXLoopShadowMapper, "shadow_global_map", "global_map"),
     ] if _corrected_nav else []))
-    .global_config(n_workers=9)
+    .global_config(n_workers=9, **({"planner_require_fresh_inputs": True} if _corrected_nav else {}))
 )
 
 __all__ = ["NX_CLOSED_LOOP_SYSTEM_PROMPT", "unitree_go2_nx_closed_loop"]
