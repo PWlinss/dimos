@@ -82,6 +82,7 @@ def _bounded(points, limit):
 
 @dataclass
 class Config(ModuleConfig):
+    publish_navigation: bool = False
     reference_path: str = ""
     interval: float = 2.0
     max_keyframes: int = 40
@@ -100,11 +101,14 @@ class NXLoopShadowMapper(Module):
     odom: In[PoseStamped]
     shadow_global_map: Out[PointCloud2]
     shadow_map_odom: Out[PoseStamped]
+    navigation_odom: Out[PoseStamped]
+    navigation_lidar: Out[PointCloud2]
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self._lock = threading.Lock()
         self._latest_pose = None
+        self._navigation_correction = None
         self._poses = []
         self._scans = []
         self._result = None
@@ -151,6 +155,7 @@ class NXLoopShadowMapper(Module):
         )
         with self._lock:
             self._latest_pose = None
+            self._navigation_correction = None
             self._poses, self._scans = [], []
             self._result = self._map_points = self._session_alignment = None
             self._last_time = self._last_tracking = 0.0
@@ -182,6 +187,15 @@ class NXLoopShadowMapper(Module):
     def _on_odom(self, pose):
         with self._lock:
             self._latest_pose = pose
+            correction = self._navigation_correction
+            if self.config.publish_navigation and correction is not None and not self._stopping:
+                xy = transform(np.array([[pose.x, pose.y]]), correction)[0]
+                q = pose.orientation
+                c, s = math.cos(correction[2] / 2), math.sin(correction[2] / 2)
+                self.navigation_odom.publish(PoseStamped(
+                    ts=pose.ts, frame_id="map", position=[xy[0], xy[1], pose.z],
+                    orientation=[c*q.x-s*q.y, s*q.x+c*q.y, c*q.z+s*q.w, c*q.w-s*q.z],
+                ))
 
     def _on_lidar(self, scan):
         if scan.frame_id != "odom" or scan.ts is None:
@@ -219,6 +233,7 @@ class NXLoopShadowMapper(Module):
                 self._mismatch_since = self._candidate = None
                 self._diagnostic(ts, pose, "held", None, self._session_alignment)
                 self._publish_pose(pose, ts, z, self._session_alignment)
+                self._publish_navigation_scan(scan)
                 return
             points = scan.pointcloud_tensor.point["positions"].cpu().numpy()
             points = points[np.isfinite(points).all(axis=1)]
@@ -352,15 +367,37 @@ class NXLoopShadowMapper(Module):
                         return
                     self._map_points = output
                     self._last_map_time = ts
-                self.shadow_global_map.publish(
-                    PointCloud2.from_numpy(output, frame_id="map", timestamp=ts)
-                )
+                with self._lock:
+                    if self._stopping:
+                        return
+                    self.shadow_global_map.publish(
+                        PointCloud2.from_numpy(output, frame_id="map", timestamp=ts)
+                    )
+                    if self.config.publish_navigation:
+                        self._navigation_correction = compose(
+                            alignment, compose(self._global, self._local)
+                        ).copy()
             self._publish_pose(pose, ts, z, alignment)
+            self._publish_navigation_scan(scan)
         except Exception:
             logger.exception("NX shadow replay failed; no corrected output published")
         finally:
             with self._lock:
                 self._busy = False
+
+    def _publish_navigation_scan(self, scan):
+        if not self.config.publish_navigation:
+            return
+        with self._lock:
+            correction = self._navigation_correction
+            if correction is None or self._stopping:
+                return
+            points = scan.pointcloud_tensor.point["positions"].cpu().numpy()
+            points = points[np.isfinite(points).all(axis=1)]
+            mapped = np.column_stack((transform(points, correction), points[:, 2]))
+            self.navigation_lidar.publish(
+                PointCloud2.from_numpy(mapped, frame_id="map", timestamp=scan.ts)
+            )
 
     def _publish_pose(self, pose, ts, z, alignment):
         corrected = compose(alignment, compose(self._global, compose(self._local, pose)))

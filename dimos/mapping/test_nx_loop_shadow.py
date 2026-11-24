@@ -31,6 +31,7 @@ def test_relocalization_retries_and_is_fixed(monkeypatch):
     class Module:
         def __init__(self, **kwargs):
             self.config = types.SimpleNamespace(
+                publish_navigation=False,
                 interval=2.0,
                 max_keyframes=40,
                 max_points=500,
@@ -283,3 +284,49 @@ def test_relocalization_retries_and_is_fixed(monkeypatch):
     mapper._tracked_pose[2] = np.pi - 0.005
     frame(66.5, anchor[0] + 0.0121, -np.pi + 0.005)
     assert len(calls) == 2
+    # Navigation is opt-in and uses only the correction committed with a map.
+    mapper.config.publish_navigation = True
+    mapper.navigation_odom, mapper.navigation_lidar = Output(), Output()
+    mapper._navigation_correction = None
+    raw = types.SimpleNamespace(x=1., y=2., z=3., ts=100., yaw=0.4,
+        orientation=types.SimpleNamespace(x=0.1, y=0.2, z=0.3, w=0.9))
+    mapper._on_odom(raw)
+    assert not mapper.navigation_odom.items
+    correction = np.array([2., -1., np.pi / 2])
+    mapper._navigation_correction = correction
+    mapper._on_odom(raw)
+    raw.ts = 100.01
+    mapper._on_odom(raw)
+    result = mapper.navigation_odom.items[-1]
+    np.testing.assert_allclose(result.position, [0., 0., 3.], atol=1e-12)
+    c = np.sqrt(0.5)
+    np.testing.assert_allclose(result.orientation, [-0.1*c, 0.3*c, 1.2*c, 0.6*c])
+    assert result.frame_id == "map" and result.ts == 100.01
+    assert len(mapper.navigation_odom.items) == 2 and raw.x == 1. and raw.orientation.x == 0.1
+    tensor = types.SimpleNamespace(cpu=lambda: types.SimpleNamespace(numpy=lambda: points))
+    scan = types.SimpleNamespace(ts=100.02, pointcloud_tensor=types.SimpleNamespace(
+        point={"positions": tensor}))
+    original = points.copy()
+    mapper._publish_navigation_scan(scan)
+    cloud = mapper.navigation_lidar.items[-1]
+    np.testing.assert_allclose(cloud.points[:, :2], module.transform(points, correction))
+    np.testing.assert_array_equal(cloud.points[:, 2], points[:, 2])
+    np.testing.assert_array_equal(points, original)
+    assert cloud.frame_id == "map" and cloud.ts == scan.ts
+    mapper.config.publish_navigation = False
+    mapper._on_odom(raw)
+    mapper._publish_navigation_scan(scan)
+    assert len(mapper.navigation_odom.items) == 2 and len(mapper.navigation_lidar.items) == 1
+    fresh = module.NXLoopShadowMapper()
+    fresh.config.publish_navigation = True
+    fresh.shadow_global_map, fresh.shadow_map_odom = Output(), Output()
+    fresh.navigation_odom, fresh.navigation_lidar = Output(), Output()
+    scan.frame_id = "odom"
+    fresh._process(np.array([1., 2., 0.4]), scan, scan.ts, 3.)
+    assert len(fresh.shadow_global_map.items) == 1
+    assert fresh._navigation_correction is not None
+    assert len(fresh.navigation_lidar.items) == 1
+    fresh._on_odom(raw)
+    assert len(fresh.navigation_odom.items) == 1
+    fresh._process(np.array([1., 2., 0.4]), scan, 100.27, 3.)
+    assert len(fresh.navigation_lidar.items) == 2  # held scan still reaches navigation
