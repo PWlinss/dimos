@@ -29,8 +29,9 @@ class NxVisualGoalModule(Module):
     global_map: In[PointCloud2]
     global_costmap: In[OccupancyGrid]
 
-    def __init__(self) -> None:
+    def __init__(self, world_frame_id: str = "odom") -> None:
         super().__init__()
+        self.world_frame_id = world_frame_id
         self._map: PointCloud2 | None = None
         self._costmap: OccupancyGrid | None = None
         self._map_updates = 0
@@ -69,7 +70,7 @@ class NxVisualGoalModule(Module):
     def frontier_candidates(self, x: float, y: float) -> dict:
         """Return reachable observed viewpoints near frontier centroids; never publish goals."""
         costmap = self._costmap
-        if costmap is None or costmap.frame_id != "odom" or not 0 <= time.time() - costmap.ts <= 3:
+        if costmap is None or costmap.frame_id != self.world_frame_id or not 0 <= time.time() - costmap.ts <= 3:
             return {"ok": False, "reason": "map_stale_or_unavailable"}
         if costmap.resolution <= 0 or costmap.grid.ndim != 2 or not costmap.grid.size:
             return {"ok": False, "reason": "invalid_costmap"}
@@ -152,7 +153,7 @@ class NxVisualGoalModule(Module):
         cloud, costmap = self._map, self._costmap
         if cloud is None or costmap is None:
             return fail("map_unavailable")
-        if cloud.frame_id != "odom" or costmap.frame_id != "odom":
+        if cloud.frame_id != self.world_frame_id or costmap.frame_id != self.world_frame_id:
             return fail("map_frame_mismatch")
         now = time.time()
         if not 0 <= now - cloud.ts <= 3.0 or not 0 <= now - costmap.ts <= 3.0:
@@ -165,8 +166,8 @@ class NxVisualGoalModule(Module):
                 "cloud_ts": cloud.ts, "cloud_age": now - cloud.ts,
                 "costmap_ts": costmap.ts, "costmap_age": now - costmap.ts,
             }
-        tf = self.tf.get("odom", "base_link", image_ts, 0.1)
-        current = self.tf.get("odom", "base_link")
+        tf = self.tf.get(self.world_frame_id, "base_link", image_ts, 0.1)
+        current = self.tf.get(self.world_frame_id, "base_link")
         if (
             tf is None
             or abs(tf.ts - image_ts) > 0.1
@@ -178,7 +179,7 @@ class NxVisualGoalModule(Module):
             mat = tf.to_matrix()
             yaw = tf.rotation.to_euler().z
             if (
-                capture_pose.get("frame_id") != "odom"
+                capture_pose.get("frame_id") != self.world_frame_id
                 or abs(float(capture_pose["ts"]) - image_ts) > 0.1
                 or np.linalg.norm(
                     mat[:3, 3]
@@ -228,7 +229,7 @@ class NxVisualGoalModule(Module):
                 grid=np.where(inflated, 100, 0).astype(np.int8),
                 resolution=costmap.resolution,
                 origin=costmap.origin,
-                frame_id="odom",
+                frame_id=self.world_frame_id,
                 ts=costmap.ts,
             )
 
@@ -263,7 +264,7 @@ class NxVisualGoalModule(Module):
             "y": y,
             "z": float(mat[2, 3]),
             "yaw": goal_yaw,
-            "frame_id": "odom",
+            "frame_id": self.world_frame_id,
             "target_distance": goal.target_distance,
             "target_odom": goal.target_odom,
             "standoff": standoff,

@@ -19,6 +19,7 @@ import asyncio
 import base64
 from math import radians
 import os
+import tempfile
 from typing import Protocol
 
 from dimos.agents.agent import agent
@@ -27,7 +28,9 @@ from dimos.agents.skills.nx_read_only import nx_read_only_skill
 from dimos.core.blueprints import autoconnect
 from dimos.core.transport import LCMTransport
 from dimos.mapping.nx_loop_shadow import NXLoopShadowMapper
-from dimos.mapping.nx_scenes import list_scenes, save_scene, select_scene
+from dimos.mapping.nx_scenes import SCENE_ROOT, list_scenes, save_scene, select_scene
+from dimos.mapping.odom_pointcloud_transform import OdomPointCloudTransformer
+from dimos.mapping.voxels import VoxelGridMapper
 from dimos.mapping.odom_tf_relay import odom_tf_relay
 from dimos.msgs.geometry_msgs import PoseStamped
 from dimos.msgs.nav_msgs import OccupancyGrid
@@ -64,12 +67,16 @@ class SceneMemorySpec(Spec, Protocol):
     def snapshot_memory(self, destination: str) -> bool: ...
 
 
+_corrected_nav = os.getenv("DIMOS_NX_CORRECTED_NAV") == "1"
+
+
 class NXClosedLoopWebModule(NXAgentMemoryWebModule):
     """Route the existing Stop button to task cancellation, without an LLM call."""
 
     _navigation: ClosedLoopStopSpec
     _cancel_agent: AgentCancelSpec
-    _scene_map: SceneMapSpec
+    if not _corrected_nav:
+        _scene_map: SceneMapSpec
     _scene_memory: SceneMemorySpec
 
     def __init__(self, *args, **kwargs) -> None:
@@ -161,6 +168,8 @@ class NXClosedLoopWebModule(NXAgentMemoryWebModule):
                 return {"ok": False, "error": str(exc)}
 
         async def scene_save(_sid, payload):
+            if _corrected_nav:
+                return {"ok": False, "error": "Corrected navigation pilot does not support scene saving"}
             try:
                 name = payload.get("name") if isinstance(payload, dict) else None
                 return await asyncio.to_thread(
@@ -170,6 +179,8 @@ class NXClosedLoopWebModule(NXAgentMemoryWebModule):
                 return {"ok": False, "error": str(exc)}
 
         async def scene_select(_sid, payload):
+            if _corrected_nav:
+                return {"ok": False, "error": "Corrected navigation pilot does not support scene selection"}
             try:
                 name = payload.get("name") if isinstance(payload, dict) else None
                 return await asyncio.to_thread(select_scene, name)
@@ -237,7 +248,27 @@ State queries call get_navigation_state; tag requests use tag_location.
 NX_AGENT_MODEL = "openai:" + os.getenv("QWEN_MODEL", "qwen3.8-omni-flash")
 _scene_memory = os.getenv("DIMOS_NX_SCENE_MEMORY")
 _shadow_enabled = os.getenv("DIMOS_NX_LOOP_CLOSURE") == "1"
+if _corrected_nav and (not _shadow_enabled or _scene_memory or os.getenv("DIMOS_NX_SCENE_MAP") or os.getenv("DIMOS_NX_LOOP_REFERENCE")):
+    raise RuntimeError("Corrected navigation requires loop closure and a new empty scene; legacy map, memory and reference are unsupported")
+if _corrected_nav and (SCENE_ROOT / ".selected").exists():
+    if (SCENE_ROOT / ".selected").read_text(encoding="utf-8").strip() not in ("", "__new__"):
+        raise RuntimeError("Corrected navigation requires a new empty scene")
+_world_frame = "map" if _corrected_nav else "odom"
+_bridge = make_unitree_go2_nx_bridge("odom", publish_raw_lidar=False)
+if _corrected_nav:
+    _bridge = _bridge.disabled_modules(VoxelGridMapper).transports({
+        ("nx_raw_odom", PoseStamped): _bridge.transport_map[("odom", PoseStamped)],
+    }).remappings([
+        (OdomPointCloudTransformer, "odom", "nx_raw_odom"),
+        (OdomPointCloudTransformer, "world_lidar", "nx_raw_registered_lidar"),
+        (OdomPointCloudTransformer, "robot_pose", "nx_raw_robot_pose"),
+    ])
+_pilot_memory = tempfile.mkdtemp(prefix="dimos-nx-corrected-memory-") if _corrected_nav else None
 _memory_paths = (
+    {"db_path": os.path.join(_pilot_memory, "chromadb_data"),
+     "visual_memory_path": os.path.join(_pilot_memory, "visual_memory.pkl"),
+     "output_dir": _pilot_memory}
+    if _pilot_memory else
     {
         "db_path": os.path.join(_scene_memory, "chromadb_data"),
         "visual_memory_path": os.path.join(_scene_memory, "visual_memory.pkl"),
@@ -249,13 +280,14 @@ _memory_paths = (
 
 unitree_go2_nx_closed_loop = (
     autoconnect(
-        make_unitree_go2_nx_bridge("odom", publish_raw_lidar=False).disabled_modules(
+        _bridge.disabled_modules(
             WavefrontFrontierExplorer, WebsocketVisModule, RerunBridgeModule
         ),
         *(
             [
                 NXLoopShadowMapper.blueprint(
                     reference_path=os.getenv("DIMOS_NX_LOOP_REFERENCE", ""),
+                    **({"publish_navigation": True} if _corrected_nav else {}),
                     local_yaw_cap_deg=float(os.environ["DIMOS_NX_LOCAL_YAW_CAP_DEG"])
                     if "DIMOS_NX_LOCAL_YAW_CAP_DEG" in os.environ
                     else None,
@@ -264,10 +296,10 @@ unitree_go2_nx_closed_loop = (
             if _shadow_enabled
             else []
         ),
-        NXClosedLoopWebModule.blueprint(agent_model=NX_AGENT_MODEL),
+        NXClosedLoopWebModule.blueprint(agent_model=NX_AGENT_MODEL, goal_frame_id=_world_frame if _corrected_nav else "world"),
         spatial_memory(
             new_memory=False,
-            world_frame_id="odom",
+            world_frame_id=_world_frame,
             base_frame_id="base_link",
             transform_tolerance_sec=0.25,
             min_distance_threshold=0.2,
@@ -275,9 +307,9 @@ unitree_go2_nx_closed_loop = (
             similarity_threshold=0.95,
             **_memory_paths,
         ),
-        odom_tf_relay(world_frame_id="odom", base_frame_id="base_link"),
-        nx_visual_goal(),
-        nx_closed_loop_navigation_skill(goal_frame_id="odom", verifier_model=NX_AGENT_MODEL),
+        odom_tf_relay(world_frame_id=_world_frame, base_frame_id="base_link"),
+        nx_visual_goal(world_frame_id=_world_frame),
+        nx_closed_loop_navigation_skill(goal_frame_id=_world_frame, verifier_model=NX_AGENT_MODEL),
         nx_read_only_skill(verifier_model=NX_AGENT_MODEL),
         agent(
             system_prompt=NX_CLOSED_LOOP_SYSTEM_PROMPT,
@@ -292,7 +324,9 @@ unitree_go2_nx_closed_loop = (
         ),
     )
     .transports({
-        ("lidar", PointCloud2): LCMTransport("/lidar", PointCloud2, queue_capacity=1),
+        ("lidar", PointCloud2): LCMTransport("/nx_corrected_lidar" if _corrected_nav else "/lidar", PointCloud2, queue_capacity=1),
+        **({("odom", PoseStamped): LCMTransport("/nx_corrected_odom", PoseStamped, queue_capacity=1),
+            ("nx_raw_registered_lidar", PointCloud2): LCMTransport("/nx_raw_registered_lidar", PointCloud2, queue_capacity=1)} if _corrected_nav else {}),
         ("color_image", Image): LCMTransport("/color_image", Image, queue_capacity=1),
         ("global_map", PointCloud2): LCMTransport("/global_map", PointCloud2, queue_capacity=1),
         ("global_costmap", OccupancyGrid): LCMTransport("/global_costmap", OccupancyGrid, queue_capacity=1),
@@ -307,7 +341,13 @@ unitree_go2_nx_closed_loop = (
             } if _shadow_enabled else {}
         ),
     })
-    .remappings([(NXClosedLoopWebModule, "cmd_vel", "cmd_vel")])
+    .remappings([(NXClosedLoopWebModule, "cmd_vel", "cmd_vel")] + ([
+        (NXLoopShadowMapper, "odom", "nx_raw_odom"),
+        (NXLoopShadowMapper, "lidar", "nx_raw_registered_lidar"),
+        (NXLoopShadowMapper, "navigation_odom", "odom"),
+        (NXLoopShadowMapper, "navigation_lidar", "lidar"),
+        (NXLoopShadowMapper, "shadow_global_map", "global_map"),
+    ] if _corrected_nav else []))
     .global_config(n_workers=9)
 )
 

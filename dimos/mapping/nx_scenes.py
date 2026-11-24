@@ -84,6 +84,10 @@ def save_scene(name: object, mapper, memory, root: Path = SCENE_ROOT) -> dict:
 
 def prepare_selected(root: Path = SCENE_ROOT) -> tuple[str, str] | None:
     selected = list_scenes(root)['selected']
+    if os.getenv("DIMOS_NX_CORRECTED_NAV") == "1":
+        if selected and selected != "__new__":
+            raise RuntimeError("Corrected navigation requires a new empty scene")
+        return None
     if not selected:
         return None
     selected = _name(selected)

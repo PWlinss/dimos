@@ -103,6 +103,7 @@ class WebsocketVisModule(Module):
     def __init__(
         self,
         port: int = 7779,
+        goal_frame_id: str = "world",
         cfg: GlobalConfig = global_config,
         **kwargs: Any,
     ) -> None:
@@ -114,6 +115,7 @@ class WebsocketVisModule(Module):
         """
         super().__init__(**kwargs)
         self._global_config = cfg
+        self.goal_frame_id = goal_frame_id
 
         self.port = port
         self._uvicorn_server_thread: threading.Thread | None = None
@@ -300,7 +302,7 @@ class WebsocketVisModule(Module):
             goal = PoseStamped(
                 position=(position[0], position[1], 0),
                 orientation=(0, 0, 0, 1),  # Default orientation
-                frame_id="world",
+                frame_id=self.goal_frame_id,
             )
             self.goal_request.publish(goal)
             logger.info(
