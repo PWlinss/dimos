@@ -94,19 +94,27 @@ def replay(
                 continue
             # Evaluate shifts at the robot, not the arbitrary odom origin.
             moved = compose(match.map_from_odom, poses[j])
-            if (np.linalg.norm(moved[:2] - poses[j, :2]) > max_distance
-                    or abs(np.arctan2(np.sin(moved[2] - poses[j, 2]), np.cos(moved[2] - poses[j, 2]))) > np.deg2rad(10)):
+            yaw = moved[2] - poses[j, 2]
+            yaw = np.arctan2(np.sin(yaw), np.cos(yaw))
+            if (
+                np.linalg.norm(moved[:2] - poses[j, :2]) > max_distance
+                or abs(yaw) > np.deg2rad(10)
+            ):
                 continue
             reverse = align_cloud(b, a, inverse(guess), max_distance, iterations)
             cycle = compose(reverse.map_from_odom, match.map_from_odom)
             cycled = compose(cycle, poses[j])
-            yaw_error = np.arctan2(np.sin(cycled[2] - poses[j, 2]), np.cos(cycled[2] - poses[j, 2]))
-            if (reverse.inliers < min_inliers or reverse.inlier_ratio < min_ratio
-                    or reverse.rmse > max_rmse
-                    or np.linalg.norm(cycled[:2] - poses[j, :2]) > 0.2
-                    or abs(yaw_error) > np.deg2rad(5)):
+            yaw_error = cycled[2] - poses[j, 2]
+            yaw_error = np.arctan2(np.sin(yaw_error), np.cos(yaw_error))
+            if (
+                reverse.inliers < min_inliers
+                or reverse.inlier_ratio < min_ratio
+                or reverse.rmse > max_rmse
+                or np.linalg.norm(cycled[:2] - poses[j, :2]) > 0.2
+                or abs(yaw_error) > np.deg2rad(5)
+            ):
                 continue
-            relative = compose(inverse(poses[i]), compose(match.map_from_odom, poses[j]))
+            relative = compose(inverse(poses[i]), moved)
             loops.append((int(i), j, relative, 3.0))
             break
     corrected, _ = optimize_anchors(poses, loops)

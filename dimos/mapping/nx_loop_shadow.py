@@ -263,13 +263,17 @@ class NXLoopShadowMapper(Module):
                     before = compose(self._global, local_pose)
                     proposed = compose(result.map_from_odom, local_pose)
                     shift = np.linalg.norm(proposed[:2] - before[:2])
-                    yaw = math.atan2(math.sin(proposed[2] - before[2]),
-                                     math.cos(proposed[2] - before[2]))
+                    yaw = proposed[2] - before[2]
+                    yaw = math.atan2(math.sin(yaw), math.cos(yaw))
                     if shift > 0.8 or abs(yaw) > math.radians(10):
                         graph_updated = False
                         if ts - self._last_graph_rejection >= 5.0:
-                            logger.info("NX shadow graph rejected shift=%.3f yaw=%.3f loops=%s",
-                                        shift, yaw, [(i, j) for i, j, _, _ in result.loops])
+                            logger.info(
+                                "NX shadow graph rejected shift_m=%.3f yaw_deg=%.3f loops=%s",
+                                shift,
+                                math.degrees(yaw),
+                                [(i, j) for i, j, _, _ in result.loops],
+                            )
                             self._last_graph_rejection = ts
                     else:
                         self._result = result
