@@ -103,8 +103,9 @@ class WebsocketVisModule(Module):
     def __init__(
         self,
         port: int = 7779,
-        goal_frame_id: str = "world",
         cfg: GlobalConfig = global_config,
+        *,
+        goal_frame_id: str = "world",
         **kwargs: Any,
     ) -> None:
         """Initialize the WebSocket visualization module.

@@ -34,7 +34,15 @@ assert atoms[OdomTFRelay].kwargs['world_frame_id'] == 'map'
 assert atoms[NxVisualGoalModule].kwargs['world_frame_id'] == 'map'
 assert atoms[NXClosedLoopNavigationSkillContainer].kwargs['goal_frame_id'] == 'map'
 assert atoms[NXClosedLoopWebModule].kwargs['goal_frame_id'] == 'map'
-for module, old, new in [(OdomPointCloudTransformer,'odom','nx_raw_odom'), (OdomPointCloudTransformer,'world_lidar','nx_raw_registered_lidar'), (NXLoopShadowMapper,'odom','nx_raw_odom'), (NXLoopShadowMapper,'lidar','nx_raw_registered_lidar'), (NXLoopShadowMapper,'navigation_odom','odom'), (NXLoopShadowMapper,'navigation_lidar','lidar'), (NXLoopShadowMapper,'shadow_global_map','global_map')]:
+for module, old, new in [
+    (OdomPointCloudTransformer, 'odom', 'nx_raw_odom'),
+    (OdomPointCloudTransformer, 'world_lidar', 'nx_raw_registered_lidar'),
+    (NXLoopShadowMapper, 'odom', 'nx_raw_odom'),
+    (NXLoopShadowMapper, 'lidar', 'nx_raw_registered_lidar'),
+    (NXLoopShadowMapper, 'navigation_odom', 'odom'),
+    (NXLoopShadowMapper, 'navigation_lidar', 'lidar'),
+    (NXLoopShadowMapper, 'shadow_global_map', 'global_map'),
+]:
     assert bp.remapping_map[module, old] == new
 assert bp.transport_map['odom', PoseStamped].topic.topic == '/nx_corrected_odom'
 assert bp.transport_map['lidar', PointCloud2].topic.topic == '/nx_corrected_lidar'
@@ -47,4 +55,3 @@ for atom in atoms.values():
     env["DIMOS_NX_SCENE_MAP"] = "legacy.npz"
     result = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True)
     assert result.returncode != 0 and "new empty scene" in result.stderr
-

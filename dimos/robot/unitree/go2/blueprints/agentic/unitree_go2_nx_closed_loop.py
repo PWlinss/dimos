@@ -248,27 +248,38 @@ State queries call get_navigation_state; tag requests use tag_location.
 NX_AGENT_MODEL = "openai:" + os.getenv("QWEN_MODEL", "qwen3.8-omni-flash")
 _scene_memory = os.getenv("DIMOS_NX_SCENE_MEMORY")
 _shadow_enabled = os.getenv("DIMOS_NX_LOOP_CLOSURE") == "1"
-if _corrected_nav and (not _shadow_enabled or _scene_memory or os.getenv("DIMOS_NX_SCENE_MAP") or os.getenv("DIMOS_NX_LOOP_REFERENCE")):
-    raise RuntimeError("Corrected navigation requires loop closure and a new empty scene; legacy map, memory and reference are unsupported")
+if _corrected_nav and (
+    not _shadow_enabled
+    or _scene_memory
+    or os.getenv("DIMOS_NX_SCENE_MAP")
+    or os.getenv("DIMOS_NX_LOOP_REFERENCE")
+):
+    raise RuntimeError(
+        "Corrected navigation requires loop closure and a new empty scene; "
+        "legacy map, memory and reference are unsupported"
+    )
 if _corrected_nav and (SCENE_ROOT / ".selected").exists():
     if (SCENE_ROOT / ".selected").read_text(encoding="utf-8").strip() not in ("", "__new__"):
         raise RuntimeError("Corrected navigation requires a new empty scene")
 _world_frame = "map" if _corrected_nav else "odom"
 _bridge = make_unitree_go2_nx_bridge("odom", publish_raw_lidar=False)
 if _corrected_nav:
-    _bridge = _bridge.disabled_modules(VoxelGridMapper).transports({
-        ("nx_raw_odom", PoseStamped): _bridge.transport_map[("odom", PoseStamped)],
-    }).remappings([
+    _bridge = _bridge.disabled_modules(VoxelGridMapper).transports(
+        {("nx_raw_odom", PoseStamped): _bridge.transport_map[("odom", PoseStamped)]}
+    ).remappings([
         (OdomPointCloudTransformer, "odom", "nx_raw_odom"),
         (OdomPointCloudTransformer, "world_lidar", "nx_raw_registered_lidar"),
         (OdomPointCloudTransformer, "robot_pose", "nx_raw_robot_pose"),
     ])
 _pilot_memory = tempfile.mkdtemp(prefix="dimos-nx-corrected-memory-") if _corrected_nav else None
 _memory_paths = (
-    {"db_path": os.path.join(_pilot_memory, "chromadb_data"),
-     "visual_memory_path": os.path.join(_pilot_memory, "visual_memory.pkl"),
-     "output_dir": _pilot_memory}
-    if _pilot_memory else
+    {
+        "db_path": os.path.join(_pilot_memory, "chromadb_data"),
+        "visual_memory_path": os.path.join(_pilot_memory, "visual_memory.pkl"),
+        "output_dir": _pilot_memory,
+    }
+    if _pilot_memory
+    else
     {
         "db_path": os.path.join(_scene_memory, "chromadb_data"),
         "visual_memory_path": os.path.join(_scene_memory, "visual_memory.pkl"),
@@ -296,7 +307,10 @@ unitree_go2_nx_closed_loop = (
             if _shadow_enabled
             else []
         ),
-        NXClosedLoopWebModule.blueprint(agent_model=NX_AGENT_MODEL, goal_frame_id=_world_frame if _corrected_nav else "world"),
+        NXClosedLoopWebModule.blueprint(
+            agent_model=NX_AGENT_MODEL,
+            goal_frame_id=_world_frame if _corrected_nav else "world",
+        ),
         spatial_memory(
             new_memory=False,
             world_frame_id=_world_frame,
@@ -324,9 +338,20 @@ unitree_go2_nx_closed_loop = (
         ),
     )
     .transports({
-        ("lidar", PointCloud2): LCMTransport("/nx_corrected_lidar" if _corrected_nav else "/lidar", PointCloud2, queue_capacity=1),
-        **({("odom", PoseStamped): LCMTransport("/nx_corrected_odom", PoseStamped, queue_capacity=1),
-            ("nx_raw_registered_lidar", PointCloud2): LCMTransport("/nx_raw_registered_lidar", PointCloud2, queue_capacity=1)} if _corrected_nav else {}),
+        ("lidar", PointCloud2): LCMTransport(
+            "/nx_corrected_lidar" if _corrected_nav else "/lidar", PointCloud2, queue_capacity=1
+        ),
+        **(
+            {
+                ("odom", PoseStamped): LCMTransport(
+                    "/nx_corrected_odom", PoseStamped, queue_capacity=1
+                ),
+                ("nx_raw_registered_lidar", PointCloud2): LCMTransport(
+                    "/nx_raw_registered_lidar", PointCloud2, queue_capacity=1
+                ),
+            }
+            if _corrected_nav else {}
+        ),
         ("color_image", Image): LCMTransport("/color_image", Image, queue_capacity=1),
         ("global_map", PointCloud2): LCMTransport("/global_map", PointCloud2, queue_capacity=1),
         ("global_costmap", OccupancyGrid): LCMTransport("/global_costmap", OccupancyGrid, queue_capacity=1),
