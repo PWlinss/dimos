@@ -16,7 +16,9 @@ import math
 from threading import Event, RLock, Thread, current_thread
 import time
 
+import cv2
 from dimos_lcm.std_msgs import Bool
+import numpy as np
 from reactivex import Subject
 from reactivex.disposable import CompositeDisposable
 
@@ -104,6 +106,13 @@ class GlobalPlanner(Resource):
         self._replan_event = Event()
         self._replan_reason = None
         self._lock = RLock()
+        self._command_lock = RLock()
+        self._direct = False
+        self._direct_status = "idle"
+        self._direct_token: object | None = None
+        self._direct_result: tuple[object, StopMessage] | None = None
+        self._odom_received = 0.0
+        self._map_received = 0.0
 
     def start(self) -> None:
         self._local_planner.start()
@@ -130,34 +139,193 @@ class GlobalPlanner(Resource):
     def handle_odom(self, msg: PoseStamped) -> None:
         with self._lock:
             self._current_odom = msg
+            self._odom_received = time.monotonic()
 
         self._local_planner.handle_odom(msg)
         self._position_tracker.add_position(msg)
 
     def handle_global_costmap(self, msg: OccupancyGrid) -> None:
-        self._navigation_map.update(msg)
+        with self._lock:
+            self._navigation_map.update(msg)
+            self._map_received = time.monotonic()
 
     def handle_goal_request(self, goal: PoseStamped) -> None:
+        with self._command_lock:
+            self._handle_goal_request(goal)
+
+    def _handle_goal_request(self, goal: PoseStamped) -> None:
         logger.info("Got new goal", goal=str(goal))
         with self._lock:
             self._current_goal = goal
+            self._direct = False
+            self._direct_token = None
+            self._direct_result = None
             self._goal_reached = False
         self._replan_limiter.reset()
         self._plan_path()
 
-    def cancel_goal(self, *, but_will_try_again: bool = False, arrived: bool = False) -> None:
+    def handle_direct_goal(self, goal: PoseStamped) -> bool:
+        with self._command_lock:
+            return self._handle_direct_goal(goal)
+
+    def _handle_direct_goal(self, goal: PoseStamped) -> bool:
+        with self._lock:
+            if self._current_goal is not None:
+                return False
+            self._direct_status = "error"
+            self._replan_reason = None
+            self._replan_event.clear()
+            start = self._current_odom
+            if start is None or abs(time.time() - goal.ts) > 3 or not self._direct_safe(goal):
+                return False
+            dx, dy = goal.x - start.x, goal.y - start.y
+            distance = math.hypot(dx, dy)
+            rotation = abs(angle_diff(goal.yaw, start.yaw))
+            if (
+                0.001 < distance < 0.10 - 1e-9
+                or distance > 2.0 + 1e-9
+                or (distance <= 0.001 and not math.radians(10) <= rotation < math.pi - 0.01)
+            ):
+                return False
+            if distance > 0.001 and (
+                abs(angle_diff(math.atan2(dy, dx), start.yaw)) > 0.15
+                or abs(angle_diff(goal.yaw, start.yaw)) > 0.08
+            ):
+                return False
+            self._current_goal = goal
+            self._goal_reached = False
+            self._direct = True
+            self._direct_status = "running"
+            token = object()
+            self._direct_token = token
+        self._local_planner.start_direct(
+            start,
+            goal,
+            lambda: self._direct_safe(goal),
+            lambda reason: self._on_direct_finished(token, reason),
+        )
+        return True
+
+    def _on_direct_finished(self, token: object, reason: StopMessage) -> None:
+        with self._lock:
+            if self._direct_token is not token:
+                return
+            self._direct_result = (token, reason)
+        self._replan_event.set()
+
+    def get_direct_goal_result(self) -> str:
+        with self._lock:
+            return self._direct_status
+
+    def _direct_safe(self, goal: PoseStamped) -> bool:
+        with self._lock:
+            odom = self._current_odom
+            try:
+                grid = self._navigation_map.binary_costmap
+            except ValueError:
+                return False
+            now, wall = time.monotonic(), time.time()
+            if odom is None or now - self._odom_received > 2 or now - self._map_received > 3:
+                return False
+            values = (
+                odom.x,
+                odom.y,
+                odom.yaw,
+                odom.ts,
+                goal.x,
+                goal.y,
+                goal.yaw,
+                goal.ts,
+                grid.ts,
+                grid.resolution,
+                grid.origin.position.x,
+                grid.origin.position.y,
+                grid.origin.orientation.euler[2],
+            )
+            if not all(math.isfinite(v) for v in values) or grid.resolution <= 0:
+                return False
+            if any(abs(wall - stamp) > 3 for stamp in (odom.ts, grid.ts)):
+                return False
+            if (
+                not odom.frame_id
+                or odom.frame_id != goal.frame_id
+                or grid.frame_id != goal.frame_id
+            ):
+                return False
+            if abs(grid.origin.orientation.euler[2]) > 1e-6:
+                return False
+            a, b = grid.world_to_grid(odom.position), grid.world_to_grid(goal.position)
+            radius = (
+                math.ceil(self._global_config.robot_rotation_diameter / (2 * grid.resolution)) + 1
+            )
+            points = [(round(a.x), round(a.y)), (round(b.x), round(b.y))]
+            if any(
+                x - radius < 0
+                or y - radius < 0
+                or x + radius >= grid.width
+                or y + radius >= grid.height
+                for x, y in points
+            ):
+                return False
+            margin = radius + 1
+            x0 = max(0, min(x for x, _ in points) - margin)
+            y0 = max(0, min(y for _, y in points) - margin)
+            x1 = min(grid.width, max(x for x, _ in points) + margin + 1)
+            y1 = min(grid.height, max(y for _, y in points) + margin + 1)
+            region = grid.grid[y0:y1, x0:x1]
+            mask = np.zeros(region.shape, dtype=np.uint8)
+            local = [(x - x0, y - y0) for x, y in points]
+            cv2.line(mask, local[0], local[1], 1, radius * 2 + 1)
+            cv2.circle(mask, local[0], radius, 1, -1)
+            cv2.circle(mask, local[1], radius, 1, -1)
+            return bool(np.all(region[mask != 0] == CostValues.FREE))
+
+    def cancel_goal(
+        self,
+        *,
+        but_will_try_again: bool = False,
+        arrived: bool = False,
+        expected_direct: object | None = None,
+        direct_outcome: StopMessage | None = None,
+    ) -> None:
+        with self._command_lock:
+            self._cancel_goal(
+                but_will_try_again=but_will_try_again,
+                arrived=arrived,
+                expected_direct=expected_direct,
+                direct_outcome=direct_outcome,
+            )
+
+    def _cancel_goal(
+        self,
+        *,
+        but_will_try_again: bool,
+        arrived: bool,
+        expected_direct: object | None,
+        direct_outcome: StopMessage | None,
+    ) -> None:
         logger.info("Cancelling goal.", but_will_try_again=but_will_try_again, arrived=arrived)
 
         with self._lock:
+            if expected_direct is not None and self._direct_token is not expected_direct:
+                return
+            was_direct = self._direct
             self._position_tracker.reset_data()
 
             if not but_will_try_again:
                 self._current_goal = None
+                self._direct = False
+                self._direct_token = None
+                self._direct_result = None
                 self._goal_reached = arrived
                 self._replan_limiter.reset()
 
         self.path.on_next(Path())
         self._local_planner.stop_planning()
+
+        if was_direct and not but_will_try_again:
+            with self._lock:
+                self._direct_status = direct_outcome or "idle"
 
         if not but_will_try_again:
             self.goal_reached.on_next(Bool(arrived))
@@ -195,7 +363,17 @@ class GlobalPlanner(Resource):
                 self._replan_event.clear()
                 with self._lock:
                     reason = self._replan_reason
+                    result = self._direct_result
+                    self._direct_result = None
                     self._replan_reason = None
+                if result is not None:
+                    self.cancel_goal(
+                        arrived=result[1] == "arrived",
+                        expected_direct=result[0],
+                        direct_outcome=result[1],
+                    )
+                    last_stuck_check = time.perf_counter()
+                    continue
 
                 if reason is not None:
                     self._handle_stop_message(reason)
@@ -205,7 +383,10 @@ class GlobalPlanner(Resource):
             with self._lock:
                 current_goal = self._current_goal
                 current_odom = self._current_odom
+                direct = self._direct
 
+            if direct:
+                continue
             if not current_goal or not current_odom:
                 continue
 
@@ -217,7 +398,11 @@ class GlobalPlanner(Resource):
                 < self._rotation_tolerance
             ):
                 logger.info("Close enough to goal. Accepting as arrived.")
-                self.cancel_goal(arrived=True)
+                with self._command_lock:
+                    with self._lock:
+                        still_current = not self._direct and self._current_goal is current_goal
+                    if still_current:
+                        self.cancel_goal(arrived=True)
                 continue
 
             # Check if robot has veered too far off the path
@@ -256,8 +441,13 @@ class GlobalPlanner(Resource):
         self._replan_event.set()
 
     def _handle_stop_message(self, stop_message: StopMessage) -> None:
-        # Note, this runs in the monitoring thread.
+        with self._command_lock:
+            with self._lock:
+                if self._direct:
+                    return
+            self._handle_normal_stop_message(stop_message)
 
+    def _handle_normal_stop_message(self, stop_message: StopMessage) -> None:
         self.path.on_next(Path())
 
         if stop_message == "arrived":
@@ -274,6 +464,13 @@ class GlobalPlanner(Resource):
             self.cancel_goal()
 
     def _replan_path(self) -> None:
+        with self._command_lock:
+            with self._lock:
+                if self._direct:
+                    return
+            self._replan_normal_path()
+
+    def _replan_normal_path(self) -> None:
         with self._lock:
             current_odom = self._current_odom
             current_goal = self._current_goal
@@ -308,7 +505,9 @@ class GlobalPlanner(Resource):
             current_goal = self._current_goal
 
         if current_goal is None:
-            logger.warning("Ignoring plan request because goal was cleared before planning started.")
+            logger.warning(
+                "Ignoring plan request because goal was cleared before planning started."
+            )
             return
 
         if current_odom is None:

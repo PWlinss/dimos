@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections.abc import Callable
+import math
 import os
 from threading import Event, RLock, Thread
 import time
@@ -23,7 +25,7 @@ from reactivex import Subject
 
 from dimos.core.global_config import GlobalConfig
 from dimos.core.resource import Resource
-from dimos.msgs.geometry_msgs import Twist
+from dimos.msgs.geometry_msgs import Twist, Vector3
 from dimos.msgs.geometry_msgs.PoseStamped import PoseStamped
 from dimos.msgs.nav_msgs import OccupancyGrid, Path
 from dimos.navigation.base import NavigationState
@@ -116,17 +118,95 @@ class LocalPlanner(Resource):
             self._path_clearance = PathClearance(self._global_config, self._path)
             self._path_distancer = PathDistancer(self._path)
             self._pose_index = 0
-            self._thread = Thread(target=self._thread_entrypoint, daemon=True)
+            self._thread = Thread(
+                target=self._thread_entrypoint, args=(self._stop_planning_event,), daemon=True
+            )
             self._thread.start()
 
     def stop_planning(self) -> None:
-        self.cmd_vel.on_next(Twist())
-        self._stop_planning_event.set()
-
         with self._lock:
+            self._stop_planning_event.set()
+            self.cmd_vel.on_next(Twist())
             self._thread = None
+            self._reset_state()
 
-        self._reset_state()
+    def start_direct(
+        self,
+        start: PoseStamped,
+        goal: PoseStamped,
+        safe: Callable[[], bool],
+        done: Callable[[StopMessage], None],
+    ) -> None:
+        self.stop_planning()
+        with self._lock:
+            event = Event()
+            self._stop_planning_event = event
+            self._change_state("path_following")
+            self._thread = Thread(
+                target=self._direct_loop, args=(event, start, goal, safe, done), daemon=True
+            )
+            self._thread.start()
+
+    def _direct_loop(
+        self,
+        event: Event,
+        start: PoseStamped,
+        goal: PoseStamped,
+        safe: Callable[[], bool],
+        done: Callable[[StopMessage], None],
+    ) -> None:
+        dx = goal.x - start.x
+        dy = goal.y - start.y
+        length = math.hypot(dx, dy)
+        heading = math.atan2(dy, dx) if length > 0.001 else start.orientation.euler[2]
+        deadline = time.monotonic() + max(15.0, length / 0.05 + 15.0)
+        reason: StopMessage = "error"
+        try:
+            while not event.is_set() and time.monotonic() < deadline:
+                with self._lock:
+                    odom = self._current_odom
+                if odom is None or not safe():
+                    reason = "obstacle_found"
+                    break
+                x, y = odom.x - start.x, odom.y - start.y
+                along = (x * dx + y * dy) / length if length > 0.001 else 0.0
+                lateral = abs(x * dy - y * dx) / length if length > 0.001 else math.hypot(x, y)
+                if lateral > 0.10 or along > length + 0.05:
+                    break
+                remaining = length - along
+                yaw = odom.orientation.euler[2]
+                if length > 0.001 and remaining > 0.04:
+                    error = angle_diff(heading, yaw)
+                    if abs(error) > 0.15:
+                        cmd = self._controller.rotate(error)
+                        cmd.linear.x = 0.0
+                    else:
+                        cmd = Twist(
+                            linear=Vector3(min(0.12, max(0.05, remaining * 0.5)), 0, 0),
+                            angular=Vector3(0, 0, max(-0.2, min(0.2, error))),
+                        )
+                else:
+                    if math.hypot(odom.x - goal.x, odom.y - goal.y) > 0.06:
+                        break
+                    error = angle_diff(goal.orientation.euler[2], yaw)
+                    if abs(error) < 0.08:
+                        reason = "arrived"
+                        break
+                    cmd = self._controller.rotate(error)
+                    cmd.linear.x = 0.0
+                with self._lock:
+                    if event.is_set():
+                        return
+                    self.cmd_vel.on_next(cmd)
+                event.wait(0.1)
+        finally:
+            with self._lock:
+                active = not event.is_set()
+                if active:
+                    self.cmd_vel.on_next(Twist())
+                    self._change_state("idle")
+            if active:
+                done(reason)
 
     def get_state(self) -> NavigationState:
         with self._lock:
@@ -144,24 +224,26 @@ class LocalPlanner(Resource):
         with self._lock:
             return (self._state, self._state_unique_id)
 
-    def _thread_entrypoint(self) -> None:
+    def _thread_entrypoint(self, event: Event) -> None:
         try:
-            self._loop()
+            self._loop(event)
         except Exception as e:
             traceback.print_exc()
             logger.exception("Error in local planning", exc_info=e)
-            self.stopped_navigating.on_next("error")
+            if not event.is_set():
+                self.stopped_navigating.on_next("error")
         finally:
-            self._reset_state()
-            self.cmd_vel.on_next(Twist())
+            with self._lock:
+                if not event.is_set():
+                    self._reset_state()
+                    self.cmd_vel.on_next(Twist())
 
     def _change_state(self, new_state: PlannerState) -> None:
         self._state = new_state
         self._state_unique_id += 1
         logger.info("changed state", state=new_state)
 
-    def _loop(self) -> None:
-        stop_event = self._stop_planning_event
+    def _loop(self, stop_event: Event) -> None:
 
         with self._lock:
             path = self._path
@@ -189,6 +271,8 @@ class LocalPlanner(Resource):
                     new_state = "path_following"
 
         with self._lock:
+            if stop_event.is_set():
+                return
             self._change_state(new_state)
 
         while not stop_event.is_set():
@@ -221,7 +305,10 @@ class LocalPlanner(Resource):
                 cmd_vel = None
 
             if cmd_vel is not None:
-                self.cmd_vel.on_next(cmd_vel)
+                with self._lock:
+                    if stop_event.is_set():
+                        break
+                    self.cmd_vel.on_next(cmd_vel)
 
             elapsed = time.perf_counter() - start_time
             sleep_time = max(0.0, (1.0 / self._control_frequency) - elapsed)

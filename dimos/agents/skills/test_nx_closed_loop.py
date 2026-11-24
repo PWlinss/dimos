@@ -61,6 +61,9 @@ class FakeNavigation:
             self.on_goal(goal)
         return True
 
+    def get_direct_goal_result(self) -> str:
+        return "arrived" if self.reached else "running"
+
     def get_state(self) -> NavigationState:
         return NavigationState.FOLLOWING_PATH if not self.reached else NavigationState.IDLE
 
@@ -1015,3 +1018,177 @@ def test_invalid_inspection_question_does_not_start_task():
     result = skill.start_navigation_task("巡检点 A", "place", True, "检查冰箱")
     assert "exact contiguous excerpt" in result
     assert skill._task is None
+
+
+def test_relative_sequence_is_frozen_and_requires_verified_steps() -> None:
+    from dimos.agents.skills.nx_closed_loop import _parse_relative_steps
+    assert _parse_relative_steps("前进1米，左转45°，再前进半米") == [(1, 0), (0, 45), (0.5, 0)]
+    assert _parse_relative_steps("前进1米，左转45°，不要前进1米") is None
+    assert _parse_relative_steps("前进1米，再随便走走") is None
+    nav = FakeNavigation(reached=True)
+    nav.set_direct_goal = nav.set_goal
+    skill = _skill(nav=nav)
+    task = skill._new_task("relative")
+    task.relative_steps = _parse_relative_steps("前进1米，左转45°，再前进半米")
+    stop = threading.Event()
+    thread = threading.Thread(target=_feed_images, args=(skill, stop), daemon=True)
+    thread.start()
+    try:
+        for index in range(3):
+            skill._agent_spec.event.clear()
+            assert "started" in skill.move_relative()["message"]
+            assert skill._agent_spec.event.wait(1)
+            assert task.last_result["status"] == "arrived"
+            assert task.relative_index == index + 1
+        assert "all requested" in skill.move_relative()
+        assert len(nav.goals) == 3
+        assert nav.goals[2].position.x == pytest.approx(1 + 0.5 / 2**0.5)
+        assert nav.goals[2].position.y == pytest.approx(0.5 / 2**0.5)
+    finally:
+        stop.set()
+        thread.join(timeout=1)
+
+
+def test_relative_turn_does_not_accept_xy_only_arrival() -> None:
+    nav = FakeNavigation(reached=True)
+    nav.set_direct_goal = nav.set_goal
+    skill = _skill(nav=nav)
+    task = skill._new_task("relative")
+    task.relative_steps = [(0, 45)]
+    nav.on_goal = lambda goal: None
+    stop = threading.Event()
+    thread = threading.Thread(target=_feed_images, args=(skill, stop), daemon=True)
+    thread.start()
+    try:
+        assert "started" in skill.move_relative()["message"]
+        assert skill._agent_spec.event.wait(1)
+        assert task.last_result["status"].startswith("failed")
+        assert task.relative_index == 0
+        assert nav.cancelled
+    finally:
+        stop.set()
+        thread.join(timeout=1)
+
+
+def test_relative_sequence_rejects_invalid_last_step_before_motion() -> None:
+    from dimos.agents.skills.nx_closed_loop import _parse_relative_steps, _is_relative_request
+    assert _parse_relative_steps("前进1米，原地左转45°") == [(1, 0), (0, 45)]
+    assert _parse_relative_steps("前进半米") == [(0.5, 0)]
+    assert _parse_relative_steps("向前1米") == [(1, 0)]
+    assert not _is_relative_request("去前方的冰箱")
+    assert _is_relative_request("不要前进1米")
+    nav = FakeNavigation()
+    nav.set_direct_goal = nav.set_goal
+    skill = _skill(nav=nav)
+    task = skill._new_task("relative")
+    task.relative_steps = [(1, 0), (0, 5)]
+    assert "10–179 degrees" in skill.move_relative()
+    task.relative_steps = [(1, 0), (0, 179.9)]
+    assert "10–179 degrees" in skill.move_relative()
+    assert not nav.goals
+    skill._last_human_input = "前进1米，再随便走走"
+    assert "move_relative" in skill.navigate_with_text("冰箱")
+    assert not nav.goals
+
+
+def test_relative_direct_obstacle_stops_without_waiting_for_timeout() -> None:
+    nav = FakeNavigation(reached=False)
+    nav.set_direct_goal = nav.set_goal
+    nav.get_direct_goal_result = lambda: "obstacle_found"
+    skill = _skill(nav=nav)
+    skill._segment_timeout_sec = 5
+    task = skill._new_task("relative")
+    task.relative_steps = [(1, 0)]
+    stop = threading.Event()
+    thread = threading.Thread(target=_feed_images, args=(skill, stop), daemon=True)
+    thread.start()
+    try:
+        assert "started" in skill.move_relative()["message"]
+        assert skill._agent_spec.event.wait(1)
+        assert task.last_result["status"] == "failed: obstacle_found"
+        assert nav.cancelled and task.relative_index == 0
+    finally:
+        stop.set()
+        thread.join(timeout=1)
+
+
+def test_relative_skill_with_real_planner_simulation() -> None:
+    import math
+    import numpy as np
+    from dimos.core.global_config import GlobalConfig
+    from dimos.msgs.geometry_msgs import Pose
+    from dimos.msgs.nav_msgs import OccupancyGrid
+    from dimos.navigation.replanning_a_star.global_planner import GlobalPlanner
+
+    planner = GlobalPlanner(GlobalConfig())
+    skill = _skill()
+    skill._segment_timeout_sec = 8.0
+    class Adapter:
+        def set_direct_goal(self, goal):
+            return planner.handle_direct_goal(goal)
+        def get_direct_goal_result(self):
+            return planner.get_direct_goal_result()
+        def get_state(self):
+            return planner.get_state()
+        def cancel_goal(self):
+            planner.cancel_goal()
+            return True
+    skill._navigation_spec = Adapter()
+    current = [0.0, 0.0, 0.0]
+    grid = OccupancyGrid(np.zeros((100, 100), dtype=np.int8), resolution=0.05,
+                         origin=Pose(position=(-2, -2, 0)), frame_id="odom")
+    def update(cmd):
+        current[0] += cmd.linear.x * math.cos(current[2]) * 0.1
+        current[1] += cmd.linear.x * math.sin(current[2]) * 0.1
+        current[2] += cmd.angular.z * 0.1
+        pose = PoseStamped(frame_id="odom", position=Vector3(current[0], current[1], 0),
+                           orientation=Quaternion.from_euler(Vector3(0, 0, current[2])))
+        planner.handle_odom(pose)
+        skill._on_odom(pose)
+        grid.ts = time.time()
+        planner.handle_global_costmap(grid)
+    planner.start()
+    planner.handle_global_costmap(grid)
+    planner.handle_odom(skill._latest_odom)
+    commands = []
+    planner.cmd_vel.subscribe(lambda cmd: (commands.append(cmd), update(cmd)))
+    task = skill._new_task("relative")
+    task.relative_request = True
+    task.relative_steps = [(0.2, 0), (0, 20)]
+    stop = threading.Event()
+    thread = threading.Thread(target=_feed_images, args=(skill, stop), daemon=True)
+    thread.start()
+    try:
+        for _ in range(2):
+            skill._agent_spec.event.clear()
+            assert "started" in skill.move_relative()["message"]
+            assert skill._agent_spec.event.wait(8)
+            assert task.last_result["status"] == "arrived"
+        assert task.relative_index == 2
+        assert abs(current[0] - 0.2) <= 0.08
+        assert abs(current[2] - math.radians(20)) <= 0.10
+    finally:
+        planner.stop()
+        stop.set()
+        thread.join(timeout=1)
+    assert commands[-1].linear.x == 0 and commands[-1].angular.z == 0
+
+
+def test_relative_direct_idle_stops_sequence() -> None:
+    nav = FakeNavigation(reached=False)
+    nav.set_direct_goal = nav.set_goal
+    nav.get_direct_goal_result = lambda: "idle"
+    skill = _skill(nav=nav)
+    task = skill._new_task("relative")
+    task.relative_steps = [(1, 0)]
+    stop = threading.Event()
+    thread = threading.Thread(target=_feed_images, args=(skill, stop), daemon=True)
+    thread.start()
+    try:
+        assert "started" in skill.move_relative()["message"]
+        assert skill._agent_spec.event.wait(1)
+        assert task.last_result["status"] == "failed: idle"
+        assert nav.cancelled and task.relative_index == 0
+    finally:
+        stop.set()
+        thread.join(timeout=1)

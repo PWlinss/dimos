@@ -68,6 +68,8 @@ class VisualGoalSpec(Spec, Protocol):
 
 class NavigationSpec(Spec, Protocol):
     def set_goal(self, goal: PoseStamped) -> bool: ...
+    def set_direct_goal(self, goal: PoseStamped) -> bool: ...
+    def get_direct_goal_result(self) -> str: ...
     def get_state(self) -> NavigationState: ...
     def is_goal_reached(self) -> bool: ...
     def cancel_goal(self) -> bool: ...
@@ -112,6 +114,7 @@ class _Task:
     failed_candidates: list[str] = field(default_factory=list)
     segment_start: tuple[float, float] = (0.0, 0.0)
     segment_start_sample: float | None = None
+    segment_start_yaw: float = 0.0
     last_motion_xy: tuple[float, float] = (0.0, 0.0)
     last_motion_ts: float = 0.0
     travelled_distance: float = 0.0
@@ -127,6 +130,39 @@ class _Task:
     inspection: bool = False
     inspection_question: str = ""
     inspection_attempted: bool = False
+    relative_request: bool = False
+    relative_steps: list[tuple[float, float]] = field(default_factory=list)
+    relative_index: int = 0
+
+
+def _is_relative_request(text: str) -> bool:
+    return bool(re.match(r"^\s*(?:(?:请|麻烦|不要|别|do not|don't)\s*)?(?:原地\s*)?(?:前进|向前|左转|右转|forward\b|turn\s+(?:left|right)\b)", text, re.I))
+
+
+def _parse_relative_steps(text: str) -> list[tuple[float, float]] | None:
+    """Accept only a complete, explicit sequence; never discard unknown words."""
+    text = re.sub(r"^(?:请|麻烦)\s*", "", text.strip().lower())
+    text = re.sub(r"(?:然后|再|接着|then|and then|and|，|,|；|;|。|\s)+", " ", text).strip()
+    text = re.sub(r"(?:走完后|完成后|然后)?(?:观察|看看|看一下)(?:周围|四周|环境)?$", "", text).strip()
+    number = r"(?:\d+(?:\.\d+)?|半)"
+    pattern = re.compile(rf"(前进|向前|原地左转|原地右转|左转|右转|forward|turn left|turn right)\s*({number})\s*(米|m|度|°|degrees?)")
+    steps = []
+    while text:
+        match = pattern.match(text)
+        if not match:
+            return None
+        direction, raw, unit = match.groups()
+        value = 0.5 if raw == "半" else float(raw)
+        if not math.isfinite(value) or value <= 0:
+            return None
+        if direction in ("前进", "向前", "forward") and unit in ("米", "m"):
+            steps.append((value, 0.0))
+        elif direction in ("左转", "右转", "原地左转", "原地右转", "turn left", "turn right") and unit in ("度", "°", "degree", "degrees"):
+            steps.append((0.0, value if direction in ("左转", "原地左转", "turn left") else -value))
+        else:
+            return None
+        text = text[match.end():].strip()
+    return steps or None
 
 
 class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
@@ -409,6 +445,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             if task is None:
                 return "Error: a navigation task has already started for the current user request."
             task.goal_type = goal_type
+            task.relative_request = _is_relative_request(self._last_human_input)
+            task.relative_steps = _parse_relative_steps(self._last_human_input) or []
             inspection_positive = re.search(r"巡检|巡视|检查|\binspect(?:ion)?\b", text)
             inspection_negative = re.search(
                 r"(?:不要|不用|无需|不必|禁止|别|不进行|不做).{0,6}(?:巡检|巡视|检查)|"
@@ -459,6 +497,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             observation_id: The ID of the current task's frozen image.
             point: Two normalized image coordinates [u, v], each from 0 to 1.
         """
+        if _is_relative_request(self._last_human_input):
+            return "Error: use move_relative for this request; other navigation is unavailable."
         task = self._valid_task()
         if task is None:
             return "Error: no active navigation task."
@@ -539,6 +579,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         Args:
             query: Name of a saved location or a concise visual description.
         """
+        if _is_relative_request(self._last_human_input):
+            return "Error: use move_relative for this request; other navigation is unavailable."
         if not self._skill_started:
             raise ValueError(f"{self} has not been started.")
         if not query.strip():
@@ -703,6 +745,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
     @skill
     def search_frontiers(self) -> Any:
         """Find reachable unexplored observation points for an explicitly requested exploration or search."""
+        if _is_relative_request(self._last_human_input):
+            return "Error: use move_relative for this request; other navigation is unavailable."
         def terminal(message: str) -> dict[str, Any]:
             return {"dimos_terminal": True, "message": message}
 
@@ -787,7 +831,49 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         return "\n".join(lines)
 
     @skill
+    def move_relative(self) -> str | dict[str, Any]:
+        """Execute the next explicit relative step from the current user request."""
+        task = self._valid_task()
+        if task is None:
+            return "Error: no active task."
+        with self._task_lock:
+            if self._turn_fenced or task.input_generation != self._human_input_count:
+                return "Error: user request changed or stopped."
+            if not task.relative_steps:
+                return "Error: unsupported relative command; specify each forward distance in metres and turn angle in degrees."
+            if task.segment_active:
+                return "Error: wait for the previous segment result."
+            if task.relative_index >= len(task.relative_steps):
+                return "Error: all requested relative steps are complete."
+            if task.steps and task.last_result.get("status") != "arrived":
+                return "Error: previous step did not complete; sequence stopped."
+            forward, degrees = task.relative_steps[task.relative_index]
+            if len(task.relative_steps) > self._max_steps or any(
+                (f and not 0.10 <= f <= self._max_segment_distance) or
+                (d and not 10 <= abs(d) <= 179) for f, d in task.relative_steps
+            ):
+                return (f"Error: each forward step must be 0.10–{self._max_segment_distance:g} m, "
+                        f"each turn 10–179 degrees, and the sequence at most {self._max_steps} steps.")
+            error = self._odom_error()
+            if error:
+                return error
+            odom = self._latest_odom
+            if odom is None or odom.frame_id != self._goal_frame_id:
+                return "Error: odometry frame mismatch."
+            yaw = odom.orientation.to_euler().z
+            if not all(math.isfinite(v) for v in (odom.position.x, odom.position.y, yaw)):
+                return "Error: non-finite odometry."
+            candidate_id = uuid.uuid4().hex
+            self._candidates[candidate_id] = _Candidate(candidate_id, task.task_id, "relative", 1.0,
+                odom.position.x + forward * math.cos(yaw), odom.position.y + forward * math.sin(yaw),
+                odom.position.z, yaw + math.radians(degrees), self._goal_frame_id)
+            return self._navigate_to_candidate(candidate_id, relative=True)
+
+    @skill
     def navigate_to_candidate(self, candidate_id: str) -> str | dict[str, Any]:
+        return self._navigate_to_candidate(candidate_id)
+
+    def _navigate_to_candidate(self, candidate_id: str, *, relative: bool = False) -> str | dict[str, Any]:
         """Navigate one bounded segment toward a candidate from the active task.
 
         Args:
@@ -799,6 +885,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         with self._task_lock:
             if self._task is not task or not task.active:
                 return "Error: navigation task cancelled or replaced."
+            if task.relative_request and not relative:
+                return "Error: other navigation is unavailable during a relative sequence."
             if task.inspection_attempted:
                 return "Error: inspection has started; navigation is unavailable."
             candidate = self._candidates.get(candidate_id)
@@ -861,6 +949,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 frame_id=self._goal_frame_id,
             )
             task.segment_start = (odom.position.x, odom.position.y)
+            task.segment_start_yaw = odom.orientation.to_euler().z
             task.segment_start_sample = self._latest_odom_received_monotonic
             task.last_motion_xy = task.segment_start
             task.last_motion_ts = odom.ts
@@ -875,7 +964,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             task.steps += 1
             step = task.steps
             try:
-                accepted = self._navigation_spec.set_goal(goal)
+                accepted = (self._navigation_spec.set_direct_goal(goal) if candidate.source == "relative"
+                            else self._navigation_spec.set_goal(goal))
             except Exception as exc:
                 task.segment_active = False
                 task.active = False
@@ -962,7 +1052,14 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 break
             try:
                 state = self._navigation_spec.get_state()
-                reached = self._navigation_spec.is_goal_reached()
+                if task.source == "relative":
+                    direct_result = self._navigation_spec.get_direct_goal_result()
+                    reached = direct_result == "arrived"
+                    if direct_result in ("idle", "obstacle_found", "error"):
+                        result, result_time = f"failed: {direct_result}", time.monotonic()
+                        break
+                else:
+                    reached = self._navigation_spec.is_goal_reached()
             except Exception:
                 result, result_time = "failed", time.monotonic()
                 break
@@ -981,14 +1078,14 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 if best_distance - distance >= 0.1:
                     best_distance, last_progress = distance, time.monotonic()
                 yaw = current.orientation.to_euler().z
-                if state == NavigationState.FOLLOWING_PATH.value and turn_yaw is not None:
+                if (state == NavigationState.FOLLOWING_PATH.value or task.source == "relative") and turn_yaw is not None:
                     delta = abs(math.atan2(math.sin(yaw - turn_yaw), math.cos(yaw - turn_yaw)))
                     if delta >= 0.05:
                         turn_yaw = yaw
                         if turn_progress < 2 * math.pi:
                             turn_progress += delta
                             last_progress = time.monotonic()
-                if travelled >= self._max_segment_distance:
+                if task.source != "relative" and travelled >= self._max_segment_distance:
                     result, result_time = "partial", time.monotonic()
                     break
                 if (
@@ -1007,13 +1104,16 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                     and math.hypot(
                         current.position.x - goal.position.x, current.position.y - goal.position.y
                     )
-                    <= 0.25
+                    <= (0.08 if task.source == "relative" else 0.25)
+                    and (task.source != "relative" or abs(math.atan2(
+                        math.sin(current.orientation.to_euler().z - goal.orientation.to_euler().z),
+                        math.cos(current.orientation.to_euler().z - goal.orientation.to_euler().z))) <= 0.10)
                 ):
                     result = "arrived"
                 else:
                     result = "failed: planner reported arrival away from this segment goal"
                 break
-            if saw_active and state in (NavigationState.IDLE.value, "idle"):
+            if task.source != "relative" and saw_active and state in (NavigationState.IDLE.value, "idle"):
                 result_time = time.monotonic()
                 current = self._latest_odom
                 if (
@@ -1047,7 +1147,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 if result != "partial":
                     task.failed_candidates.append(task.candidate_id or "")
                     task.failed_positions.append((goal.position.x, goal.position.y))
-                    if result == "failed: no progress" and task.recoveries < 1:
+                    if task.source != "relative" and result == "failed: no progress" and task.recoveries < 1:
                         task.recoveries += 1
                         task.phase = "recovering"
                     else:
@@ -1091,7 +1191,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                     task.phase = "failed"
                     result = "timed-out: task deadline expired"
                 elif task.steps >= self._max_steps and (
-                    result != "arrived" or (task.goal_type == "object" and task.source != "visual")
+                    result != "arrived" or (task.goal_type == "object" and task.source not in ("visual", "relative"))
                 ):
                     task.active = False
                     task.phase = "failed"
@@ -1123,18 +1223,25 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                     "final_pose": pose,
                     "path_progress": None,
                     "displacement": progress,
+                    "yaw_delta_rad": (math.atan2(
+                        math.sin(current.orientation.to_euler().z - task.segment_start_yaw),
+                        math.cos(current.orientation.to_euler().z - task.segment_start_yaw))
+                        if current is not None else None),
                     "travelled_distance": travelled,
                     "remaining_distance": remaining,
                     "allowed_next_actions": actions,
                     "observation_id": observation_id,
                 }
                 task.attempts.append(dict(task.last_result))
+                if task.source == "relative" and result == "arrived":
+                    task.relative_index += 1
                 if not task.active:
                     self._record_terminal(task)
                 message = self._result_text(task, step, result, pose, full_reached)
                 message += (
                     f" observation_id={observation_id}, segment_id={task.segment_id}, "
                     f"start_pose={task.segment_start}, displacement={progress}, travelled_distance={travelled}, "
+                    f"yaw_delta_rad={task.last_result['yaw_delta_rad']}, "
                     f"path_progress=unavailable, remaining_distance={remaining}, allowed_next_actions={actions}."
                 )
                 self._send_agent_message(message, image)
@@ -1174,6 +1281,15 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         remaining_steps = max(0, self._max_steps - task.steps)
         remaining_time = max(0.0, task.deadline - time.monotonic())
         can_continue = task.active and remaining_steps > 0 and remaining_time > 0.0
+        if task.source == "relative":
+            remaining = max(0, len(task.relative_steps) - task.relative_index)
+            if result == "arrived" and remaining:
+                action = f"Call move_relative for the next requested step; {remaining} steps remain."
+            elif result == "arrived":
+                action = "All requested steps completed; call finish_navigation_task(success=True), then report the image."
+            else:
+                action = "The sequence stopped; report the outcome."
+            return f"Relative segment result: status={result}, actual_final_pose={pose}, remaining_steps={remaining}. {action}"
         if can_continue and full and task.source == "frontier":
             next_action = "Inspect the image, finish if the target is confirmed, otherwise call search_frontiers for another unvisited point or finish with the coverage and limit reached."
         elif (
@@ -1376,6 +1492,16 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 self._record_terminal(task)
                 self._invalidate_callback(task.task_id)
                 return f"Task {task.task_id} finished without confirmation. {reason}".strip()
+            if task.relative_request:
+                if not task.relative_steps or task.relative_index != len(task.relative_steps):
+                    return "Error: relative sequence has not completed."
+                self._navigation_spec.cancel_goal()
+                task.active = False
+                task.phase = "completed"
+                task.verification = "geometric_confirmed"
+                self._record_terminal(task)
+                self._invalidate_callback(task.task_id)
+                return f"Task {task.task_id} completed; {reason}"
             if task.goal_type == "exploration":
                 if not reason.strip():
                     return "Error: exploration completion requires a coverage or limit reason."

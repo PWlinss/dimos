@@ -95,6 +95,14 @@ class ReplanningAStarPlanner(Module, NavigationInterface):
         return True
 
     @rpc
+    def set_direct_goal(self, goal: PoseStamped) -> bool:
+        return self._planner.handle_direct_goal(goal)
+
+    @rpc
+    def get_direct_goal_result(self) -> str:
+        return self._planner.get_direct_goal_result()
+
+    @rpc
     def get_state(self) -> NavigationState:
         return self._planner.get_state()
 

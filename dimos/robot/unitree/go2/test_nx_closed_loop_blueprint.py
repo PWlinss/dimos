@@ -65,6 +65,7 @@ def test_closed_loop_exposes_only_task_tools_and_prompt_describes_feedback() -> 
         "search_memory",
         "search_frontiers",
         "navigate_to_candidate",
+        "move_relative",
         "observe",
         "finish_navigation_task",
         "inspect_arrival",
