@@ -485,7 +485,11 @@ class GlobalPlanner(Resource):
             )
             return
 
-        if current_goal.position.distance(current_odom.position) < self._replan_goal_tolerance:
+        final_tolerance = self._global_config.planner_final_orientation_tolerance
+        yaw_aligned = final_tolerance is None or abs(
+            angle_diff(current_goal.orientation.euler[2], current_odom.orientation.euler[2])
+        ) < final_tolerance
+        if current_goal.position.distance(current_odom.position) < self._replan_goal_tolerance and yaw_aligned:
             self.cancel_goal(arrived=True)
             return
 

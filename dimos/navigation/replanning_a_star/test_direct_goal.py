@@ -156,3 +156,21 @@ def test_direct_rejects_busy_and_stale_normal_callbacks_do_not_interrupt():
         time.sleep(0.02)
     assert planner.get_direct_goal_result() == "obstacle_found"
     planner.stop()
+
+
+def test_replan_near_goal_requires_nx_final_heading(monkeypatch):
+    planner = GlobalPlanner(GlobalConfig(planner_final_orientation_tolerance=np.deg2rad(8)))
+    planner._current_goal = pose()
+    planner._current_odom = pose(yaw=np.deg2rad(15))
+    actions = []
+    monkeypatch.setattr(planner, "_plan_path", lambda: actions.append("plan"))
+    monkeypatch.setattr(planner, "cancel_goal", lambda **kwargs: actions.append(kwargs))
+    planner._replan_normal_path()
+    assert actions == ["plan"]
+    planner._current_odom = pose(yaw=np.deg2rad(7))
+    planner._replan_normal_path()
+    assert actions[-1] == {"arrived": True}
+    planner._global_config.planner_final_orientation_tolerance = None
+    planner._current_odom = pose(yaw=np.deg2rad(15))
+    planner._replan_normal_path()
+    assert actions[-1] == {"arrived": True}
