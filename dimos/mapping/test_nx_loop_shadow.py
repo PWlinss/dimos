@@ -288,7 +288,7 @@ def test_relocalization_retries_and_is_fixed(monkeypatch):
     mapper.config.publish_navigation = True
     mapper.navigation_odom, mapper.navigation_lidar = Output(), Output()
     mapper._navigation_correction = None
-    raw = types.SimpleNamespace(x=1., y=2., z=3., ts=100., yaw=0.4,
+    raw = types.SimpleNamespace(frame_id="odom", x=1., y=2., z=3., ts=100., yaw=0.4,
         orientation=types.SimpleNamespace(x=0.1, y=0.2, z=0.3, w=0.9))
     mapper._on_odom(raw)
     assert not mapper.navigation_odom.items
@@ -330,3 +330,10 @@ def test_relocalization_retries_and_is_fixed(monkeypatch):
     assert len(fresh.navigation_odom.items) == 1
     fresh._process(np.array([1., 2., 0.4]), scan, 100.27, 3.)
     assert len(fresh.navigation_lidar.items) == 2  # held scan still reaches navigation
+
+    raw.frame_id = "map"
+    fresh._on_odom(raw)
+    raw.frame_id = "odom"
+    raw.x = float("nan")
+    fresh._on_odom(raw)
+    assert len(fresh.navigation_odom.items) == 1

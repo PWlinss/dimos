@@ -188,14 +188,19 @@ class NXLoopShadowMapper(Module):
         with self._lock:
             self._latest_pose = pose
             correction = self._navigation_correction
-            if self.config.publish_navigation and correction is not None and not self._stopping:
-                xy = transform(np.array([[pose.x, pose.y]]), correction)[0]
-                q = pose.orientation
-                c, s = math.cos(correction[2] / 2), math.sin(correction[2] / 2)
-                self.navigation_odom.publish(PoseStamped(
-                    ts=pose.ts, frame_id="map", position=[xy[0], xy[1], pose.z],
-                    orientation=[c*q.x-s*q.y, s*q.x+c*q.y, c*q.z+s*q.w, c*q.w-s*q.z],
-                ))
+            if not (self.config.publish_navigation and correction is not None and not self._stopping):
+                return
+            q = pose.orientation
+            if pose.frame_id != "odom" or pose.ts is None or not np.isfinite(
+                [pose.ts, pose.x, pose.y, pose.z, q.x, q.y, q.z, q.w]
+            ).all():
+                return
+            xy = transform(np.array([[pose.x, pose.y]]), correction)[0]
+            c, s = math.cos(correction[2] / 2), math.sin(correction[2] / 2)
+            self.navigation_odom.publish(PoseStamped(
+                ts=pose.ts, frame_id="map", position=[xy[0], xy[1], pose.z],
+                orientation=[c*q.x-s*q.y, s*q.x+c*q.y, c*q.z+s*q.w, c*q.w-s*q.z],
+            ))
 
     def _on_lidar(self, scan):
         if scan.frame_id != "odom" or scan.ts is None:
@@ -367,9 +372,6 @@ class NXLoopShadowMapper(Module):
                         return
                     self._map_points = output
                     self._last_map_time = ts
-                with self._lock:
-                    if self._stopping:
-                        return
                     self.shadow_global_map.publish(
                         PointCloud2.from_numpy(output, frame_id="map", timestamp=ts)
                     )
@@ -392,12 +394,12 @@ class NXLoopShadowMapper(Module):
             correction = self._navigation_correction
             if correction is None or self._stopping:
                 return
-            points = scan.pointcloud_tensor.point["positions"].cpu().numpy()
-            points = points[np.isfinite(points).all(axis=1)]
-            mapped = np.column_stack((transform(points, correction), points[:, 2]))
-            self.navigation_lidar.publish(
-                PointCloud2.from_numpy(mapped, frame_id="map", timestamp=scan.ts)
-            )
+        points = scan.pointcloud_tensor.point["positions"].cpu().numpy()
+        points = points[np.isfinite(points).all(axis=1)]
+        mapped = np.column_stack((transform(points, correction), points[:, 2]))
+        self.navigation_lidar.publish(
+            PointCloud2.from_numpy(mapped, frame_id="map", timestamp=scan.ts)
+        )
 
     def _publish_pose(self, pose, ts, z, alignment):
         corrected = compose(alignment, compose(self._global, compose(self._local, pose)))
