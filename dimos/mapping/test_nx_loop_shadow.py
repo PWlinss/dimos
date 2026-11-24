@@ -218,6 +218,16 @@ def test_relocalization_retries_and_is_fixed(monkeypatch):
     frame(56.0, 8.2)
     assert len(attempts) == 2
 
+    # An aggregate graph jump is rejected while keyframes continue to collect.
+    old_global = mapper._global.copy()
+    count = len(mapper._poses)
+    proposed = types.SimpleNamespace(map_from_odom=old_global + [0, 0, 0.3],
+                                     loops=[(0, count, np.zeros(3), 3.0)])
+    monkeypatch.setattr(module, "replay", lambda *args, **kwargs: proposed)
+    frame(58.0, 8.8)
+    assert len(mapper._poses) == count + 1
+    assert mapper._result is old_result and np.array_equal(mapper._global, old_global)
+
     # Sub-threshold jitter must not run ICP or mutate the map; displacement
     # accumulates against the last accepted pose and eventually resumes tracking.
     monkeypatch.setattr(module, "replay", lambda *args, **kwargs: old_result)
@@ -232,15 +242,15 @@ def test_relocalization_retries_and_is_fixed(monkeypatch):
     recent = [p.copy() for p in mapper._recent]
     map_count = len(mapper.shadow_global_map.items)
     for i in range(1, 17):
-        frame(56.0 + i * 0.25, anchor[0] + 0.0001 * (i % 2))
+        frame(58.0 + i * 0.25, anchor[0] + 0.0001 * (i % 2))
     assert not calls and np.array_equal(mapper._local, local)
     assert all(np.array_equal(a, b) for a, b in zip(recent, mapper._recent, strict=True))
     assert len(mapper.shadow_global_map.items) == map_count
-    frame(60.25, anchor[0] + 0.006)
+    frame(62.25, anchor[0] + 0.006)
     assert not calls
-    frame(60.5, anchor[0] + 0.012)
+    frame(62.5, anchor[0] + 0.012)
     assert len(calls) == 1
-    frame(60.75, anchor[0] + 0.0121)
+    frame(62.75, anchor[0] + 0.0121)
     assert len(calls) == 1
 
     mapper._mismatch_since = 60.7

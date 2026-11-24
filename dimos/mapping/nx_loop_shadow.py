@@ -89,6 +89,7 @@ class NXLoopShadowMapper(Module):
         self._candidate = None
         self._tracked_pose = None
         self._last_diagnostic = 0.0
+        self._last_graph_rejection = 0.0
 
     def __getstate__(self):
         state = super().__getstate__()
@@ -118,6 +119,7 @@ class NXLoopShadowMapper(Module):
             self._mismatch_since = self._candidate = None
             self._tracked_pose = None
             self._last_diagnostic = 0.0
+            self._last_graph_rejection = 0.0
             self._local = np.zeros(3)
             self._global = np.zeros(3)
             self._busy = self._stopping = False
@@ -258,8 +260,20 @@ class NXLoopShadowMapper(Module):
                     graph_updated = False
                 else:
                     self._poses, self._scans = poses, scans
-                    self._result = result
-                    self._global = result.map_from_odom
+                    before = compose(self._global, local_pose)
+                    proposed = compose(result.map_from_odom, local_pose)
+                    shift = np.linalg.norm(proposed[:2] - before[:2])
+                    yaw = math.atan2(math.sin(proposed[2] - before[2]),
+                                     math.cos(proposed[2] - before[2]))
+                    if shift > 0.8 or abs(yaw) > math.radians(10):
+                        graph_updated = False
+                        if ts - self._last_graph_rejection >= 5.0:
+                            logger.info("NX shadow graph rejected shift=%.3f yaw=%.3f loops=%s",
+                                        shift, yaw, [(i, j) for i, j, _, _ in result.loops])
+                            self._last_graph_rejection = ts
+                    else:
+                        self._result = result
+                        self._global = result.map_from_odom
                     if len(poses) == self.config.max_keyframes:
                         logger.info(
                             "NX shadow graph keyframe limit reached; local tracking continues"

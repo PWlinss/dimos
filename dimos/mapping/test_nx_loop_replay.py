@@ -64,3 +64,28 @@ def test_replay_and_cli(tmp_path):
             int(data["graph_revision"]),
         )
         np.testing.assert_allclose(resolved, data["projected_tags"])
+
+
+def test_loop_rejects_wrong_yaw_and_inconsistent_reverse(monkeypatch):
+    import types
+    import dimos.mapping.nx_loop_replay as module
+
+    poses = np.zeros((6, 3))
+    scans = [np.zeros((40, 3)) for _ in poses]
+    def match(pose):
+        return types.SimpleNamespace(inliers=40, inlier_ratio=1.0, rmse=0.01,
+                                     map_from_odom=np.array(pose))
+    calls = []
+    def align(*args):
+        calls.append(1)
+        return match([0, 0, 0.25])
+    monkeypatch.setattr(module, "align_cloud", align)
+    assert not replay(poses, scans).loops
+    assert len(calls) == 1
+    calls.clear()
+    def inconsistent(*args):
+        calls.append(1)
+        return match([0, 0, 0.08] if len(calls) == 1 else [0, 0, 0.03])
+    monkeypatch.setattr(module, "align_cloud", inconsistent)
+    assert not replay(poses, scans).loops
+    assert len(calls) == 2
