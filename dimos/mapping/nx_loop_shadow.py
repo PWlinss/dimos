@@ -27,7 +27,6 @@ from dimos.core.stream import In, Out
 from dimos.mapping.nx_loop_backend import (
     align_cloud,
     compose,
-    inverse,
     load_reference,
     save_reference,
     transform,
@@ -187,7 +186,7 @@ class NXLoopShadowMapper(Module):
                 match = align_cloud(
                     points, np.concatenate(self._recent), local, max_distance=0.5, iterations=20
                 )
-                accepted = self._acceptable(match, local)
+                accepted = self._acceptable(match, local, pose)
                 if not accepted:
                     if self._mismatch_since is None:
                         self._mismatch_since = ts
@@ -201,7 +200,7 @@ class NXLoopShadowMapper(Module):
                             match = align_cloud(
                                 points, candidate[2], local, max_distance=0.5, iterations=20
                             )
-                            accepted = self._acceptable(match, local)
+                            accepted = self._acceptable(match, local, pose)
                             reseeded = accepted
                         if not accepted:
                             predicted = np.column_stack((transform(points, local), points[:, 2]))
@@ -227,13 +226,20 @@ class NXLoopShadowMapper(Module):
             graph_updated = accepted and graph_due and len(self._poses) < self.config.max_keyframes
             if graph_updated:
                 poses, scans = [*self._poses, local_pose], [*self._scans, local_points]
-                result = replay(poses, scans, max_points=self.config.max_points)
-                self._poses, self._scans = poses, scans
-                self._result = result
-                self._global = result.map_from_odom
                 self._last_time = ts
-                if len(poses) == self.config.max_keyframes:
-                    logger.info("NX shadow graph keyframe limit reached; local tracking continues")
+                try:
+                    result = replay(poses, scans, max_points=self.config.max_points)
+                except RuntimeError:
+                    logger.exception("NX shadow graph optimization failed; retaining last graph")
+                    graph_updated = False
+                else:
+                    self._poses, self._scans = poses, scans
+                    self._result = result
+                    self._global = result.map_from_odom
+                    if len(poses) == self.config.max_keyframes:
+                        logger.info(
+                            "NX shadow graph keyframe limit reached; local tracking continues"
+                        )
             if self._result is None:
                 return
             corrected = compose(alignment, compose(self._global, local_pose))
@@ -276,20 +282,22 @@ class NXLoopShadowMapper(Module):
                 self._busy = False
 
     @staticmethod
-    def _acceptable(match, initial):
-        innovation = compose(inverse(initial), match.map_from_odom)
+    def _acceptable(match, initial, pose):
+        predicted = compose(initial, pose)
+        corrected = compose(match.map_from_odom, pose)
+        angle = corrected[2] - predicted[2]
         return (
             match.inliers >= 30
             and match.inlier_ratio >= 0.55
             and match.rmse <= 0.15
-            and np.linalg.norm(innovation[:2]) <= 0.3
-            and abs(innovation[2]) <= 0.2
+            and np.linalg.norm(corrected[:2] - predicted[:2]) <= 0.3
+            and abs(math.atan2(math.sin(angle), math.cos(angle))) <= 0.2
         )
 
     @rpc
     def save_shadow_reference(self, path: str) -> str:
         with self._lock:
-            if self._result is None:
+            if self._map_points is None:
                 raise RuntimeError("No aligned shadow map is available")
             points = self._map_points
         save_reference(path, points)

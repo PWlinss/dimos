@@ -20,6 +20,7 @@ import sys
 import types
 
 import numpy as np
+import pytest
 
 
 def test_relocalization_retries_and_is_fixed(monkeypatch):
@@ -176,3 +177,36 @@ def test_relocalization_retries_and_is_fixed(monkeypatch):
         module.compose(mapper._global, module.compose(mapper._local, [7.7, 0, 0])),
     )
     assert np.allclose(mapper.shadow_map_odom.items[-1].position[:2], expected[:2])
+
+    # A rotation around a distant robot has a large origin translation but
+    # small local innovation; a large robot displacement must still fail.
+    pose = np.array([100.0, 0.0, 0.0])
+    correction = np.array([100.0 - 100.0 * np.cos(0.1), -100.0 * np.sin(0.1), 0.1])
+    good = types.SimpleNamespace(inliers=100, inlier_ratio=1.0, rmse=0.01, map_from_odom=correction)
+    assert mapper._acceptable(good, np.zeros(3), pose)
+    good.map_from_odom = correction + [0.5, 0, 0]
+    assert not mapper._acceptable(good, np.zeros(3), pose)
+
+    saved = mapper._map_points
+    mapper._map_points = None
+    with pytest.raises(RuntimeError, match="No aligned shadow map"):
+        mapper.save_shadow_reference("unused.npz")
+    mapper._map_points = saved
+
+    mapper.config.max_keyframes = 40
+    old_result = mapper._result
+    old_pose_count = len(mapper.shadow_map_odom.items)
+    attempts = []
+
+    def failed_replay(*args, **kwargs):
+        attempts.append(1)
+        raise RuntimeError("optimizer failed")
+
+    monkeypatch.setattr(module, "replay", failed_replay)
+    frame(54.0, 8.0)
+    assert mapper._result is old_result and len(attempts) == 1
+    assert len(mapper.shadow_map_odom.items) == old_pose_count + 1
+    frame(54.5, 8.1)
+    assert len(attempts) == 1 and len(mapper.shadow_map_odom.items) == old_pose_count + 2
+    frame(56.0, 8.2)
+    assert len(attempts) == 2
