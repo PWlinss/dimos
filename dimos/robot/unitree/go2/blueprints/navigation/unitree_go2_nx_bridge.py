@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 from collections import deque
+import math
 import os
 import time
 from typing import Any
@@ -108,7 +109,7 @@ _rerun_image_interval = _float("DIMOS_NX_RERUN_IMAGE_INTERVAL", 0.2)
 _rerun_pointcloud_interval = _float(
     "DIMOS_NX_RERUN_POINTCLOUD_INTERVAL", _rerun_heavy_interval
 )
-_planner_linear_speed = _float("DIMOS_NX_PLANNER_LINEAR_SPEED", 0.4)
+_planner_linear_speed = _float("DIMOS_NX_PLANNER_LINEAR_SPEED", 0.5)
 _planner_angular_speed = _float("DIMOS_NX_PLANNER_ANGULAR_SPEED", 1.2)
 _costmap_algo = os.getenv("DIMOS_NX_COSTMAP_ALGO", "general")
 
@@ -558,7 +559,9 @@ def make_unitree_go2_nx_bridge(world_frame_id: str, *, publish_raw_lidar: bool =
             n_workers=6,
             robot_model="unitree_go2",
             planner_robot_speed=_planner_linear_speed,
-            planner_min_linear_velocity=_planner_linear_speed,
+            planner_min_linear_velocity=min(0.4, _planner_linear_speed),
+            planner_final_orientation_tolerance=math.radians(8),
+            planner_final_rotation_speed_cap=0.35,
             planner_proportional_tracking=True,
             planner_min_angular_velocity=_planner_angular_speed,
             planner_max_angular_velocity=_planner_angular_speed,
@@ -613,7 +616,9 @@ unitree_go2_nx_map_bridge = (
         n_workers=5,
         robot_model="unitree_go2",
         planner_robot_speed=_planner_linear_speed,
-        planner_min_linear_velocity=_planner_linear_speed,
+        planner_min_linear_velocity=min(0.4, _planner_linear_speed),
+        planner_final_orientation_tolerance=math.radians(8),
+        planner_final_rotation_speed_cap=0.35,
         planner_proportional_tracking=True,
         planner_min_angular_velocity=_planner_angular_speed,
         planner_max_angular_velocity=_planner_angular_speed,

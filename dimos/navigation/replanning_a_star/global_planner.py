@@ -395,7 +395,7 @@ class GlobalPlanner(Resource):
                 and abs(
                     angle_diff(current_goal.orientation.euler[2], current_odom.orientation.euler[2])
                 )
-                < self._rotation_tolerance
+                < (self._global_config.planner_final_orientation_tolerance or self._rotation_tolerance)
             ):
                 logger.info("Close enough to goal. Accepting as arrived.")
                 with self._command_lock:
@@ -528,6 +528,8 @@ class GlobalPlanner(Resource):
             return
 
         resampled_path = smooth_resample_path(path, current_goal, 0.1)
+        if self._global_config.planner_final_orientation_tolerance is not None and resampled_path.poses:
+            resampled_path.poses[-1].orientation = current_goal.orientation
 
         self.path.on_next(resampled_path)
 

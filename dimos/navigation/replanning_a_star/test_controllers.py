@@ -87,3 +87,27 @@ def test_proportional_tracking_preserves_stationary_turn_floor() -> None:
     turning = controller.advance(np.array([-1.0, 0.0]), odom)
     assert turning.linear.x == 0
     assert abs(turning.angular.z) == pytest.approx(1.2)
+
+
+def test_final_heading_precision_and_speed() -> None:
+    import math
+    from dimos.msgs.nav_msgs import Path
+
+    config = GlobalConfig(planner_final_orientation_tolerance=math.radians(8),
+                          planner_final_rotation_speed_cap=0.35,
+                          planner_robot_speed=0.5, planner_min_linear_velocity=0.4,
+                          planner_min_angular_velocity=1.2, planner_max_angular_velocity=1.2)
+    planner = LocalPlanner(config, NavigationMap(config), goal_tolerance=0.2)
+    planner._path = Path(poses=[PoseStamped(orientation=(0, 0, 0, 1))])
+    def odom(yaw: float) -> PoseStamped:
+        return PoseStamped(orientation=(0, 0, math.sin(yaw / 2), math.cos(yaw / 2)))
+    planner._current_odom = odom(math.radians(15))
+    assert abs(planner._compute_final_rotation().angular.z) == pytest.approx(0.35)
+    assert planner._state != "arrived"
+    planner._current_odom = odom(math.radians(7))
+    assert planner._compute_final_rotation().angular.z == 0
+    assert planner._state == "arrived"
+    assert planner._orientation_tolerance == 0.35
+    controller = planner._controller
+    assert controller.advance(np.array([1.0, 0.0]), odom(0)).linear.x == pytest.approx(0.5)
+    assert controller.advance(np.array([1.0, 0.0]), odom(0.5)).linear.x < 0.5
