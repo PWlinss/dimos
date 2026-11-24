@@ -93,4 +93,5 @@ def inspect_question(model: str, image: Image, location: str, question: str) -> 
     except (TypeError, KeyError, ValueError) as exc:
         raise ValueError("视觉问题模型返回格式无效") from exc
     answer = answer.strip() if answerable else "无法判断"
-    return f"地点：{location}\n问题：{question}\n回答：{answer}\n证据：{evidence.strip()}"
+    location_line = f"地点：{location}\n" if location else ""
+    return f"{location_line}问题：{question}\n回答：{answer}\n证据：{evidence.strip()}"

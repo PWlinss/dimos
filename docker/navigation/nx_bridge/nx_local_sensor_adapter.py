@@ -13,6 +13,11 @@ from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import PointCloud2
 from unitree_go.msg import SportModeState
 
+try:
+    from unitree_go.msg import LowState
+except ImportError:
+    LowState = None
+
 from robot_clock_sync import (
     ClockCalibrator,
     SourceStampGuard,
@@ -27,6 +32,8 @@ from robot_clock_sync import (
 _DEFAULT_SNAPSHOT = "/tmp/dimos_nx_local_adapter_clock.json"
 _DEFAULT_SPORT_MODE_FILE = "/tmp/dimos_nx_sport_mode.json"
 _SPORT_MODE_WRITE_INTERVAL_SEC = 0.2
+_DEFAULT_BATTERY_FILE = "/tmp/dimos_nx_battery_state.json"
+_BATTERY_WRITE_INTERVAL_SEC = 2.0
 
 
 class NxLocalSensorAdapter(Node):
@@ -35,6 +42,7 @@ class NxLocalSensorAdapter(Node):
     def __init__(self) -> None:
         super().__init__("nx_local_sensor_adapter")
         self.declare_parameter("sport_state_topic", "/sportmodestate")
+        self.declare_parameter("low_state_topic", "/lf/lowstate")
         self.declare_parameter("cloud_topic", "/utlidar/cloud_deskewed")
         self.declare_parameter("pose_topic", "/utlidar/robot_pose")
         self.declare_parameter("output_cloud_topic", "/dimos/registered_scan")
@@ -60,6 +68,8 @@ class NxLocalSensorAdapter(Node):
         self._pose_guard = SourceStampGuard()
         self._last_drop_log = 0.0
         self._last_sport_mode_write = 0.0
+        self._last_battery_write = 0.0
+        self._battery_path = os.environ.get("DIMOS_NX_BATTERY_STATE_FILE") or _DEFAULT_BATTERY_FILE
 
         cloud_input_qos = QoSProfile(depth=5)
         cloud_input_qos.reliability = ReliabilityPolicy.BEST_EFFORT
@@ -77,6 +87,11 @@ class NxLocalSensorAdapter(Node):
             self._on_sport_state,
             10,
         )
+        if LowState is not None:
+            self.create_subscription(
+                LowState, str(self.get_parameter("low_state_topic").value),
+                self._on_low_state, cloud_input_qos,
+            )
         self.create_subscription(
             PointCloud2,
             str(self.get_parameter("cloud_topic").value),
@@ -137,6 +152,23 @@ class NxLocalSensorAdapter(Node):
             self._warn_drop(f"failed to write SportModeState mode snapshot: {error}")
             return
         self._last_sport_mode_write = now
+
+    def _on_low_state(self, message) -> None:
+        now = time.monotonic()
+        if self._last_battery_write and now - self._last_battery_write < _BATTERY_WRITE_INTERVAL_SEC:
+            return
+        try:
+            soc = message.bms_state.soc
+            boot_id = _read_boot_id()
+            if isinstance(soc, bool) or not isinstance(soc, int) or not 0 <= soc <= 100 or not boot_id:
+                return
+            atomic_write_snapshot(self._battery_path, {
+                "soc_percent": soc, "boot_id": boot_id, "received_monotonic": now,
+            })
+        except (AttributeError, TypeError, ValueError, OSError) as error:
+            self._warn_drop(f"failed to capture LowState battery snapshot: {error}")
+            return
+        self._last_battery_write = now
 
     def _mapped_stamp(self, message, guard: SourceStampGuard) -> Time:
         sec = int(message.header.stamp.sec)

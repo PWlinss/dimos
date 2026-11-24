@@ -1192,3 +1192,127 @@ def test_relative_direct_idle_stops_sequence() -> None:
     finally:
         stop.set()
         thread.join(timeout=1)
+
+
+def test_patrol_validates_route_and_advances_in_order(monkeypatch):
+    from dimos.agents.skills import site_inspection
+    locations = [{"name": name, "position": {"x": 0, "y": 0}, "coordinate_frame": "odom"}
+                 for name in ("甲", "乙")]
+    skill = _skill(locations=locations)
+    skill._verifier_model = "model"
+    skill._wait_for_post_result_image = lambda *args: FakeImage()
+    skill._last_human_input = "巡检甲和乙，检查门是否关闭"
+    missing = skill.start_patrol(["甲", "不存在"])
+    assert "Error" in missing and skill._task is None
+    result = skill.start_patrol(["甲", "乙"], ["", "检查门是否关闭"])
+    assert result["__dimos_yield_segment__"]
+    task = skill._task
+    assert len(skill._navigation_spec.goals) == 1
+    assert "Error" in skill.navigate_to_candidate(task.patrol[1][1])
+    assert skill._agent_spec.event.wait(2)
+    with skill._task_lock:
+        assert task.last_result["status"] == "arrived" and not task.segment_active
+    monkeypatch.setattr(site_inspection, "inspect_site", lambda *args: "正常")
+    sent = []
+    monkeypatch.setattr(skill, "_navigate_to_candidate", lambda candidate_id: (
+        sent.append(candidate_id) or {"__dimos_yield_segment__": True, "message": "started"}
+    ))
+    advanced = skill.inspect_arrival()
+    assert advanced["__dimos_yield_segment__"] and "乙" in advanced["message"]
+    assert sent == [task.patrol[1][1]]
+    assert task.query == "乙" and task.inspection_question == "检查门是否关闭"
+    assert skill.get_navigation_snapshot()["patrol_reports"] == ["甲: 正常"]
+    task.candidate_id = task.patrol[1][1]
+    task.last_result = {"status": "arrived", "full_candidate_reached": True}
+    monkeypatch.setattr(site_inspection, "inspect_question", lambda *args: "已关闭")
+    final = skill.inspect_arrival()
+    assert final["dimos_terminal"] and "甲: 正常" in final["message"] and "乙: 已关闭" in final["message"]
+
+
+def test_patrol_rejects_negated_home_and_relative_request():
+    skill = _skill()
+    skill._last_human_input = "巡检甲，不要返回家"
+    assert "negated" in skill.start_patrol(["甲"], return_home="家")
+    skill._last_human_input = "巡检甲，don't return home"
+    assert "negated" in skill.start_patrol(["甲"], return_home="home")
+    skill._last_human_input = "前进一米再巡检甲"
+    assert "relative" in skill.start_patrol(["甲"])
+    assert skill._task is None
+
+
+def test_patrol_does_not_advance_after_cancel_during_inspection(monkeypatch):
+    from dimos.agents.skills import site_inspection
+    skill, task = _inspection_task()
+    task.patrol = [("机房", task.candidate_id), ("乙", "next")]
+    task.patrol_questions = ["", ""]
+    called = []
+    def inspect(*args):
+        skill._stop_navigation()
+        return "正常"
+    monkeypatch.setattr(site_inspection, "inspect_site", inspect)
+    monkeypatch.setattr(skill, "_navigate_to_candidate", lambda *args: called.append(args))
+    assert "cancelled" in skill.inspect_arrival()
+    assert not called and not task.active
+
+
+def test_patrol_records_failure_and_completed_reports(monkeypatch, tmp_path):
+    import json
+    from dimos.agents.skills import site_inspection
+    skill, task = _inspection_task()
+    task.patrol = [("机房", task.candidate_id), ("乙", "next")]
+    task.patrol_questions = ["", ""]
+    monkeypatch.setattr(site_inspection, "inspect_site", lambda *args: "正常")
+    monkeypatch.setattr(skill, "_navigate_to_candidate", lambda *args: "Error: planner rejected")
+    result = skill.inspect_arrival()
+    assert result["dimos_terminal"] and "planner rejected" in result["message"]
+    assert not task.active and task.phase == "failed"
+    record = json.loads(next((tmp_path / "navlogs").rglob("*.jsonl")).read_text(encoding="utf-8"))
+    assert record["patrol"]["current_place"] == "乙"
+    assert record["patrol"]["reports"] == ["机房: 正常"]
+
+
+def test_patrol_automatically_navigates_next_place_and_home(monkeypatch):
+    from dimos.agents.skills import site_inspection
+    skill, task = _inspection_task()
+    second = skill._add_candidate(task, "saved_location", 1.0, {
+        "pos_x": 0, "pos_y": 0, "coordinate_frame": "odom"
+    })
+    home = skill._add_candidate(task, "saved_location", 1.0, {
+        "pos_x": 0, "pos_y": 0, "coordinate_frame": "odom"
+    })
+    task.patrol = [("机房", task.candidate_id), ("乙", second.candidate_id), ("家", home.candidate_id)]
+    task.patrol_questions = ["", ""]
+    task.patrol_return_home = True
+    monkeypatch.setattr(site_inspection, "inspect_site", lambda model, image, place: f"{place}正常")
+    result = skill.inspect_arrival()
+    assert result["__dimos_yield_segment__"] and len(skill._navigation_spec.goals) == 1
+    assert skill._agent_spec.event.wait(2)
+    with skill._task_lock:
+        assert task.last_result["status"] == "arrived" and not task.segment_active
+    skill._agent_spec.event.clear()
+    result = skill.inspect_arrival()
+    assert result["__dimos_yield_segment__"] and len(skill._navigation_spec.goals) == 2
+    assert skill._agent_spec.event.wait(2)
+    with skill._task_lock:
+        assert task.last_result["status"] == "arrived" and not task.segment_active
+    result = skill.inspect_arrival()
+    assert result["dimos_terminal"] and "机房正常" in result["message"]
+    assert "乙正常" in result["message"] and "家: 已返回" in result["message"]
+
+
+def test_patrol_rejects_reordered_questions():
+    skill = _skill()
+    skill._last_human_input = "巡检甲检查门，巡检乙检查灯"
+    assert "order" in skill.start_patrol(["甲", "乙"], ["检查灯", "检查门"])
+    assert skill._task is None and not skill._navigation_spec.goals
+
+
+def test_patrol_visual_questions_and_return_home_phrase():
+    locations = [{"name": name, "position": {"x": 0, "y": 0}, "coordinate_frame": "odom"}
+                 for name in ("A", "B", "home")]
+    skill = _skill(locations=locations)
+    skill._wait_for_post_result_image = lambda *args: FakeImage()
+    skill._last_human_input = "先去A看看门，再去B看看通道，完成后回 home"
+    result = skill.start_patrol(["A", "B"], ["看看门", "看看通道"], "home")
+    assert result["__dimos_yield_segment__"]
+    assert [name for name, _ in skill._task.patrol] == ["A", "B", "home"]

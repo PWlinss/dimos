@@ -244,3 +244,29 @@ def test_socketio_posture_set_authenticates_gates_and_only_reports_local_submiss
     assert "unconfirmed" in sent["error"] and submitted == ["sit"]
     limited = asyncio.run(handler(fake, "sid", {"action": "sit", "token": "mock-token"}))
     assert limited["ok"] is False and len(submitted) == 1
+
+
+def test_native_sensor_adapter_battery_snapshot_throttles_and_rejects_invalid_soc():
+    moment = [20.0]
+    writes = []
+    callback = _extract_method(
+        HERE / "nx_local_sensor_adapter.py", "NxLocalSensorAdapter", "_on_low_state",
+        {"time": SimpleNamespace(monotonic=lambda: moment[0]),
+         "atomic_write_snapshot": lambda path, snapshot: writes.append((path, snapshot)),
+         "_read_boot_id": lambda: "test-boot", "_BATTERY_WRITE_INTERVAL_SEC": 2.0},
+    )
+    fake = SimpleNamespace(_battery_path="battery.json", _last_battery_write=0.0,
+                           _warn_drop=lambda message: None)
+    message = SimpleNamespace(bms_state=SimpleNamespace(soc=42))
+    callback(fake, message)
+    moment[0] = 21.0
+    callback(fake, message)
+    moment[0] = 22.1
+    for value in (255, 42.5, True):
+        message.bms_state.soc = value
+        callback(fake, message)
+    assert writes == [("battery.json", {"soc_percent": 42, "boot_id": "test-boot",
+                                        "received_monotonic": 20.0})]
+    message.bms_state.soc = 0
+    callback(fake, message)
+    assert len(writes) == 2 and writes[1][1]["soc_percent"] == 0

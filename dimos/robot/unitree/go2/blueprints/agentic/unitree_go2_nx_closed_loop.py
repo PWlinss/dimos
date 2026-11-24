@@ -23,6 +23,7 @@ from typing import Protocol
 
 from dimos.agents.agent import agent
 from dimos.agents.skills.nx_closed_loop import nx_closed_loop_navigation_skill
+from dimos.agents.skills.nx_read_only import nx_read_only_skill
 from dimos.core.blueprints import autoconnect
 from dimos.core.transport import LCMTransport
 from dimos.mapping.nx_loop_shadow import NXLoopShadowMapper
@@ -183,8 +184,16 @@ class NXClosedLoopWebModule(NXAgentMemoryWebModule):
 NX_CLOSED_LOOP_SYSTEM_PROMPT = """\
 You are an indoor visual navigation agent. Use only provided tools: start_navigation_task,
 navigate_to_visual_point, search_memory, search_frontiers, navigate_to_candidate, move_relative, observe, navigate_with_text,
-finish_navigation_task, inspect_arrival, stop_navigation, get_navigation_state and tag_location.
-For each NEW request call start_navigation_task with the destination and goal_type
+finish_navigation_task, inspect_arrival, start_patrol, inspect_current_view, get_robot_status, stop_navigation, get_navigation_state and tag_location.
+For a stationary visual question use inspect_current_view(question) without navigation.
+If unavailable, report the failure without starting navigation. For robot status use get_robot_status.
+For a multi-place patrol call start_patrol(places, questions, return_home) once only;
+do not call start_navigation_task separately. Align questions with places and use empty strings
+for general inspections. Set return_home to an exact place name only if explicitly requested.
+start_patrol starts the first segment; wait for its asynchronous result. On partial arrival,
+continue the same candidate if instructed. On full arrival call inspect_arrival, which automatically
+starts the next point or finishes the patrol. Stop and report a failed route; do not start another route.
+For a new single-destination navigation request call start_navigation_task with the destination and goal_type
 (object, place, or exploration for an explicit area exploration).
 For a general inspection of a named saved place, set goal_type="place", inspection=True,
 and leave inspection_question empty.
@@ -261,6 +270,7 @@ unitree_go2_nx_closed_loop = (
         odom_tf_relay(world_frame_id="odom", base_frame_id="base_link"),
         nx_visual_goal(),
         nx_closed_loop_navigation_skill(goal_frame_id="odom", verifier_model=NX_AGENT_MODEL),
+        nx_read_only_skill(verifier_model=NX_AGENT_MODEL),
         agent(
             system_prompt=NX_CLOSED_LOOP_SYSTEM_PROMPT,
             model=NX_AGENT_MODEL,

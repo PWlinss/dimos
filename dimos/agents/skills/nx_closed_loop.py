@@ -130,6 +130,11 @@ class _Task:
     inspection: bool = False
     inspection_question: str = ""
     inspection_attempted: bool = False
+    patrol: list[tuple[str, str]] = field(default_factory=list)
+    patrol_index: int = 0
+    patrol_questions: list[str] = field(default_factory=list)
+    patrol_reports: list[str] = field(default_factory=list)
+    patrol_return_home: bool = False
     relative_request: bool = False
     relative_steps: list[tuple[float, float]] = field(default_factory=list)
     relative_index: int = 0
@@ -291,6 +296,13 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             "verification": task.verification,
             "recorded_at": time.time(),
         }
+        if task.patrol:
+            record["patrol"] = {
+                "places": [name for name, _ in task.patrol],
+                "index": task.patrol_index,
+                "current_place": task.query,
+                "reports": list(task.patrol_reports),
+            }
         try:
             directory.mkdir(parents=True, exist_ok=True)
             with (directory / f"{task.session_id}.jsonl").open("a", encoding="utf-8") as stream:
@@ -379,6 +391,9 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             return {
                 "task_id": task.task_id,
                 "goal": task.query,
+                "patrol_places": [name for name, _ in task.patrol],
+                "patrol_index": task.patrol_index,
+                "patrol_reports": list(task.patrol_reports),
                 "phase": task.phase,
                 "scene_id": task.scene_id,
                 "active": task.active,
@@ -488,6 +503,108 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 "text": f"Task {task.task_id}, observation_id={observation_id}. No memory search or motion. Select a visible target or search memory if needed.",
                 "image": image.agent_encode(),
             }
+
+    @skill
+    def start_patrol(self, places: list[str], questions: list[str] | None = None, return_home: str = "") -> Any:
+        """Inspect saved places in order; optionally return to an explicitly named saved home.
+
+        Args:
+            places: Exact saved place names in the order requested by the user.
+            questions: Questions aligned with places; empty entries request the standard report.
+            return_home: Exact saved home name only when the user explicitly asks to return there.
+        """
+        with self._task_lock:
+            text = self._last_human_input.casefold()
+            input_generation = self._human_input_count
+        if _is_relative_request(text):
+            return "Error: relative movement cannot be combined with a patrol."
+        names = [name.strip() for name in places]
+        home = return_home.strip()
+        questions = questions or [""] * len(names)
+        if (len(questions) != len(names) or any(not isinstance(q, str) for q in questions)):
+            return "Error: questions must align with places."
+        if (not names or any(not name or name.casefold() not in text for name in names)
+                or any(q and q.casefold() not in text for q in questions)
+                or (any(questions) and re.search(r"(?:不要|不用|无需|禁止|别).{0,6}(?:看|确认|查看|观察|判断|检查)|(?:do not|don't|never|no|without)\s+(?:look|check|confirm|observe)", text))
+                or (not re.search(r"巡检|巡视|检查|inspect", text)
+                    and (not all(questions) or not re.search(
+                        r"看|确认|查看|观察|判断|look|check|confirm|observe", text
+                    )))
+                or re.search(r"(?:不要|不用|无需|禁止|别).{0,6}(?:巡检|巡视|检查)|(?:do not|don't|never|no|without)\s+(?:an?\s+)?inspect", text)):
+            return "Error: provide the explicitly requested ordered places and inspection."
+        if home and re.search(
+            r"(?:不|不要|不用|无需|禁止|别)\s*(?:再|要)?\s*(?:回|返回|回到)|"
+            r"(?:do not|don't|never|no)\s+(?:go\s+back|return)", text
+        ):
+            return "Error: return home was negated; no motion sent."
+        offset = 0
+        for name in names:
+            position = text.find(name.casefold(), offset)
+            if position < 0:
+                return "Error: places must follow the order in the user request."
+            offset = position + len(name)
+        if home and not re.search(
+            r"(?:返回|回到|回|return(?:\s+to)?|go\s+back(?:\s+to)?)\s*"
+            + re.escape(home.casefold()), text[offset:]
+        ):
+            return "Error: explicitly request return to the named place after the patrol places."
+        question_offset = 0
+        for question in questions:
+            if question:
+                position = text.find(question.casefold(), question_offset)
+                if position < 0:
+                    return "Error: inspection questions must follow the order in the user request."
+                question_offset = position + len(question)
+        if len(names) + bool(home) > self._max_steps:
+            return "Error: route exceeds the task segment budget."
+        if not os.getenv("DIMOS_NX_SCENE_MEMORY") and any(
+            name not in getattr(self, "_session_tags", {}) for name in names + ([home] if home else [])
+        ):
+            return "Error: no selected scene memory for the entire route."
+        try:
+            rows = self._spatial_memory.get_visualization_snapshot().get("locations", [])
+            metadata = []
+            for name in names + ([home] if home else []):
+                matches = [row for row in rows if isinstance(row, dict) and row.get("name") == name]
+                if len(matches) != 1:
+                    return f"Error: saved place {name} is missing or ambiguous; no motion sent."
+                metadata.append(self._exact_tag_metadata(name, matches[0]))
+        except Exception:
+            return "Error: could not validate the complete route; no motion sent."
+        if not self._skill_started:
+            return "Error: navigation is not started."
+        error = self._odom_error()
+        if error:
+            return error
+        with self._task_lock:
+            if self._turn_fenced or self._human_input_count != input_generation:
+                return "Error: patrol request changed or was cancelled; no motion sent."
+            task = self._new_task(names[0])
+            if task is None:
+                return "Error: a navigation task has already started for the current user request."
+            task.goal_type = "place"
+            task.inspection = True
+            task.inspection_question = questions[0]
+            candidates = [self._add_candidate(task, "saved_location", 1.0, item) for item in metadata]
+            if any(candidate is None for candidate in candidates):
+                return self._close_without_motion(task, "Error: route has invalid geometry; no motion sent.")
+            task.patrol = list(zip(
+                names + ([home] if home else []),
+                [candidate.candidate_id for candidate in candidates],
+            ))
+            task.patrol_questions = questions
+            task.patrol_return_home = bool(home)
+            result = self._navigate_to_candidate(task.patrol[0][1])
+            if isinstance(result, dict) and result.get("__dimos_yield_segment__"):
+                result["message"] = f"Validated patrol; first place: {task.query}. " + result["message"]
+                return result
+            if task.active:
+                task.active = False
+                task.phase = "failed"
+                task.last_result = {"status": "failed", "reason": str(result)}
+                self._record_terminal(task)
+            self._invalidate_callback(task.task_id)
+            return {"dimos_terminal": True, "message": f"{task.query}: {result}"}
 
     @skill
     def navigate_to_visual_point(self, observation_id: str, point: list[float]) -> str | dict[str, Any]:
@@ -885,8 +1002,12 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         with self._task_lock:
             if self._task is not task or not task.active:
                 return "Error: navigation task cancelled or replaced."
+            if task.patrol and (self._turn_fenced or task.input_generation != self._human_input_count):
+                return "Error: patrol cancelled or user request changed."
             if task.relative_request and not relative:
                 return "Error: other navigation is unavailable during a relative sequence."
+            if task.patrol and candidate_id != task.patrol[task.patrol_index][1]:
+                return "Error: patrol must follow the validated route."
             if task.inspection_attempted:
                 return "Error: inspection has started; navigation is unavailable."
             candidate = self._candidates.get(candidate_id)
@@ -1147,7 +1268,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 if result != "partial":
                     task.failed_candidates.append(task.candidate_id or "")
                     task.failed_positions.append((goal.position.x, goal.position.y))
-                    if task.source != "relative" and result == "failed: no progress" and task.recoveries < 1:
+                    if not task.patrol and task.source != "relative" and result == "failed: no progress" and task.recoveries < 1:
                         task.recoveries += 1
                         task.phase = "recovering"
                     else:
@@ -1281,6 +1402,14 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         remaining_steps = max(0, self._max_steps - task.steps)
         remaining_time = max(0.0, task.deadline - time.monotonic())
         can_continue = task.active and remaining_steps > 0 and remaining_time > 0.0
+        if task.patrol:
+            if result == "partial" and can_continue:
+                action = f"Call navigate_to_candidate with candidate_id={task.candidate_id} to continue this route."
+            elif result == "arrived" and full and task.active:
+                action = "Call inspect_arrival to advance the validated route."
+            else:
+                action = "Patrol stopped; report completed inspections and this failure."
+            return f"Patrol segment status={result}, place={task.query}. Completed: {task.patrol_reports}. {action}"
         if task.source == "relative":
             remaining = max(0, len(task.relative_steps) - task.relative_index)
             if result == "arrived" and remaining:
@@ -1427,6 +1556,14 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 return error
             if not task.last_result.get("full_candidate_reached"):
                 return "Error: full arrival at the saved place is required."
+            if task.patrol and task.patrol_return_home and task.patrol_index == len(task.patrol) - 1:
+                task.active = False
+                task.phase = "completed"
+                report = "\n".join(task.patrol_reports + [f"{task.query}: 已返回。"])
+                task.last_result = {**task.last_result, "terminal_reason": report}
+                self._record_terminal(task)
+                self._invalidate_callback(task.task_id)
+                return {"dimos_terminal": True, "message": report}
             task.inspection_attempted = True
             cancel = threading.Event()
             task.cancel = cancel
@@ -1436,10 +1573,20 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             if (self._valid_task() is not task or self._turn_fenced or cancel.is_set()
                     or task.input_generation != self._human_input_count):
                 return "Error: inspection cancelled or replaced."
-            if self._saved_place_arrival_error(task):
-                return "Error: fresh odometry does not confirm arrival at the saved place."
-            if image is None:
-                return "Error: a fresh post-arrival camera image is required."
+            arrival_error = self._saved_place_arrival_error(task)
+            if arrival_error or image is None:
+                error = ("Error: fresh odometry does not confirm arrival at the saved place."
+                         if arrival_error else "Error: a fresh post-arrival camera image is required.")
+                if task.patrol:
+                    task.active = False
+                    task.phase = "failed"
+                    task.last_result = {**task.last_result, "terminal_reason": error}
+                    self._record_terminal(task)
+                    self._invalidate_callback(task.task_id)
+                    return {"dimos_terminal": True, "message": "\n".join(
+                        task.patrol_reports + [f"{task.query}: {error}"]
+                    )}
+                return error
         succeeded = False
         try:
             from dimos.agents.skills.site_inspection import inspect_question, inspect_site
@@ -1456,6 +1603,36 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             if (self._valid_task() is not task or self._turn_fenced
                     or task.input_generation != self._human_input_count):
                 return "Error: inspection result discarded because task was cancelled or replaced."
+            if task.patrol and succeeded:
+                task.patrol_reports.append(f"{task.query}: {report}")
+                task.patrol_index += 1
+                if task.patrol_index < len(task.patrol):
+                    task.query, candidate_id = task.patrol[task.patrol_index]
+                    task.inspection_question = (task.patrol_questions[task.patrol_index]
+                                                if task.patrol_index < len(task.patrol_questions) else "")
+                    task.inspection_attempted = False
+                    task.last_result = {}
+                    task.phase = "observing"
+                    next_result = self._navigate_to_candidate(candidate_id)
+                    if isinstance(next_result, dict) and next_result.get("__dimos_yield_segment__"):
+                        next_result["message"] = (
+                            "\n".join(task.patrol_reports)
+                            + f"\nNext validated place: {task.query}. "
+                            + next_result["message"]
+                        )
+                        return next_result
+                    if task.active:
+                        task.active = False
+                        task.phase = "failed"
+                        task.last_result = {"status": "failed", "reason": str(next_result)}
+                        self._record_terminal(task)
+                    self._invalidate_callback(task.task_id)
+                    return {"dimos_terminal": True, "message": (
+                        "\n".join(task.patrol_reports) + f"\n{task.query}: {next_result}"
+                    )}
+                report = "\n".join(task.patrol_reports)
+            if task.patrol and not succeeded:
+                report = "\n".join(task.patrol_reports + [f"{task.query}: {report}"])
             task.active = False
             task.phase = "completed" if succeeded else "failed"
             task.verification = "inspection_reported" if task.phase == "completed" else "inspection_failed"

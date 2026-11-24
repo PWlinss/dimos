@@ -47,6 +47,7 @@ def test_inspect_question(monkeypatch):
     result = site_inspection.inspect_question("model", image, "A", "门是否关闭")
     assert "无法判断" in result and "门被遮挡" in result and len(calls) == 1
     assert "门是否关闭" in calls[0][1].content[0]["text"]
+    assert not site_inspection.inspect_question("model", image, "", "门是否关闭").startswith("地点：")
 
 
 def test_inspect_question_rejects_malformed_answerable(monkeypatch):

@@ -20,6 +20,7 @@ import pickle
 from dimos.agents.agent import Agent
 from dimos.agents.skills.navigation import NavigationSkillContainer
 from dimos.agents.skills.nx_closed_loop import NXClosedLoopNavigationSkillContainer
+from dimos.agents.skills.nx_read_only import NavigationSnapshotSpec, NXReadOnlySkill
 from dimos.core.transport import LCMTransport
 from dimos.mapping.odom_tf_relay import OdomTFRelay
 from dimos.msgs.nav_msgs import OccupancyGrid
@@ -60,6 +61,9 @@ def test_closed_loop_exposes_only_task_tools_and_prompt_describes_feedback() -> 
     }
     assert skills == {
         "start_navigation_task",
+        "start_patrol",
+        "inspect_current_view",
+        "get_robot_status",
         "navigate_to_visual_point",
         "navigate_with_text",
         "search_memory",
@@ -79,11 +83,16 @@ def test_closed_loop_exposes_only_task_tools_and_prompt_describes_feedback() -> 
     assert "latest fresh image" in prompt and "geometric arrival" in prompt
     assert "begin_exploration" not in skills and "end_exploration" not in skills
     assert "never silently restart" in prompt
+    assert "do not call start_navigation_task separately" in prompt
+    assert "starts the next point or finishes the patrol" in prompt
 
 
 def test_all_typed_module_refs_resolve_to_one_active_implementation() -> None:
     atoms = unitree_go2_nx_closed_loop._active_blueprints
     navigation = next(atom for atom in atoms if atom.module is NXClosedLoopNavigationSkillContainer)
+    read_only = next(atom for atom in atoms if atom.module is NXReadOnlySkill)
+    assert any(ref.spec is NavigationSnapshotSpec for ref in read_only.module_refs)
+    assert spec_structural_compliance(NXClosedLoopNavigationSkillContainer, NavigationSnapshotSpec)
     assert len(navigation.module_refs) >= 3  # memory, planner and Agent callback
     assert {stream.name for stream in navigation.streams} >= {"odom", "color_image"}
     for atom in atoms:
