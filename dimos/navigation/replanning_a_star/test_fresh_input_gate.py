@@ -15,7 +15,8 @@ def test_output_gate_uses_fresh_matching_inputs(monkeypatch):
     module._planner = SimpleNamespace(
         _lock=RLock(), _current_odom=SimpleNamespace(frame_id="map"),
         _navigation_map=SimpleNamespace(binary_costmap=SimpleNamespace(frame_id="map")),
-        _odom_received=10.0, _map_received=10.0,
+        _odom_received=10.0, _map_received=10.0, _known_free_only=False,
+        _current_goal=SimpleNamespace(frame_id="map"),
     )
     module.cmd_vel = SimpleNamespace(publish=output.append)
     cmd = Twist(linear=(0.4, 0, 0))
@@ -33,3 +34,17 @@ def test_output_gate_uses_fresh_matching_inputs(monkeypatch):
     module._global_config.planner_require_fresh_inputs = False
     module._publish_cmd_vel(cmd)
     assert output[-1] is cmd
+
+    module._planner._known_free_only = True
+    module._publish_cmd_vel(cmd)
+    assert output[-1].linear.x == 0  # mismatched odometry, even when config gate is off
+    module._planner._current_odom.frame_id = "map"
+    module._publish_cmd_vel(cmd)
+    assert output[-1] is cmd
+    module._planner._map_received = 6.0
+    module._publish_cmd_vel(cmd)
+    assert output[-1].linear.x == 0
+    module._planner._map_received = 10.0
+    module._planner._current_goal.frame_id = "other"
+    module._publish_cmd_vel(cmd)
+    assert output[-1].linear.x == 0

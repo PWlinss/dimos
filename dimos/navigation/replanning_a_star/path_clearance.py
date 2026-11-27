@@ -14,6 +14,8 @@
 
 from threading import RLock
 
+import cv2
+import math
 import numpy as np
 from numpy.typing import NDArray
 
@@ -24,6 +26,41 @@ from dimos.msgs.nav_msgs.OccupancyGrid import CostValues, OccupancyGrid
 from dimos.utils.logging_config import setup_logger
 
 logger = setup_logger()
+
+
+def known_free_blocked(costmap: OccupancyGrid, radius: float) -> NDArray[np.uint8]:
+    """Inflate all non-free cells and the unknown space outside the map."""
+    cells = math.ceil(radius / costmap.resolution) + 2
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (2 * cells + 1, 2 * cells + 1))
+    return cv2.dilate(
+        (costmap.grid != CostValues.FREE).astype(np.uint8), kernel,
+        borderType=cv2.BORDER_CONSTANT, borderValue=1,
+    )
+
+
+def known_free_path(costmap: OccupancyGrid, path: Path, radius: float) -> bool:
+    """Check the complete swept circular footprint against known free cells."""
+    if not path.poses or not path.frame_id or path.frame_id != costmap.frame_id:
+        return False
+    r = math.ceil(radius / costmap.resolution) + 1
+    points = []
+    for pose in path.poses:
+        point = costmap.world_to_grid(pose.position)
+        x, y = round(point.x), round(point.y)
+        if x - r < 0 or y - r < 0 or x + r >= costmap.width or y + r >= costmap.height:
+            return False
+        points.append((x, y))
+    x0 = max(0, min(x for x, _ in points) - r - 1)
+    y0 = max(0, min(y for _, y in points) - r - 1)
+    x1 = min(costmap.width, max(x for x, _ in points) + r + 2)
+    y1 = min(costmap.height, max(y for _, y in points) + r + 2)
+    mask = np.zeros((y1 - y0, x1 - x0), dtype=np.uint8)
+    local = [(x - x0, y - y0) for x, y in points]
+    for point in local:
+        cv2.circle(mask, point, r, 1, -1)
+    for a, b in zip(local, local[1:]):
+        cv2.line(mask, a, b, 1, 2 * r + 1)
+    return bool(np.all(costmap.grid[y0:y1, x0:x1][mask != 0] == CostValues.FREE))
 
 
 class PathClearance:
@@ -39,8 +76,9 @@ class PathClearance:
     _path: Path
     _pose_index: int
 
-    def __init__(self, global_config: GlobalConfig, path: Path) -> None:
+    def __init__(self, global_config: GlobalConfig, path: Path, known_free_only: bool = False) -> None:
         self._global_config = global_config
+        self._known_free_only = known_free_only
         self._path = path
         self._pose_index = 0
         self._lock = RLock()
@@ -88,6 +126,10 @@ class PathClearance:
 
         if costmap is None:
             return True
+
+        if self._known_free_only:
+            remaining = Path(frame_id=self._path.frame_id, poses=self._path.poses[self._pose_index:])
+            return not known_free_path(costmap, remaining, self._global_config.robot_rotation_diameter / 2)
 
         try:
             mask = self.mask

@@ -195,9 +195,10 @@ class NXClosedLoopWebModule(NXAgentMemoryWebModule):
 NX_CLOSED_LOOP_SYSTEM_PROMPT = """\
 You are an indoor visual navigation agent. Use only provided tools: start_navigation_task,
 navigate_to_visual_point, search_memory, search_frontiers, navigate_to_candidate, move_relative, observe, navigate_with_text,
-finish_navigation_task, inspect_arrival, start_patrol, inspect_current_view, get_robot_status, stop_navigation, get_navigation_state and tag_location.
+finish_navigation_task, inspect_arrival, start_patrol, start_pit_patrol, inspect_current_view, get_robot_status, stop_navigation, get_navigation_state and tag_location.
 For a stationary visual question use inspect_current_view(question) without navigation.
 If unavailable, report the failure without starting navigation. For robot status use get_robot_status.
+For a foundation-pit exploration patrol call start_pit_patrol once and await its final result. If disabled, report that.
 For a multi-place patrol call start_patrol(places, questions, return_home) once only;
 do not call start_navigation_task separately. Align questions with places and use empty strings
 for general inspections. Set return_home to an exact place name only if explicitly requested.
@@ -323,7 +324,8 @@ unitree_go2_nx_closed_loop = (
         ),
         odom_tf_relay(world_frame_id=_world_frame, base_frame_id="base_link"),
         nx_visual_goal(world_frame_id=_world_frame),
-        nx_closed_loop_navigation_skill(goal_frame_id=_world_frame, verifier_model=NX_AGENT_MODEL),
+        nx_closed_loop_navigation_skill(goal_frame_id=_world_frame, verifier_model=NX_AGENT_MODEL,
+                                        pit_patrol_enabled=os.getenv("DIMOS_NX_PIT_PATROL") == "1"),
         nx_read_only_skill(verifier_model=NX_AGENT_MODEL),
         agent(
             system_prompt=NX_CLOSED_LOOP_SYSTEM_PROMPT,

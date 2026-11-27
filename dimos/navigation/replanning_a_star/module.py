@@ -84,10 +84,11 @@ class ReplanningAStarPlanner(Module, NavigationInterface):
         self._planner.start()
 
     def _publish_cmd_vel(self, cmd: Twist) -> None:
-        if not self._global_config.planner_require_fresh_inputs:
-            self.cmd_vel.publish(cmd)
-            return
         with self._planner._lock:
+            strict = self._planner._known_free_only
+            if not self._global_config.planner_require_fresh_inputs and not strict:
+                self.cmd_vel.publish(cmd)
+                return
             now = time.monotonic()
             odom = self._planner._current_odom
             try:
@@ -99,6 +100,8 @@ class ReplanningAStarPlanner(Module, NavigationInterface):
                 and grid is not None
                 and bool(odom.frame_id)
                 and odom.frame_id == grid.frame_id
+                and (not strict or (self._planner._current_goal is not None
+                     and self._planner._current_goal.frame_id == grid.frame_id))
                 and 0 <= now - self._planner._odom_received <= 0.75
                 and 0 <= now - self._planner._map_received <= 3.0
             )
@@ -112,8 +115,8 @@ class ReplanningAStarPlanner(Module, NavigationInterface):
         super().stop()
 
     @rpc
-    def set_goal(self, goal: PoseStamped) -> bool:
-        self._planner.handle_goal_request(goal)
+    def set_goal(self, goal: PoseStamped, known_free_only: bool = False) -> bool:
+        self._planner.handle_goal_request(goal, known_free_only=known_free_only)
         return True
 
     @rpc

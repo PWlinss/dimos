@@ -95,3 +95,29 @@ def inspect_question(model: str, image: Image, location: str, question: str) -> 
     answer = answer.strip() if answerable else "无法判断"
     location_line = f"地点：{location}\n" if location else ""
     return f"{location_line}问题：{question}\n回答：{answer}\n证据：{evidence.strip()}"
+
+
+def classify_pit(model: str, image: Image) -> tuple[str, str]:
+    """Classify only visible excavation evidence in a stopped robot image."""
+    llm = init_chat_model(model, timeout=30, max_retries=0, temperature=0, reasoning_effort="none", max_tokens=256)
+    response = llm.invoke([
+        SystemMessage(content=("Inspect the image for a foundation pit. Return JSON only: "
+            '{"status":"confirmed|not_visible|uncertain","evidence":"brief visible evidence"}. '
+            "Confirmed requires a visible pit edge and evidence of excavation. Fences alone are not "
+            "evidence of a pit. If the scene or evidence is unclear use uncertain. "
+            "Do not infer safety, depth, dimensions or a navigation target.")),
+        HumanMessage(content=image.agent_encode()),
+    ])
+    content = response.content
+    if isinstance(content, str):
+        fence = re.fullmatch(r"\s*```(?:json)?\s*\n(.*?)\n```\s*", content, re.DOTALL | re.IGNORECASE)
+        if fence:
+            content = fence.group(1)
+    try:
+        data = json.loads(content)
+        status, evidence = data["status"], data["evidence"]
+        if status not in ("confirmed", "not_visible", "uncertain") or not isinstance(evidence, str) or not evidence.strip():
+            raise ValueError("invalid classification")
+    except (TypeError, KeyError, ValueError) as exc:
+        raise ValueError("invalid pit classification") from exc
+    return status, evidence.strip()

@@ -53,7 +53,8 @@ class SpatialMemorySpec(Spec, Protocol):
 
 
 class VisualGoalSpec(Spec, Protocol):
-    def frontier_candidates(self, x: float, y: float) -> dict[str, Any]: ...
+    def frontier_candidates(self, x: float, y: float, pit_patrol: bool = False,
+                            excluded: list[list[float]] | None = None) -> dict[str, Any]: ...
     def locate_visual_goal(
         self,
         observation_id: str,
@@ -67,7 +68,7 @@ class VisualGoalSpec(Spec, Protocol):
 
 
 class NavigationSpec(Spec, Protocol):
-    def set_goal(self, goal: PoseStamped) -> bool: ...
+    def set_goal(self, goal: PoseStamped, known_free_only: bool = False) -> bool: ...
     def set_direct_goal(self, goal: PoseStamped) -> bool: ...
     def get_direct_goal_result(self) -> str: ...
     def get_state(self) -> NavigationState: ...
@@ -135,6 +136,10 @@ class _Task:
     patrol_questions: list[str] = field(default_factory=list)
     patrol_reports: list[str] = field(default_factory=list)
     patrol_return_home: bool = False
+    pit_patrol: bool = False
+    pit_recorded: bool = False
+    pit_pose_moved: bool = False
+    pit_mission_segment: str | None = None
     relative_request: bool = False
     relative_steps: list[tuple[float, float]] = field(default_factory=list)
     relative_index: int = 0
@@ -193,7 +198,15 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         task_timeout_sec: float = 180.0,
         image_timeout_sec: float = 3.0,
         verifier_model: str = "openai:qwen3.8-omni-flash",
+        pit_patrol_enabled: bool = False,
+        pit_patrol_max_steps: int = 60,
+        pit_patrol_timeout_sec: float = 3600.0,
     ) -> None:
+        if pit_patrol_max_steps <= 0 or not math.isfinite(pit_patrol_timeout_sec) or pit_patrol_timeout_sec <= 0:
+            raise ValueError("pit patrol budgets must be positive and finite")
+        self._pit_patrol_enabled = pit_patrol_enabled
+        self._pit_patrol_max_steps = pit_patrol_max_steps
+        self._pit_patrol_timeout_sec = pit_patrol_timeout_sec
         if max_steps <= 0:
             raise ValueError("max_steps must be positive")
         for name, value in (
@@ -231,6 +244,9 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         self._last_started_input_count: int | None = None
         self._turn_fenced = False
 
+    def _step_budget(self, task: _Task) -> int:
+        return self._pit_patrol_max_steps if task.pit_patrol else self._max_steps
+
     def _valid_task(self) -> _Task | None:
         with self._task_lock:
             task = self._task
@@ -238,7 +254,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 return None
             return task
 
-    def _new_task(self, query: str) -> _Task | None:
+    def _new_task(self, query: str, *, pit_patrol: bool = False) -> _Task | None:
         with self._task_lock:
             if self._turn_fenced or self._last_started_input_count == self._human_input_count:
                 return None
@@ -257,8 +273,10 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                         pass
                 self._record_terminal(previous)
             task = _Task(
-                uuid.uuid4().hex, query, time.monotonic(), time.monotonic() + self._task_timeout_sec
+                uuid.uuid4().hex, query, time.monotonic(), time.monotonic() + (
+                    self._pit_patrol_timeout_sec if pit_patrol else self._task_timeout_sec)
             )
+            task.pit_patrol = pit_patrol
             task.scene_id = os.getenv("DIMOS_NX_SCENE_MEMORY") or "session"
             if not hasattr(self, "_session_id"):
                 self._session_id = uuid.uuid4().hex
@@ -401,7 +419,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 "candidate_id": task.candidate_id,
                 "segment_id": task.segment_id,
                 "steps": task.steps,
-                "max_steps": self._max_steps,
+                "max_steps": self._step_budget(task),
                 "deadline_in": max(0.0, task.deadline - time.monotonic()),
                 "last_result": dict(task.last_result),
                 "recovery_reason": task.last_result.get("reason"),
@@ -443,6 +461,10 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             inspection: True only when the user explicitly requests inspection at a saved place.
             inspection_question: Exact visual question from the user, or empty for the standard site report.
         """
+        return self._start_navigation_task(goal, goal_type, inspection, inspection_question)
+
+    def _start_navigation_task(self, goal: str, goal_type: str, inspection: bool,
+                               inspection_question: str, *, pit_patrol: bool = False) -> Any:
         if not self._skill_started:
             return "Error: navigation is not started."
         if not goal.strip() or goal_type not in ("object", "place", "exploration"):
@@ -456,7 +478,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             if inspection and question and question.casefold() not in text:
                 return ("Error: inspection_question must be an exact contiguous excerpt of "
                         "the user request; correct the arguments.")
-            task = self._new_task(goal.strip())
+            task = self._new_task(goal.strip(), pit_patrol=pit_patrol)
             if task is None:
                 return "Error: a navigation task has already started for the current user request."
             task.goal_type = goal_type
@@ -503,6 +525,82 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 "text": f"Task {task.task_id}, observation_id={observation_id}. No memory search or motion. Select a visible target or search memory if needed.",
                 "image": image.agent_encode(),
             }
+
+    @skill
+    def start_pit_patrol(self) -> Any:
+        """Explore frontiers to find a foundation pit and save its observation point."""
+        if not self._pit_patrol_enabled:
+            return "Error: exploratory pit patrol is disabled."
+        text = self._last_human_input.casefold()
+        if not re.search(r"基坑|foundation pit", text) or not re.search(r"巡检|巡视|探索|搜寻|寻找|patrol|explor|search|find", text):
+            return "Error: an explicit foundation-pit patrol request is required."
+        if re.search(r"(?:不要|不用|不必|禁止|别|无需|不进行|不做).{0,8}(?:巡检|巡视|探索|搜寻|寻找)|(?:do not|don't|never)\s+(?:patrol|explore|search|find)", text):
+            return "Error: the request excludes exploration."
+        result = self._start_navigation_task("foundation pit", "exploration", False, "", pit_patrol=True)
+        with self._task_lock:
+            task = self._task
+            if not isinstance(result, dict) or not result.get("__dimos_tool_image__") or task is None or not task.active:
+                return result
+            task.exploration_allowed = True
+        initial = self._pit_initial_assessment(task)
+        if initial is not None:
+            return initial
+        selected = self._search_frontiers(return_candidates=True)
+        if not isinstance(selected, list):
+            return selected
+        with self._task_lock:
+            if not self._pit_current(task):
+                return "Error: patrol cancelled or user request changed."
+            started = self._navigate_to_candidate(selected[0].candidate_id)
+            if isinstance(started, dict) and started.get("__dimos_yield_segment__"):
+                task.pit_mission_segment = started["segment_id"]
+            return started
+
+    def _pit_pose_valid(self, pose: dict[str, Any] | None) -> bool:
+        odom = self._latest_odom
+        if not pose or odom is None or self._odom_error():
+            return False
+        yaw = odom.orientation.to_euler().z
+        return (all(math.isfinite(v) for v in (pose["x"], pose["y"], pose["z"], pose["yaw"],
+                                               odom.position.x, odom.position.y, yaw))
+                and odom.frame_id == pose["frame_id"]
+                and math.hypot(odom.position.x-pose["x"], odom.position.y-pose["y"]) <= 0.1
+                and abs(math.atan2(math.sin(yaw-pose["yaw"]), math.cos(yaw-pose["yaw"]))) <= 0.1)
+
+    def _pit_initial_assessment(self, task: _Task) -> str | None:
+        from dimos.agents.skills.site_inspection import classify_pit
+
+        with self._task_lock:
+            if not self._pit_current(task):
+                return "Error: patrol cancelled or user request changed."
+            image, pose, observation_id = task.observation, task.observation_pose, task.observation_id
+            task.phase = "assessing"
+            task.pit_pose_moved = False
+            valid = bool(image is not None and pose and observation_id and pose.get("ts") == image.ts
+                         and self._pit_pose_valid(pose))
+        if not valid:
+            outcome = ("uncertain", "initial observation pose unavailable")
+        else:
+            try:
+                outcome = classify_pit(self._verifier_model, image)
+            except Exception:
+                outcome = ("uncertain", "initial visual assessment unavailable")
+        with self._task_lock:
+            if not self._pit_current(task) or task.observation_id != observation_id:
+                return "Error: patrol cancelled or user request changed."
+            if valid and (task.pit_pose_moved or not self._pit_pose_valid(pose)):
+                outcome = ("uncertain", "robot pose changed during initial assessment")
+            status, evidence = outcome
+            if status == "not_visible":
+                task.phase = "observing"
+                return None
+            task.active = False
+            task.phase = "completed" if status == "confirmed" else "failed"
+            text = (f"Pit visible from the starting position: {evidence}. Stopped without moving or saving a location."
+                    if status == "confirmed" else f"Pit patrol stopped: {evidence}.")
+            task.last_result = {"status": task.phase, "reason": text}
+            self._record_terminal(task)
+            return text
 
     @skill
     def start_patrol(self, places: list[str], questions: list[str] | None = None, return_home: str = "") -> Any:
@@ -621,6 +719,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             return "Error: no active navigation task."
         if task.inspection:
             return "Error: inspection requires an exact saved location."
+        if task.pit_patrol:
+            return "Error: pit patrol uses frontier viewpoints only."
         if task.segment_active or observation_id != task.observation_id:
             return "Error: observation is stale or navigation is active."
         if len(point) != 2 or not all(math.isfinite(v) and 0 <= v <= 1 for v in point):
@@ -862,6 +962,9 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
     @skill
     def search_frontiers(self) -> Any:
         """Find reachable unexplored observation points for an explicitly requested exploration or search."""
+        return self._search_frontiers()
+
+    def _search_frontiers(self, return_candidates: bool = False) -> Any:
         if _is_relative_request(self._last_human_input):
             return "Error: use move_relative for this request; other navigation is unavailable."
         def terminal(message: str) -> dict[str, Any]:
@@ -889,13 +992,15 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
 
         if task.segment_active:
             return "Error: wait for the current navigation segment."
-        if task.steps >= self._max_steps:
+        if task.steps >= self._step_budget(task):
             return fail("exploration step budget exhausted", "探索已停止：达到步数限制。")
         if self._odom_error() or self._latest_odom is None:
             return fail("fresh odometry unavailable", "探索已停止：定位数据不可用或已过期。")
         odom = self._latest_odom
         try:
-            result = self._visual_goal.frontier_candidates(odom.position.x, odom.position.y)
+            result = (self._visual_goal.frontier_candidates(odom.position.x, odom.position.y, True,
+                [list(p) for p in task.visited_frontiers + task.failed_positions]) if task.pit_patrol
+                else self._visual_goal.frontier_candidates(odom.position.x, odom.position.y))
             reason = None if result.get("ok") else str(result.get("reason", "unknown"))
         except Exception as exc:
             reason = f"frontier service unavailable: {type(exc).__name__}"
@@ -912,7 +1017,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 return terminal("探索任务已结束。")
             if task.segment_active:
                 return "Error: wait for the current navigation segment."
-            if task.steps >= self._max_steps or time.monotonic() >= task.deadline:
+            if task.steps >= self._step_budget(task) or time.monotonic() >= task.deadline:
                 task.active = False
                 task.phase = "failed"
                 task.last_result = {"status": "timed-out", "reason": "exploration budget exhausted"}
@@ -934,6 +1039,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                     candidates.append(candidate)
         if not candidates:
             return fail("no reachable unvisited frontiers", "探索已停止：没有可到达且未访问的探索点。")
+        if return_candidates:
+            return candidates
         yaw = odom.orientation.to_euler().z
         lines = []
         for candidate in candidates:
@@ -1007,7 +1114,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         with self._task_lock:
             if self._task is not task or not task.active:
                 return "Error: navigation task cancelled or replaced."
-            if task.patrol and (self._turn_fenced or task.input_generation != self._human_input_count):
+            if (task.patrol or task.pit_patrol) and (self._turn_fenced or task.input_generation != self._human_input_count):
                 return "Error: patrol cancelled or user request changed."
             if task.relative_request and not relative:
                 return "Error: other navigation is unavailable during a relative sequence."
@@ -1018,11 +1125,13 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             candidate = self._candidates.get(candidate_id)
             if candidate is None or candidate.task_id != task.task_id:
                 return "Error: candidate ID is invalid or belongs to another task."
+            if task.pit_patrol and candidate.source != "frontier":
+                return "Error: pit patrol uses frontier viewpoints only."
             if task.inspection and candidate.source != "saved_location":
                 return "Error: inspection requires an exact saved location."
             if task.segment_active:
                 return "Error: a navigation segment is already active."
-            if task.steps >= self._max_steps:
+            if task.steps >= self._step_budget(task):
                 task.active = False
                 task.phase = "failed"
                 task.last_result = {"status": "failed", "reason": "step budget exhausted"}
@@ -1091,6 +1200,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             step = task.steps
             try:
                 accepted = (self._navigation_spec.set_direct_goal(goal) if candidate.source == "relative"
+                            else self._navigation_spec.set_goal(goal, known_free_only=True) if task.pit_patrol
                             else self._navigation_spec.set_goal(goal))
             except Exception as exc:
                 task.segment_active = False
@@ -1187,7 +1297,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 else:
                     reached = self._navigation_spec.is_goal_reached()
             except Exception:
-                result, result_time = "failed", time.monotonic()
+                result, result_time = "failed: navigation interface error", time.monotonic()
                 break
             state = state.value if isinstance(state, NavigationState) else str(state).lower()
             if state not in (NavigationState.IDLE.value, "idle"):
@@ -1273,7 +1383,9 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 if result != "partial":
                     task.failed_candidates.append(task.candidate_id or "")
                     task.failed_positions.append((goal.position.x, goal.position.y))
-                    if not task.patrol and task.source != "relative" and result == "failed: no progress" and task.recoveries < 1:
+                    if task.pit_patrol and task.source == "frontier" and result in ("failed", "failed: no progress"):
+                        task.phase = "recovering"
+                    elif not task.patrol and task.source != "relative" and result == "failed: no progress" and task.recoveries < 1:
                         task.recoveries += 1
                         task.phase = "recovering"
                     else:
@@ -1316,7 +1428,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                     task.active = False
                     task.phase = "failed"
                     result = "timed-out: task deadline expired"
-                elif task.steps >= self._max_steps and (
+                elif task.steps >= self._step_budget(task) and (
                     result != "arrived" or (task.goal_type == "object" and task.source not in ("visual", "relative"))
                 ):
                     task.active = False
@@ -1370,10 +1482,102 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                     f"yaw_delta_rad={task.last_result['yaw_delta_rad']}, "
                     f"path_progress=unavailable, remaining_distance={remaining}, allowed_next_actions={actions}."
                 )
-                self._send_agent_message(message, image)
+                if not task.pit_patrol or not task.active:
+                    self._send_agent_message(message, image)
                 task.segment_active = False
+        if current_task and task.pit_patrol:
+            try:
+                self._advance_pit_patrol(task, image)
+            except Exception as exc:
+                self._pit_finish(task, "failed", f"patrol processing error: {type(exc).__name__}")
         if not current_task:
             return
+
+    def _pit_current(self, task: _Task) -> bool:
+        return (self._task is task and task.active and not self._turn_fenced
+                and task.input_generation == self._human_input_count
+                and time.monotonic() < task.deadline
+                and not (task.cancel and task.cancel.is_set()))
+
+    def _pit_finish(self, task: _Task, status: str, reason: str) -> None:
+        with self._task_lock:
+            if not self._pit_current(task):
+                return
+            task.active = False
+            task.phase = status
+            task.last_result = {"status": status, "reason": reason}
+            self._record_terminal(task)
+            self._send_agent_message(f"Pit patrol {status}: {reason}", None)
+
+    def _advance_pit_patrol(self, task: _Task, image: Image) -> None:
+        from dimos.agents.skills.site_inspection import classify_pit
+
+        with self._task_lock:
+            if not self._pit_current(task):
+                return
+            observation_id = task.observation_id
+            pose = task.observation_pose
+            task.phase = "assessing"
+            task.pit_pose_moved = False
+            result = dict(task.last_result)
+            if (not observation_id or result.get("observation_id") != observation_id or task.observation is not image
+                    or not pose or pose.get("ts") != image.ts or not self._pit_pose_valid(pose)):
+                self._pit_finish(task, "failed", "observation pose or fresh odometry unavailable")
+                return
+        try:
+            status, evidence = classify_pit(self._verifier_model, image)
+        except Exception:
+            self._pit_finish(task, "failed", "visual assessment unavailable")
+            return
+        with self._task_lock:
+            if not self._pit_current(task) or task.observation_id != observation_id:
+                return
+            if task.pit_pose_moved or not self._pit_pose_valid(pose):
+                self._pit_finish(task, "failed", "robot pose changed during visual assessment")
+                return
+            if status == "uncertain":
+                self._pit_finish(task, "failed", "visual evidence is uncertain: " + evidence)
+                return
+            if status == "confirmed" and result.get("full_candidate_reached"):
+                name = f"foundation pit observation {task.task_id[:8]}"
+                location = RobotLocation(name=name, position=(pose["x"], pose["y"], pose["z"]),
+                    rotation=(0.0, 0.0, pose["yaw"]), metadata={"coordinate_frame": pose["frame_id"],
+                    "observation_id": observation_id, "image_ts": image.ts, "evidence": evidence})
+                try:
+                    saved = self.get_rpc_calls("SpatialMemory.tag_location")(location)
+                except Exception:
+                    saved = False
+                if not saved:
+                    self._pit_finish(task, "failed", "could not save observation point")
+                    return
+                task.pit_recorded = True
+                self._pit_finish(task, "completed", f"saved robot observation point {name}; evidence: {evidence}")
+                return
+            if status == "confirmed":
+                self._pit_finish(task, "failed", "pit visible before frontier arrival; stopped without moving closer")
+                return
+            if task.steps >= self._step_budget(task):
+                self._pit_finish(task, "failed", "exploration step budget exhausted")
+                return
+            partial = result.get("status") == "partial"
+            candidate_id = task.candidate_id
+        if not partial:
+            selected = self._search_frontiers(return_candidates=True)
+            if not isinstance(selected, list):
+                with self._task_lock:
+                    if self._task is task and not self._turn_fenced and task.input_generation == self._human_input_count:
+                        self._send_agent_message(f"Pit patrol stopped: {selected}", None)
+                return
+            candidate_id = selected[0].candidate_id
+        with self._task_lock:
+            if not self._pit_current(task):
+                return
+            started = self._navigate_to_candidate(candidate_id or "")
+            if not isinstance(started, dict) or not started.get("__dimos_yield_segment__"):
+                if self._pit_current(task):
+                    self._pit_finish(task, "failed", str(started))
+                elif self._task is task and not self._turn_fenced and task.input_generation == self._human_input_count:
+                    self._send_agent_message(f"Pit patrol stopped: {started}", None)
 
     def _wait_for_post_result_image(
         self, result_time: float, cancel: threading.Event
@@ -1404,9 +1608,11 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         return None
 
     def _result_text(self, task: _Task, step: int, result: str, pose: str, full: bool) -> str:
-        remaining_steps = max(0, self._max_steps - task.steps)
+        remaining_steps = max(0, self._step_budget(task) - task.steps)
         remaining_time = max(0.0, task.deadline - time.monotonic())
         can_continue = task.active and remaining_steps > 0 and remaining_time > 0.0
+        if task.pit_patrol:
+            return f"Pit patrol segment status={result}, actual_final_pose={pose}."
         if task.patrol:
             if result == "partial" and can_continue:
                 action = f"Call navigate_to_candidate with candidate_id={task.candidate_id} to continue this route."
@@ -1483,7 +1689,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                     content=content,
                     additional_kwargs={
                         "dimos_navigation_task_id": task.task_id,
-                        "dimos_navigation_segment_id": task.segment_id,
+                        "dimos_navigation_segment_id": task.pit_mission_segment or task.segment_id,
                         "dimos_navigation_generation": task.input_generation,
                     },
                 )
@@ -1785,11 +1991,18 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             task = self._task
             if task is None or not task.active:
                 return base
-            return f"{base}; task_id={task.task_id}, steps={task.steps}/{self._max_steps}, deadline_in={max(0.0, task.deadline - time.monotonic()):.1f}s, segment_active={task.segment_active}"
+            return f"{base}; task_id={task.task_id}, steps={task.steps}/{self._step_budget(task)}, deadline_in={max(0.0, task.deadline - time.monotonic()):.1f}s, segment_active={task.segment_active}"
 
     def _on_odom(self, odom: PoseStamped) -> None:
         with self._task_lock:
             task = self._task
+            if task is not None and task.active and task.pit_patrol and task.phase == "assessing" and task.observation_pose:
+                pose = task.observation_pose
+                yaw = odom.orientation.to_euler().z
+                if (not all(math.isfinite(v) for v in (odom.position.x, odom.position.y, yaw))
+                        or odom.frame_id != pose["frame_id"] or math.hypot(odom.position.x - pose["x"], odom.position.y - pose["y"]) > 0.1
+                        or abs(math.atan2(math.sin(yaw - pose["yaw"]), math.cos(yaw - pose["yaw"]))) > 0.1):
+                    task.pit_pose_moved = True
             if (
                 task is not None
                 and task.active

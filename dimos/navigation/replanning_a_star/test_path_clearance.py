@@ -41,3 +41,36 @@ def test_path_clearance_treats_occupied_path_mask_as_obstacle_ahead() -> None:
     clearance.update_costmap(costmap)
 
     assert clearance.is_obstacle_ahead()
+
+
+def test_known_free_route_rejects_unknown_shortcut_and_new_unknown() -> None:
+    from dimos.navigation.replanning_a_star.global_planner import GlobalPlanner
+    from dimos.navigation.replanning_a_star.path_clearance import known_free_path
+    from dimos.msgs.geometry_msgs import Vector3
+
+    grid = np.zeros((60, 80), dtype=np.int8)
+    grid[20:40, 35:45] = CostValues.UNKNOWN
+    costmap = OccupancyGrid(grid=grid, resolution=0.1)
+    planner = GlobalPlanner(global_config)
+    planner._navigation_map.update(costmap)
+    planner._known_free_only = True
+    start, goal = Vector3(1.0, 3.0, 0), Vector3(6.5, 3.0, 0)
+    path = planner._find_wide_path(goal, start)
+    assert path is not None
+    assert known_free_path(costmap, path, global_config.robot_rotation_diameter / 2)
+    shortcut = Path(poses=[PoseStamped(position=start), PoseStamped(position=goal)])
+    assert not known_free_path(costmap, shortcut, global_config.robot_rotation_diameter / 2)
+    clearance = PathClearance(global_config, path, known_free_only=True)
+    clearance.update_costmap(costmap)
+    assert not clearance.is_obstacle_ahead()
+    point = costmap.world_to_grid(path.poses[len(path.poses) // 2].position)
+    costmap.grid[int(point.y), int(point.x)] = CostValues.UNKNOWN
+    assert clearance.is_obstacle_ahead()
+
+
+def test_known_free_path_rejects_mismatched_frame() -> None:
+    from dimos.navigation.replanning_a_star.path_clearance import known_free_path
+
+    costmap = OccupancyGrid(grid=np.zeros((30, 30), dtype=np.int8), resolution=0.1, frame_id="map")
+    path = Path(frame_id="other", poses=[PoseStamped(position=(1, 1, 0))])
+    assert not known_free_path(costmap, path, 0.3)

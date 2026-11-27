@@ -108,14 +108,14 @@ class LocalPlanner(Resource):
         with self._lock:
             self._current_odom = msg
 
-    def start_planning(self, path: Path) -> None:
+    def start_planning(self, path: Path, known_free_only: bool = False) -> None:
         self.stop_planning()
 
         self._stop_planning_event = Event()
 
         with self._lock:
             self._path = path
-            self._path_clearance = PathClearance(self._global_config, self._path)
+            self._path_clearance = PathClearance(self._global_config, self._path, known_free_only)
             self._path_distancer = PathDistancer(self._path)
             self._pose_index = 0
             self._thread = Thread(

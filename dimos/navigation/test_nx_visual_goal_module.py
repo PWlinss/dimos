@@ -167,3 +167,42 @@ def test_frontier_large_map_is_bounded_and_uses_reachable_space(module_and_pose)
     result = module.frontier_candidates(0, 0)
     assert result["ok"] and result["candidates"]
     assert all(point["x"] < 7.5 for point in result["candidates"])
+
+
+def test_pit_fallback_samples_known_free_and_progresses_past_first_page(module_and_pose):
+    module, _, _, _ = module_and_pose
+    module._costmap = OccupancyGrid(
+        grid=np.zeros((400, 400), dtype=np.int8), resolution=0.1,
+        origin=Pose(-20, -20, 0), frame_id="odom", ts=NOW,
+    )
+    assert module.frontier_candidates(0, 0)["candidates"] == []
+    first = module.frontier_candidates(0, 0, True, [])
+    assert first["ok"] and len(first["candidates"]) == 10
+    excluded = [[p["x"], p["y"]] for p in first["candidates"]]
+    second = module.frontier_candidates(0, 0, True, excluded)
+    assert second["ok"] and len(second["candidates"]) == 10
+    assert all([p["x"], p["y"]] not in excluded for p in second["candidates"])
+    for point in first["candidates"] + second["candidates"]:
+        cell = module._costmap.world_to_grid(Vector3(point["x"], point["y"], 0))
+        assert module._costmap.grid[int(cell.y), int(cell.x)] == 0
+
+
+def test_pit_frontier_uses_strict_planner_clearance(module_and_pose):
+    from dimos.mapping.occupancy.path_resampling import smooth_resample_path
+    from dimos.msgs.geometry_msgs import PoseStamped
+    from dimos.navigation.replanning_a_star.global_planner import GlobalPlanner
+    from dimos.navigation.replanning_a_star.path_clearance import known_free_path
+
+    module, _, _, _ = module_and_pose
+    module._costmap.grid[:, 55:] = -1
+    result = module.frontier_candidates(0, 0, pit_patrol=True)
+    assert result["ok"] and result["candidates"]
+    planner = GlobalPlanner(module._global_config)
+    planner._navigation_map.update(module._costmap)
+    planner._known_free_only = True
+    for candidate in result["candidates"]:
+        goal = Vector3(candidate["x"], candidate["y"], 0)
+        path = planner._find_wide_path(goal, Vector3(0, 0, 0))
+        assert path is not None
+        smoothed = smooth_resample_path(path, PoseStamped(position=goal), 0.1)
+        assert known_free_path(module._costmap, smoothed, module._global_config.robot_rotation_diameter / 2)

@@ -13,6 +13,7 @@ import numpy as np
 from reactivex.disposable import Disposable
 
 from dimos.core.core import rpc
+from dimos.core.global_config import GlobalConfig, global_config
 from dimos.core.module import Module
 from dimos.core.stream import In
 from dimos.msgs.nav_msgs import OccupancyGrid
@@ -20,6 +21,7 @@ from dimos.msgs.sensor_msgs.PointCloud2 import PointCloud2
 from dimos.msgs.geometry_msgs import Vector3
 from dimos.navigation.nx_visual_goal import CameraCalibration, VisualGoalError, resolve_visual_goal
 from dimos.navigation.replanning_a_star.min_cost_astar import min_cost_astar
+from dimos.navigation.replanning_a_star.path_clearance import known_free_blocked
 from dimos.utils.logging_config import setup_logger
 
 logger = setup_logger()
@@ -29,9 +31,10 @@ class NxVisualGoalModule(Module):
     global_map: In[PointCloud2]
     global_costmap: In[OccupancyGrid]
 
-    def __init__(self, world_frame_id: str = "odom") -> None:
+    def __init__(self, world_frame_id: str = "odom", cfg: GlobalConfig = global_config) -> None:
         super().__init__()
         self.world_frame_id = world_frame_id
+        self._global_config = cfg
         self._map: PointCloud2 | None = None
         self._costmap: OccupancyGrid | None = None
         self._map_updates = 0
@@ -67,7 +70,8 @@ class NxVisualGoalModule(Module):
         }
 
     @rpc
-    def frontier_candidates(self, x: float, y: float) -> dict:
+    def frontier_candidates(self, x: float, y: float, pit_patrol: bool = False,
+                            excluded: list[list[float]] | None = None) -> dict:
         """Return reachable observed viewpoints near frontier centroids; never publish goals."""
         costmap = self._costmap
         if costmap is None or costmap.frame_id != self.world_frame_id or not 0 <= time.time() - costmap.ts <= 3:
@@ -80,14 +84,18 @@ class NxVisualGoalModule(Module):
         start_cell = costmap.world_to_grid(Vector3(x, y, 0))
         if not (0 <= start_cell.x < costmap.width and 0 <= start_cell.y < costmap.height):
             return {"ok": False, "reason": "pose_outside_costmap"}
-        radius = float(os.environ.get("DIMOS_NX_VISUAL_FOOTPRINT_RADIUS_M", "0.35"))
+        radius = (self._global_config.robot_rotation_diameter / 2 if pit_patrol else
+                  float(os.environ.get("DIMOS_NX_VISUAL_FOOTPRINT_RADIUS_M", "0.35")))
         if not math.isfinite(radius) or radius <= 0:
             return {"ok": False, "reason": "invalid_footprint_radius"}
         cells = math.ceil(radius / costmap.resolution)
         if costmap.grid.size > 4_000_000 or cells > 100:
             return {"ok": False, "reason": "costmap_too_large"}
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2*cells+1, 2*cells+1))
-        blocked = cv2.dilate((costmap.grid != 0).astype(np.uint8), kernel, borderType=cv2.BORDER_CONSTANT, borderValue=1)
+        if pit_patrol:
+            blocked = known_free_blocked(costmap, radius)
+        else:
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2*cells+1, 2*cells+1))
+            blocked = cv2.dilate((costmap.grid != 0).astype(np.uint8), kernel, borderType=cv2.BORDER_CONSTANT, borderValue=1)
         if blocked[int(start_cell.y), int(start_cell.x)]:
             return {"ok": False, "reason": "pose_not_safe"}
         # Four-connected free cells are a conservative subset of planner reachability.
@@ -102,7 +110,12 @@ class NxVisualGoalModule(Module):
         adjacent_obstacle = cv2.dilate((grid > 99).astype(np.uint8), neighborhood)
         mask = ((grid == -1) & (adjacent_free != 0) & (adjacent_obstacle == 0)).astype(np.uint8)
         count, _, stats, centers = cv2.connectedComponentsWithStats(mask, connectivity=8)
-        labels = heapq.nlargest(10, range(1, count), key=lambda i: stats[i, cv2.CC_STAT_AREA])
+        labels = heapq.nlargest(32 if pit_patrol else 10, range(1, count), key=lambda i: stats[i, cv2.CC_STAT_AREA])
+        excluded = excluded or []
+        def usable(px: float, py: float) -> bool:
+            return math.hypot(px-x, py-y) >= 0.5 and not any(
+                math.hypot(px-p[0], py-p[1]) < 0.5 for p in excluded)
+
         points = []
         for label in labels:
             if stats[label, cv2.CC_STAT_AREA] < max(1, int(0.5 / costmap.resolution)):
@@ -116,8 +129,24 @@ class NxVisualGoalModule(Module):
                 continue
             point = costmap.grid_to_world(Vector3(float(free_x[index]), float(free_y[index]), 0))
             frontier = costmap.grid_to_world(Vector3(float(gx), float(gy), 0))
-            points.append({"x": point.x, "y": point.y,
-                           "yaw": math.atan2(frontier.y-point.y, frontier.x-point.x)})
+            if not pit_patrol or usable(point.x, point.y):
+                points.append({"x": point.x, "y": point.y,
+                               "yaw": math.atan2(frontier.y-point.y, frontier.x-point.x)})
+            if pit_patrol and len(points) >= 10:
+                break
+        if pit_patrol and not points:
+            # A fixed grid makes exclusions stable between calls and bounds output.
+            stride = max(1, round(2.0 / costmap.resolution))
+            for gy in range(0, costmap.height, stride):
+                for gx in range(0, costmap.width, stride):
+                    if reachable[gy, gx] != 2:
+                        continue
+                    point = costmap.grid_to_world(Vector3(float(gx), float(gy), 0))
+                    if usable(point.x, point.y):
+                        points.append({"x": point.x, "y": point.y,
+                                       "yaw": math.atan2(point.y-y, point.x-x)})
+            points.sort(key=lambda p: (math.hypot(p["x"]-x, p["y"]-y), p["x"], p["y"]))
+            points = points[:10]
         return {"ok": True, "candidates": points}
 
     @rpc

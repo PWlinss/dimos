@@ -35,6 +35,7 @@ from dimos.navigation.replanning_a_star.goal_validator import find_safe_goal
 from dimos.navigation.replanning_a_star.local_planner import LocalPlanner, StopMessage
 from dimos.navigation.replanning_a_star.min_cost_astar import min_cost_astar
 from dimos.navigation.replanning_a_star.navigation_map import NavigationMap
+from dimos.navigation.replanning_a_star.path_clearance import known_free_blocked, known_free_path
 from dimos.navigation.replanning_a_star.position_tracker import PositionTracker
 from dimos.navigation.replanning_a_star.replan_limiter import ReplanLimiter
 from dimos.utils.logging_config import setup_logger
@@ -108,6 +109,7 @@ class GlobalPlanner(Resource):
         self._lock = RLock()
         self._command_lock = RLock()
         self._direct = False
+        self._known_free_only = False
         self._direct_status = "idle"
         self._direct_token: object | None = None
         self._direct_result: tuple[object, StopMessage] | None = None
@@ -149,14 +151,18 @@ class GlobalPlanner(Resource):
             self._navigation_map.update(msg)
             self._map_received = time.monotonic()
 
-    def handle_goal_request(self, goal: PoseStamped) -> None:
+    def handle_goal_request(self, goal: PoseStamped, known_free_only: bool = False) -> None:
         with self._command_lock:
-            self._handle_goal_request(goal)
+            self._handle_goal_request(goal, known_free_only)
 
-    def _handle_goal_request(self, goal: PoseStamped) -> None:
+    def _handle_goal_request(self, goal: PoseStamped, known_free_only: bool = False) -> None:
         logger.info("Got new goal", goal=str(goal))
+        # Stop the old controller before changing the strict command gate.
+        if self._known_free_only or known_free_only:
+            self._local_planner.stop_planning()
         with self._lock:
             self._current_goal = goal
+            self._known_free_only = known_free_only
             self._direct = False
             self._direct_token = None
             self._direct_result = None
@@ -322,6 +328,9 @@ class GlobalPlanner(Resource):
 
         self.path.on_next(Path())
         self._local_planner.stop_planning()
+        if not but_will_try_again:
+            with self._lock:
+                self._known_free_only = False
 
         if was_direct and not but_will_try_again:
             with self._lock:
@@ -524,6 +533,22 @@ class GlobalPlanner(Resource):
             logger.warning("Cannot handle goal request: missing odometry.")
             return
 
+        if self._known_free_only:
+            with self._lock:
+                try:
+                    grid = self._navigation_map.binary_costmap
+                except ValueError:
+                    return
+                now = time.monotonic()
+                if not (
+                    current_odom.frame_id and current_odom.frame_id == grid.frame_id
+                    and current_goal.frame_id == grid.frame_id
+                    and 0 <= now - self._odom_received <= 0.75
+                    and 0 <= now - self._map_received <= 3.0
+                ):
+                    logger.warning("Cannot plan known-free route with stale or mismatched inputs.")
+                    return
+
         safe_goal = self._find_safe_goal(current_goal.position)
 
         if not safe_goal:
@@ -544,9 +569,19 @@ class GlobalPlanner(Resource):
         ):
             resampled_path.poses[-1].orientation = current_goal.orientation
 
+        if self._known_free_only and not known_free_path(
+            self._navigation_map.binary_costmap, resampled_path,
+            self._global_config.robot_rotation_diameter / 2,
+        ):
+            logger.warning("Smoothed path leaves known free space.")
+            return
+
         self.path.on_next(resampled_path)
 
-        self._local_planner.start_planning(resampled_path)
+        if self._known_free_only:
+            self._local_planner.start_planning(resampled_path, known_free_only=True)
+        else:
+            self._local_planner.start_planning(resampled_path)
 
     def _find_wide_path(self, goal: Vector3, robot_pos: Vector3) -> Path | None:
         #        sizes_to_try: list[float] = [2.2, 1.7, 1.3, 1]
@@ -554,11 +589,18 @@ class GlobalPlanner(Resource):
 
         for size in sizes_to_try:
             costmap = self._navigation_map.make_gradient_costmap(size)
-            _clear_start_footprint(
-                costmap,
-                robot_pos,
-                radius=self._global_config.robot_rotation_diameter / 2,
-            )
+            if self._known_free_only:
+                binary = self._navigation_map.binary_costmap
+                blocked = known_free_blocked(binary, self._global_config.robot_rotation_diameter / 2)
+                costmap.grid[blocked != 0] = CostValues.OCCUPIED
+                start = binary.world_to_grid(robot_pos)
+                x, y = int(start.x), int(start.y)
+                if not (0 <= x < binary.width and 0 <= y < binary.height) or costmap.grid[y, x] >= CostValues.OCCUPIED:
+                    return None
+            else:
+                _clear_start_footprint(
+                    costmap, robot_pos, radius=self._global_config.robot_rotation_diameter / 2,
+                )
             path = min_cost_astar(costmap, goal, robot_pos)
             if path and path.poses:
                 logger.info(f"Found path {size}x robot width.")
@@ -569,6 +611,8 @@ class GlobalPlanner(Resource):
     def _find_safe_goal(self, goal: Vector3) -> Vector3 | None:
         costmap = self._navigation_map.binary_costmap
 
+        if self._known_free_only:
+            return goal if costmap.cell_value(goal) == CostValues.FREE else None
         if costmap.cell_value(goal) == CostValues.UNKNOWN:
             return goal
 

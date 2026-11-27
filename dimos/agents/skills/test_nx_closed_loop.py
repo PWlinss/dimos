@@ -50,13 +50,15 @@ class FakeSnapshot:
 class FakeNavigation:
     def __init__(self, *, reached: bool = True) -> None:
         self.goals: list[PoseStamped] = []
+        self.known_free_flags: list[bool] = []
         self.reached = reached
         self.cancelled = False
         self.cancel_count = 0
         self.on_goal: Any = None
 
-    def set_goal(self, goal: PoseStamped) -> bool:
+    def set_goal(self, goal: PoseStamped, known_free_only: bool = False) -> bool:
         self.goals.append(goal)
+        self.known_free_flags.append(known_free_only)
         if self.on_goal:
             self.on_goal(goal)
         return True
@@ -1316,3 +1318,139 @@ def test_patrol_visual_questions_and_return_home_phrase():
     result = skill.start_patrol(["A", "B"], ["看看门", "看看通道"], "home")
     assert result["__dimos_yield_segment__"]
     assert [name for name, _ in skill._task.patrol] == ["A", "B", "home"]
+
+
+def test_pit_budget_and_disabled_isolation() -> None:
+    skill = _skill()
+    skill._expire_task = lambda task: None
+    skill._pit_patrol_enabled = False
+    skill._pit_patrol_max_steps = 60
+    assert "disabled" in skill.start_pit_patrol()
+    task = skill._new_task("ordinary")
+    assert task is not None
+    assert skill._step_budget(task) == 6
+    task.pit_patrol = True
+    assert skill._step_budget(task) == 60
+    assert "frontier viewpoints only" in skill.navigate_to_visual_point("x", [0.5, 0.5])
+
+
+def test_pit_patrol_runs_two_frontiers_and_records_arrival(monkeypatch: Any) -> None:
+    from types import SimpleNamespace
+    skill = _skill(image_timeout=1)
+    skill._expire_task = lambda task: None
+    skill._pit_patrol_enabled = True
+    skill._pit_patrol_max_steps = 10
+    skill._pit_patrol_timeout_sec = 100
+    skill._verifier_model = "mock"
+    skill._on_human_input("自主巡检并寻找基坑")
+    skill._visual_goal = SimpleNamespace(frontier_candidates=lambda x, y, pit, excluded: {
+        "ok": True, "candidates": [{"x": 1.0, "y": 0.0, "yaw": 0.0}, {"x": 2.0, "y": 0.0, "yaw": 0.0}]})
+    states = iter([("not_visible", "initial view"), ("not_visible", "no excavation"), ("confirmed", "excavated edge")])
+    monkeypatch.setattr("dimos.agents.skills.site_inspection.classify_pit", lambda model, image: next(states))
+    saved = []
+    skill.get_rpc_calls = lambda name: lambda location: saved.append(location) or True
+    def freeze(task: Any, image: Any) -> str:
+        task.observation_id = str(image.ts)
+        task.observation = image
+        task.observation_pose = {"x": skill._latest_odom.position.x, "y": 0.0, "z": 0.0,
+                                 "yaw": 0.0, "frame_id": "odom", "ts": image.ts}
+        return task.observation_id
+    skill._freeze_observation = freeze
+    stop = threading.Event()
+    feeder = threading.Thread(target=_feed_images, args=(skill, stop), daemon=True)
+    feeder.start()
+    try:
+        started = skill.start_pit_patrol()
+        assert started["__dimos_yield_segment__"]
+        assert skill._agent_spec.event.wait(3)
+        assert len(skill._navigation_spec.goals) == 2
+        assert skill._navigation_spec.known_free_flags == [True, True]
+        assert len(saved) == 1 and saved[0].position[0] == 2.0
+        assert skill._task.phase == "completed"
+        assert skill._agent_spec.messages[-1].additional_kwargs["dimos_navigation_segment_id"] == started["segment_id"]
+    finally:
+        stop.set()
+        feeder.join(timeout=1)
+
+
+def test_pit_cancel_during_classification_never_saves(monkeypatch: Any) -> None:
+    skill = _skill()
+    skill._expire_task = lambda task: None
+    skill._pit_patrol_max_steps = 10
+    skill._verifier_model = "mock"
+    task = skill._new_task("pit")
+    task.pit_patrol = True
+    image = FakeImage()
+    task.observation = image
+    task.observation_id = "frame"
+    task.observation_pose = {"x": 0.0, "y": 0.0, "z": 0.0, "yaw": 0.0, "frame_id": "odom", "ts": image.ts}
+    task.last_result = {"observation_id": "frame", "full_candidate_reached": True}
+    saved = []
+    skill.get_rpc_calls = lambda name: lambda location: saved.append(location) or True
+    def classify(model: Any, frame: Any) -> tuple[str, str]:
+        skill.stop_navigation()
+        return "confirmed", "excavation edge"
+    monkeypatch.setattr("dimos.agents.skills.site_inspection.classify_pit", classify)
+    skill._advance_pit_patrol(task, image)
+    assert not saved and task.phase == "cancelled"
+
+
+def test_pit_uncertain_image_stops_without_saving(monkeypatch: Any) -> None:
+    skill = _skill()
+    skill._expire_task = lambda task: None
+    skill._pit_patrol_max_steps = 10
+    skill._verifier_model = "mock"
+    task = skill._new_task("pit")
+    task.pit_patrol = True
+    image = FakeImage()
+    task.observation = image
+    task.observation_id = "frame"
+    task.observation_pose = {"x": 0.0, "y": 0.0, "z": 0.0, "yaw": 0.0, "frame_id": "odom", "ts": image.ts}
+    task.last_result = {"observation_id": "frame", "full_candidate_reached": True}
+    saved = []
+    skill.get_rpc_calls = lambda name: lambda location: saved.append(location) or True
+    monkeypatch.setattr("dimos.agents.skills.site_inspection.classify_pit", lambda model, image: ("uncertain", "obstructed"))
+    skill._advance_pit_patrol(task, image)
+    assert not saved and not task.active and task.phase == "failed"
+
+
+def test_initial_pit_sighting_stops_before_motion(monkeypatch: Any) -> None:
+    skill = _skill()
+    skill._expire_task = lambda task: None
+    skill._verifier_model = "mock"
+    task = skill._new_task("pit")
+    task.pit_patrol = True
+    image = FakeImage()
+    task.observation = image
+    task.observation_id = "initial"
+    task.observation_pose = {"x": 0.0, "y": 0.0, "z": 0.0, "yaw": 0.0, "frame_id": "odom", "ts": image.ts}
+    monkeypatch.setattr("dimos.agents.skills.site_inspection.classify_pit", lambda model, image: ("confirmed", "excavated edge"))
+    assert "without moving or saving" in skill._pit_initial_assessment(task)
+    assert not skill._navigation_spec.goals and not task.active
+
+
+def test_initial_assessment_discards_result_after_user_cancel(monkeypatch: Any) -> None:
+    skill = _skill()
+    skill._expire_task = lambda task: None
+    skill._verifier_model = "mock"
+    task = skill._new_task("pit")
+    task.pit_patrol = True
+    image = FakeImage()
+    task.observation = image
+    task.observation_id = "initial"
+    task.observation_pose = {"x": 0.0, "y": 0.0, "z": 0.0, "yaw": 0.0, "frame_id": "odom", "ts": image.ts}
+    def cancelled(model: Any, image: Any) -> tuple[str, str]:
+        skill.stop_navigation()
+        return "not_visible", "no pit"
+    monkeypatch.setattr("dimos.agents.skills.site_inspection.classify_pit", cancelled)
+    assert "cancelled" in skill._pit_initial_assessment(task)
+    assert not skill._navigation_spec.goals and task.phase == "cancelled"
+
+
+@pytest.mark.parametrize("user_text", ["不用寻找基坑", "不要巡检基坑", "不必探索基坑"])
+def test_pit_patrol_rejects_explicit_negative_request(user_text: str) -> None:
+    skill = _skill()
+    skill._pit_patrol_enabled = True
+    skill._last_human_input = user_text
+    assert "excludes exploration" in skill.start_pit_patrol()
+    assert not skill._navigation_spec.goals and skill._task is None
