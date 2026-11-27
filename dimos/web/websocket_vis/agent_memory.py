@@ -106,8 +106,9 @@ class NXAgentMemoryWebModule(WebsocketVisModule):
 
     _memory: SpatialVisualizationSpec
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
+    def __init__(self, *args: Any, world_frame_id: str = "odom", **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
+        self.world_frame_id = world_frame_id
         self._chat_messages: list[ChatMessage] = []
         self._agent_idle: bool | None = None
         self._last_response_duration_seconds: float | None = None
@@ -121,6 +122,7 @@ class NXAgentMemoryWebModule(WebsocketVisModule):
         super().start()
         self._disposables.add(Disposable(self.agent.subscribe(self._on_agent_message)))
         self._disposables.add(Disposable(self.agent_idle.subscribe(self._on_agent_idle)))
+        self.tf.start()
         self._subscribe_camera()
 
     def _subscribe_camera(self) -> None:
@@ -133,18 +135,25 @@ class NXAgentMemoryWebModule(WebsocketVisModule):
                 max_width=int(os.environ.get("DIMOS_NX_WEB_CAMERA_WIDTH", "960")),
                 max_height=int(os.environ.get("DIMOS_NX_WEB_CAMERA_HEIGHT", "540")),
             ),
-            image.ts,
+            image.ts, image.frame_id, (image.width, image.height),
         )
 
-    def _emit_camera_frame(self, encode: Callable[[], str], ts: float) -> None:
+    def _emit_camera_frame(self, encode: Callable[[], str], ts: float, frame_id: str = "", image_size: tuple[int, int] | None = None) -> None:
         now = time.monotonic()
         with self.state_lock:
             if now - self._last_camera_emit < float(os.environ.get("DIMOS_NX_WEB_CAMERA_INTERVAL", "0.2")):
                 return
             self._last_camera_emit = now
-            frame = {"src": f"data:image/jpeg;base64,{encode()}", "ts": ts}
+        frame = {"src": f"data:image/jpeg;base64,{encode()}", "ts": ts,
+                 "navigation_overlay": self._navigation_overlay(ts, frame_id, image_size)}
+        with self.state_lock:
             self.vis_state["camera_frame"] = frame
         self._emit("camera_frame", frame)
+
+    def _navigation_overlay(self, ts: float, frame_id: str, image_size: tuple[int, int] | None) -> dict:
+        from dimos.web.websocket_vis.navigation_overlay import navigation_overlay
+
+        return navigation_overlay(self.vis_state.get("path"), ts, frame_id, image_size, self.tf, self.world_frame_id)
 
     def _on_agent_idle(self, idle: bool) -> None:
         with self.state_lock:

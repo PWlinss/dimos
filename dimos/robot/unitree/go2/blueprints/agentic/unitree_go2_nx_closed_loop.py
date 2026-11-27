@@ -108,9 +108,16 @@ class NXClosedLoopWebModule(NXAgentMemoryWebModule):
 
     def _on_compressed_camera(self, message, _topic) -> None:
         stamp = message.header.stamp
+        # Pillow reads JPEG dimensions from the header without decoding the pixels.
+        from io import BytesIO
+        from PIL import Image as PILImage
+        try:
+            size = PILImage.open(BytesIO(message.data)).size
+        except (OSError, ValueError):
+            size = None
         self._emit_camera_frame(
             lambda: base64.b64encode(bytes(message.data)).decode("ascii"),
-            stamp.sec + stamp.nanosec / 1e9,
+            stamp.sec + stamp.nanosec / 1e9, message.header.frame_id, size,
         )
 
     def _connection_state(self) -> dict:
@@ -195,7 +202,7 @@ class NXClosedLoopWebModule(NXAgentMemoryWebModule):
 NX_CLOSED_LOOP_SYSTEM_PROMPT = """\
 You are an indoor visual navigation agent. Use only provided tools: start_navigation_task,
 navigate_to_visual_point, search_memory, search_frontiers, navigate_to_candidate, move_relative, observe, navigate_with_text,
-finish_navigation_task, inspect_arrival, start_patrol, start_pit_patrol, inspect_current_view, get_robot_status, stop_navigation, get_navigation_state and tag_location.
+finish_navigation_task, inspect_arrival, start_patrol, start_pit_patrol, start_pit_perimeter, inspect_current_view, get_robot_status, stop_navigation, get_navigation_state and tag_location.
 For a stationary visual question use inspect_current_view(question) without navigation.
 If unavailable, report the failure without starting navigation. For robot status use get_robot_status.
 For a foundation-pit exploration patrol call start_pit_patrol once and await its final result. If disabled, report that.
@@ -213,6 +220,10 @@ For a specific visual question at a named saved place, set goal_type="place", in
 and set inspection_question to an exact contiguous excerpt of the user request (including
 requests such as 看看). If rejected, correct the arguments using the exact excerpt.
 For a request without inspection, set inspection=False.
+For the exact command 基坑周边绕行一圈, 围绕基坑巡检一圈, 绕基坑外围走一圈, or inspect one lap around the pit,
+call start_pit_perimeter with no arguments. It uses the configured operator-surveyed map-frame
+boundary only; never infer a boundary from an image or tagged observation. Wait for completion
+and report the actual result, including partial progress or failure and elapsed time.
 For either inspection, extract only the exact saved place name as goal and pass the same name
 to search_memory. If no exact saved place exists, report it and do not move.
 start_navigation_task returns a fresh image and observation_id; it does not search or move.
@@ -310,6 +321,7 @@ unitree_go2_nx_closed_loop = (
         ),
         NXClosedLoopWebModule.blueprint(
             agent_model=NX_AGENT_MODEL,
+            world_frame_id=_world_frame,
             goal_frame_id=_world_frame if _corrected_nav else "world",
         ),
         spatial_memory(

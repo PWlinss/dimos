@@ -392,7 +392,11 @@ class WebsocketVisModule(Module):
 
     def _on_path(self, msg: Path) -> None:
         points = [[pose.position.x, pose.position.y] for pose in msg.poses]
-        path_data = {"type": "path", "points": points}
+        poses = msg.poses
+        if len(poses) > 256:
+            poses = [poses[round(i * (len(poses) - 1) / 255)] for i in range(256)]
+        points3d = [[pose.position.x, pose.position.y, pose.position.z] for pose in poses]
+        path_data = {"type": "path", "points": points, "points3d": points3d, "frame_id": msg.frame_id, "ts": msg.ts}
         self.vis_state["path"] = path_data
         self._emit("path", path_data)
 

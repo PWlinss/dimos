@@ -68,6 +68,7 @@ dependencies = [
     "colorlog==6.9.0",
     # Core Msgs
     "opencv-python",
+    "shapely>=2.0",
     "open3d-unofficial-arm; platform_system == 'Linux' and platform_machine == 'aarch64'",
     "open3d>=0.18.0; platform_system != 'Linux' or platform_machine != 'aarch64'",
     # CLI

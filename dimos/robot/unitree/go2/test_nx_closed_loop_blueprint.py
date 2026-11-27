@@ -64,6 +64,7 @@ def test_closed_loop_exposes_only_task_tools_and_prompt_describes_feedback() -> 
         "start_navigation_task",
         "start_patrol",
         "start_pit_patrol",
+        "start_pit_perimeter",
         "inspect_current_view",
         "get_robot_status",
         "navigate_to_visual_point",

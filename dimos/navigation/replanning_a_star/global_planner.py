@@ -97,6 +97,7 @@ class GlobalPlanner(Resource):
 
         self._global_config = global_config
         self._navigation_map = NavigationMap(self._global_config)
+        self._forbidden_polygon = None
         self._local_planner = LocalPlanner(
             self._global_config, self._navigation_map, self._goal_tolerance
         )
@@ -151,11 +152,17 @@ class GlobalPlanner(Resource):
             self._navigation_map.update(msg)
             self._map_received = time.monotonic()
 
-    def handle_goal_request(self, goal: PoseStamped, known_free_only: bool = False) -> None:
+    def handle_goal_request(self, goal: PoseStamped, known_free_only: bool = False, forbidden_boundary=None) -> None:
         with self._command_lock:
-            self._handle_goal_request(goal, known_free_only)
+            self._handle_goal_request(goal, known_free_only, forbidden_boundary)
 
-    def _handle_goal_request(self, goal: PoseStamped, known_free_only: bool = False) -> None:
+    def _handle_goal_request(self, goal: PoseStamped, known_free_only: bool = False, forbidden_boundary=None) -> None:
+        forbidden = None
+        if forbidden_boundary is not None:
+            from shapely.geometry import Polygon
+            forbidden = Polygon(forbidden_boundary)
+            if not known_free_only or not forbidden.is_valid or forbidden.is_empty or forbidden.area <= 0:
+                raise ValueError("invalid forbidden region")
         logger.info("Got new goal", goal=str(goal))
         # Stop the old controller before changing the strict command gate.
         if self._known_free_only or known_free_only:
@@ -163,6 +170,7 @@ class GlobalPlanner(Resource):
         with self._lock:
             self._current_goal = goal
             self._known_free_only = known_free_only
+            self._forbidden_polygon = forbidden
             self._direct = False
             self._direct_token = None
             self._direct_result = None
@@ -576,6 +584,12 @@ class GlobalPlanner(Resource):
             logger.warning("Smoothed path leaves known free space.")
             return
 
+        if self._forbidden_polygon is not None:
+            from dimos.navigation.pit_perimeter import safe_path
+            if not safe_path(self._forbidden_polygon, [(current_odom.position.x, current_odom.position.y)] + [(p.position.x, p.position.y) for p in resampled_path.poses]):
+                logger.warning("Smoothed path intersects the forbidden region.")
+                return
+
         self.path.on_next(resampled_path)
 
         if self._known_free_only:
@@ -593,6 +607,17 @@ class GlobalPlanner(Resource):
                 binary = self._navigation_map.binary_costmap
                 blocked = known_free_blocked(binary, self._global_config.robot_rotation_diameter / 2)
                 costmap.grid[blocked != 0] = CostValues.OCCUPIED
+                if self._forbidden_polygon is not None:
+                    coords = []
+                    for x, y in self._forbidden_polygon.exterior.coords:
+                        cell = binary.world_to_grid(Vector3(x, y, 0))
+                        if not all(math.isfinite(v) and abs(v) < 1000000 for v in (cell.x, cell.y)):
+                            return None
+                        coords.append([round(cell.x), round(cell.y)])
+                    mask = np.zeros(costmap.grid.shape, dtype=np.uint8)
+                    cv2.fillPoly(mask, [np.asarray(coords, dtype=np.int32)], 1)
+                    mask = cv2.dilate(mask, np.ones((5, 5), dtype=np.uint8))
+                    costmap.grid[mask != 0] = CostValues.OCCUPIED
                 start = binary.world_to_grid(robot_pos)
                 x, y = int(start.x), int(start.y)
                 if not (0 <= x < binary.width and 0 <= y < binary.height) or costmap.grid[y, x] >= CostValues.OCCUPIED:

@@ -1334,6 +1334,118 @@ def test_pit_budget_and_disabled_isolation() -> None:
     assert "frontier viewpoints only" in skill.navigate_to_visual_point("x", [0.5, 0.5])
 
 
+def test_surveyed_perimeter_requires_enabled_explicit_command_and_matching_frame(monkeypatch, tmp_path):
+    skill = _skill()
+    skill._expire_task = lambda task: None
+    skill._pit_patrol_timeout_sec = 60
+    skill._pit_patrol_max_steps = 60
+    path = tmp_path / "survey.json"
+    path.write_text(json.dumps({"frame_id": "odom", "scene_map": "survey-scene", "boundary": [[2, 2], [4, 2], [4, 4], [2, 4]],
+                                "clearance_m": 0.5, "robot_radius_m": 0.3, "margin_m": 0.5}))
+    monkeypatch.setenv("DIMOS_NX_PIT_BOUNDARY_FILE", str(path))
+    monkeypatch.setenv("DIMOS_NX_SCENE_MAP", "survey-scene")
+    assert "disabled" in skill.start_pit_perimeter()
+    monkeypatch.setenv("DIMOS_NX_PIT_PERIMETER", "1")
+    skill._last_human_input = "基坑在哪里"
+    assert "exact" in skill.start_pit_perimeter()
+    skill._last_human_input = "基坑周边绕行一圈"
+    data = json.loads(path.read_text())
+    data["frame_id"] = "wrong"
+    path.write_text(json.dumps(data))
+    assert "frame" in skill.start_pit_perimeter()
+    assert skill._task is None
+    data["frame_id"] = "odom"
+    path.write_text(json.dumps(data))
+    monkeypatch.setattr(skill, "_navigate_to_candidate", lambda candidate: {"__dimos_yield_segment__": True, "segment_id": candidate})
+    assert skill.start_pit_perimeter()["__dimos_yield_segment__"]
+    assert skill._task.perimeter_route[0] == skill._task.perimeter_route[-1]
+    assert skill._task.perimeter_forbidden
+    assert skill._task.pit_mission_segment
+    task = skill._task
+    for index in range(1, len(task.perimeter_route)):
+        task.perimeter_index = index
+        assert skill._next_perimeter_segment(task)["__dimos_yield_segment__"]
+    assert task.pit_mission_segment != task.candidate_id
+    skill._turn_fenced = True
+    assert "cancelled" in skill._next_perimeter_segment(task)
+
+
+@pytest.fixture
+def perimeter_worker_threads(monkeypatch):
+    threads = []
+    thread_type = threading.Thread
+    def make_thread(*args, **kwargs):
+        thread = thread_type(*args, **kwargs)
+        threads.append(thread)
+        return thread
+    monkeypatch.setattr("dimos.agents.skills.nx_closed_loop.threading.Thread", make_thread)
+    yield
+    for thread in threads:
+        if thread.ident is not None:
+            thread.join(timeout=5)
+
+
+def test_surveyed_perimeter_worker_completes_lap(monkeypatch, tmp_path, perimeter_worker_threads):
+    from types import SimpleNamespace
+    skill = _skill()
+    skill._tf = SimpleNamespace(get=lambda *args, **kwargs: None)
+    skill._expire_task = lambda task: None
+    skill._pit_patrol_timeout_sec = 60
+    skill._pit_patrol_max_steps = 60
+    skill._segment_timeout_sec = 2
+    path = tmp_path / "survey.json"
+    path.write_text(json.dumps({"frame_id": "odom", "scene_map": "survey-scene", "boundary": [[2, 2], [4, 2], [4, 4], [2, 4]],
+                                "clearance_m": 0.5, "robot_radius_m": 0.3, "margin_m": 0.5}))
+    monkeypatch.setenv("DIMOS_NX_PIT_BOUNDARY_FILE", str(path))
+    monkeypatch.setenv("DIMOS_NX_SCENE_MAP", "survey-scene")
+    monkeypatch.setenv("DIMOS_NX_PIT_PERIMETER", "1")
+    skill._last_human_input = "基坑周边绕行一圈"
+    nav = skill._navigation_spec
+    original = nav.set_goal
+    nav.set_goal = lambda goal, known_free_only=False, forbidden_boundary=None: original(goal, known_free_only)
+    skill._wait_for_post_result_image = lambda *args: FakeImage()
+    result = skill.start_pit_perimeter()
+    assert result["__dimos_yield_segment__"]
+    deadline = time.monotonic() + 5
+    while skill._task.active and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert skill._task.phase == "completed"
+    assert len(nav.goals) == len(skill._task.perimeter_route)
+    assert all(nav.known_free_flags)
+
+
+def test_surveyed_perimeter_second_goal_rejection_notifies_once(monkeypatch, tmp_path, perimeter_worker_threads):
+    from types import SimpleNamespace
+    skill = _skill()
+    skill._tf = SimpleNamespace(get=lambda *args, **kwargs: None)
+    skill._expire_task = lambda task: None
+    skill._pit_patrol_timeout_sec = 60
+    skill._pit_patrol_max_steps = 60
+    skill._segment_timeout_sec = 2
+    path = tmp_path / "survey.json"
+    path.write_text(json.dumps({"frame_id": "odom", "scene_map": "survey-scene",
+        "boundary": [[2, 2], [4, 2], [4, 4], [2, 4]], "clearance_m": 0.5,
+        "robot_radius_m": 0.3, "margin_m": 0.5}))
+    monkeypatch.setenv("DIMOS_NX_PIT_BOUNDARY_FILE", str(path))
+    monkeypatch.setenv("DIMOS_NX_SCENE_MAP", "survey-scene")
+    monkeypatch.setenv("DIMOS_NX_PIT_PERIMETER", "1")
+    skill._last_human_input = "基坑周边绕行一圈"
+    nav = skill._navigation_spec
+    original = nav.set_goal
+    def dispatch(goal, known_free_only=False, forbidden_boundary=None):
+        return False if nav.goals else original(goal, known_free_only)
+    nav.set_goal = dispatch
+    skill._wait_for_post_result_image = lambda *args: FakeImage()
+    result = skill.start_pit_perimeter()
+    assert result["__dimos_yield_segment__"]
+    assert skill._agent_spec.event.wait(5)
+    assert not skill._task.active and skill._task.phase == "failed"
+    assert len(skill._agent_spec.messages) == 1
+    message = skill._agent_spec.messages[0]
+    assert "rejected" in str(message.content)
+    assert message.additional_kwargs["dimos_navigation_segment_id"] == result["segment_id"]
+
+
 def test_pit_patrol_runs_two_frontiers_and_records_arrival(monkeypatch: Any) -> None:
     from types import SimpleNamespace
     skill = _skill(image_timeout=1)

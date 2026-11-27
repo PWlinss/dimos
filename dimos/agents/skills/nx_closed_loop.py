@@ -68,7 +68,7 @@ class VisualGoalSpec(Spec, Protocol):
 
 
 class NavigationSpec(Spec, Protocol):
-    def set_goal(self, goal: PoseStamped, known_free_only: bool = False) -> bool: ...
+    def set_goal(self, goal: PoseStamped, known_free_only: bool = False, forbidden_boundary: Any = None) -> bool: ...
     def set_direct_goal(self, goal: PoseStamped) -> bool: ...
     def get_direct_goal_result(self) -> str: ...
     def get_state(self) -> NavigationState: ...
@@ -140,6 +140,9 @@ class _Task:
     pit_recorded: bool = False
     pit_pose_moved: bool = False
     pit_mission_segment: str | None = None
+    perimeter_route: list[tuple[float, float]] = field(default_factory=list)
+    perimeter_index: int = 0
+    perimeter_forbidden: list[tuple[float, float]] = field(default_factory=list)
     relative_request: bool = False
     relative_steps: list[tuple[float, float]] = field(default_factory=list)
     relative_index: int = 0
@@ -525,6 +528,68 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 "text": f"Task {task.task_id}, observation_id={observation_id}. No memory search or motion. Select a visible target or search memory if needed.",
                 "image": image.agent_encode(),
             }
+
+    @skill
+    def start_pit_perimeter(self) -> Any:
+        """Travel one lap around the configured operator-surveyed pit boundary."""
+        if os.getenv("DIMOS_NX_PIT_PERIMETER") != "1":
+            return "Error: pit perimeter navigation is disabled."
+        text = self._last_human_input.casefold().strip()
+        if text not in ("基坑周边绕行一圈", "围绕基坑巡检一圈", "绕基坑外围走一圈", "inspect one lap around the pit"):
+            return "Error: request the exact perimeter lap command."
+        if not self._skill_started or self._odom_error():
+            return "Error: navigation and fresh odometry are required."
+        try:
+            from dimos.navigation.pit_perimeter import perimeter, safe_path
+            filename = os.environ["DIMOS_NX_PIT_BOUNDARY_FILE"]
+            data = json.loads(Path(filename).read_text(encoding="utf-8"))
+            scene_map = os.getenv("DIMOS_NX_SCENE_MAP")
+            if not scene_map or data["scene_map"] != scene_map:
+                raise ValueError("boundary scene does not match the active saved scene")
+            if data["frame_id"] != self._goal_frame_id:
+                raise ValueError("boundary frame does not match navigation frame")
+            clearance, radius, margin = (float(data[k]) for k in ("clearance_m", "robot_radius_m", "margin_m"))
+            if not all(math.isfinite(v) and v > 0 for v in (clearance, radius, margin)) or margin < 0.5:
+                raise ValueError("clearance and robot radius must be positive; margin must be at least 0.5 m")
+            from dimos.core.global_config import global_config
+            radius = max(radius, global_config.robot_rotation_diameter / 2)
+            forbidden, lap = perimeter(data["boundary"], clearance + radius, margin)
+            odom = self._latest_odom
+            if odom is None or odom.frame_id != self._goal_frame_id:
+                raise ValueError("odometry frame mismatch")
+            points = lap[:-1]
+            index = min(range(len(points)), key=lambda i: math.hypot(points[i][0]-odom.position.x, points[i][1]-odom.position.y))
+            points = points[index:] + points[:index]
+            points.append(points[0])
+            if not safe_path(forbidden, [(odom.position.x, odom.position.y), points[0]]):
+                raise ValueError("approach to perimeter crosses forbidden region")
+        except (KeyError, TypeError, ValueError, OSError, ImportError) as exc:
+            return f"Error: surveyed perimeter unavailable: {exc}"
+        with self._task_lock:
+            task = self._new_task("surveyed pit perimeter", pit_patrol=True)
+            if task is None:
+                return "Error: task already started for this request."
+            task.perimeter_route = points
+            task.goal_type = "place"
+            task.perimeter_forbidden = list(forbidden.exterior.coords)
+            result = self._next_perimeter_segment(task)
+            if not (isinstance(result, dict) and result.get("__dimos_yield_segment__")) and task.active:
+                self._pit_finish(task, "failed", str(result))
+            return result
+
+    def _next_perimeter_segment(self, task: _Task) -> Any:
+        if not self._pit_current(task):
+            return "Error: perimeter cancelled, expired, or user request changed."
+        x, y = task.perimeter_route[task.perimeter_index]
+        odom = self._latest_odom
+        if odom is None:
+            return "Error: odometry unavailable."
+        candidate = self._add_candidate(task, "perimeter", 1.0, {"pos_x": x, "pos_y": y,
+            "pos_z": odom.position.z, "rot_z": odom.orientation.to_euler().z, "coordinate_frame": self._goal_frame_id})
+        result = self._navigate_to_candidate(candidate.candidate_id) if candidate else "Error: invalid perimeter waypoint."
+        if isinstance(result, dict) and result.get("__dimos_yield_segment__") and task.pit_mission_segment is None:
+            task.pit_mission_segment = result["segment_id"]
+        return result
 
     @skill
     def start_pit_patrol(self) -> Any:
@@ -1125,8 +1190,10 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             candidate = self._candidates.get(candidate_id)
             if candidate is None or candidate.task_id != task.task_id:
                 return "Error: candidate ID is invalid or belongs to another task."
-            if task.pit_patrol and candidate.source != "frontier":
+            if task.pit_patrol and candidate.source != ("perimeter" if task.perimeter_route else "frontier"):
                 return "Error: pit patrol uses frontier viewpoints only."
+            if task.perimeter_route and (candidate.x, candidate.y) != task.perimeter_route[task.perimeter_index]:
+                return "Error: perimeter must follow its surveyed route."
             if task.inspection and candidate.source != "saved_location":
                 return "Error: inspection requires an exact saved location."
             if task.segment_active:
@@ -1200,6 +1267,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             step = task.steps
             try:
                 accepted = (self._navigation_spec.set_direct_goal(goal) if candidate.source == "relative"
+                            else self._navigation_spec.set_goal(goal, known_free_only=True, forbidden_boundary=task.perimeter_forbidden) if task.perimeter_route
                             else self._navigation_spec.set_goal(goal, known_free_only=True) if task.pit_patrol
                             else self._navigation_spec.set_goal(goal))
             except Exception as exc:
@@ -1383,7 +1451,9 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 if result != "partial":
                     task.failed_candidates.append(task.candidate_id or "")
                     task.failed_positions.append((goal.position.x, goal.position.y))
-                    if task.pit_patrol and task.source == "frontier" and result in ("failed", "failed: no progress"):
+                    if task.perimeter_route:
+                        terminal_failure = True
+                    elif task.pit_patrol and task.source == "frontier" and result in ("failed", "failed: no progress"):
                         task.phase = "recovering"
                     elif not task.patrol and task.source != "relative" and result == "failed: no progress" and task.recoveries < 1:
                         task.recoveries += 1
@@ -1485,6 +1555,25 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 if not task.pit_patrol or not task.active:
                     self._send_agent_message(message, image)
                 task.segment_active = False
+        if current_task and task.perimeter_route:
+            with self._task_lock:
+                if task.active and result in ("arrived", "partial"):
+                    if result == "arrived":
+                        task.perimeter_index += 1
+                    if task.perimeter_index == len(task.perimeter_route):
+                        self._pit_finish(task, "completed", f"one lap completed in {time.monotonic() - task.started:.1f}s")
+                    else:
+                        next_result = self._next_perimeter_segment(task)
+                        if not (isinstance(next_result, dict) and next_result.get("__dimos_yield_segment__")):
+                            reason = str(next_result)
+                            if task.active:
+                                self._pit_finish(task, "failed", reason)
+                            elif (self._task is task and not self._turn_fenced
+                                  and task.input_generation == self._human_input_count):
+                                self._send_agent_message(
+                                    f"Pit perimeter failed after {task.perimeter_index} waypoints "
+                                    f"in {time.monotonic() - task.started:.1f}s: {reason}", None)
+            return
         if current_task and task.pit_patrol:
             try:
                 self._advance_pit_patrol(task, image)
@@ -1608,6 +1697,10 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         return None
 
     def _result_text(self, task: _Task, step: int, result: str, pose: str, full: bool) -> str:
+        if task.perimeter_route:
+            return (f"Pit perimeter segment {result}; completed waypoints "
+                    f"{task.perimeter_index}/{len(task.perimeter_route)}, "
+                    f"elapsed {time.monotonic() - task.started:.1f}s; final pose {pose}.")
         remaining_steps = max(0, self._step_budget(task) - task.steps)
         remaining_time = max(0.0, task.deadline - time.monotonic())
         can_continue = task.active and remaining_steps > 0 and remaining_time > 0.0

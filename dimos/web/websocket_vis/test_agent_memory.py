@@ -148,10 +148,14 @@ def test_camera_stream_emits_at_most_five_frames_per_second(monkeypatch) -> None
         _emit=lambda event, frame: events.append((event, frame)),
     )
 
-    fake._emit_camera_frame = lambda encode, ts: NXAgentMemoryWebModule._emit_camera_frame(fake, encode, ts)
+    fake._navigation_overlay = lambda *args: {"status": "calibration_missing", "lines": [], "points": []}
+    fake._emit_camera_frame = lambda *args: NXAgentMemoryWebModule._emit_camera_frame(fake, *args)
 
     class Frame:
         ts = 123.0
+        frame_id = "camera"
+        width = 960
+        height = 540
 
         def to_base64(self, **kwargs):  # type: ignore[no-untyped-def]
             assert kwargs == {"quality": 70, "max_width": 960, "max_height": 540}
@@ -163,7 +167,8 @@ def test_camera_stream_emits_at_most_five_frames_per_second(monkeypatch) -> None
     assert len(events) == 2
     assert events[0] == (
         "camera_frame",
-        {"src": "data:image/jpeg;base64,jpeg-data", "ts": 123.0},
+        {"src": "data:image/jpeg;base64,jpeg-data", "ts": 123.0,
+         "navigation_overlay": {"status": "calibration_missing", "lines": [], "points": []}},
     )
     assert fake.vis_state["camera_frame"] == events[-1][1]
 

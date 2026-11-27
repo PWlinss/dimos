@@ -14,6 +14,7 @@
 
 import os
 import time
+import math
 
 from dimos_lcm.std_msgs import Bool, String
 from reactivex.disposable import Disposable
@@ -105,6 +106,15 @@ class ReplanningAStarPlanner(Module, NavigationInterface):
                 and 0 <= now - self._planner._odom_received <= 0.75
                 and 0 <= now - self._planner._map_received <= 3.0
             )
+            forbidden = getattr(self._planner, "_forbidden_polygon", None) if strict else None
+            if fresh and forbidden is not None:
+                from shapely.geometry import Point
+                yaw = odom.orientation.to_euler().z
+                x, y = odom.position.x, odom.position.y
+                vx = math.cos(yaw) * cmd.linear.x - math.sin(yaw) * cmd.linear.y
+                vy = math.sin(yaw) * cmd.linear.x + math.cos(yaw) * cmd.linear.y
+                fresh = (all(math.isfinite(v) for v in (x, y, vx, vy, yaw))
+                         and forbidden.distance(Point(x, y)) > 2 * math.hypot(vx, vy))
             self.cmd_vel.publish(cmd if fresh else Twist())
 
     @rpc
@@ -115,8 +125,8 @@ class ReplanningAStarPlanner(Module, NavigationInterface):
         super().stop()
 
     @rpc
-    def set_goal(self, goal: PoseStamped, known_free_only: bool = False) -> bool:
-        self._planner.handle_goal_request(goal, known_free_only=known_free_only)
+    def set_goal(self, goal: PoseStamped, known_free_only: bool = False, forbidden_boundary=None) -> bool:
+        self._planner.handle_goal_request(goal, known_free_only=known_free_only, forbidden_boundary=forbidden_boundary)
         return True
 
     @rpc

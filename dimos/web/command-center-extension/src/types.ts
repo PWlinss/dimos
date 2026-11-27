@@ -23,13 +23,16 @@ export interface LatLon {
 
 export type EncodedPath = Encoded<"path"> & {
   points: Array<[number, number]>;
+  points3d?: Array<[number, number, number]>;
+  frame_id?: string;
+  ts?: number;
 };
 
 export class Path {
-  constructor(public coords: Array<[number, number]>) {}
+  constructor(public coords: Array<[number, number]>, public points3d: Array<[number, number, number]> = [], public frameId?: string, public ts?: number) {}
 
   static decode(data: EncodedPath): Path {
-    return new Path(data.points);
+    return new Path(data.points, data.points3d ?? [], data.frame_id, data.ts);
   }
 }
 
@@ -109,6 +112,7 @@ export interface FullStateData {
 export interface CameraFrame {
   src: string;
   ts: number;
+  navigation_overlay?: { status: string; lines: Array<Array<[number, number]>>; points: Array<{u: number; v: number; index: number}> };
 }
 
 export interface ChatToolCall {

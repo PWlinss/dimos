@@ -7,6 +7,7 @@ import ExplorePanel from "./ExplorePanel";
 import GpsButton from "./GpsButton";
 import Button from "./Button";
 import KeyboardControlPanel from "./KeyboardControlPanel";
+import NavigationView from "./components/NavigationView";
 import VisualizerWrapper from "./components/VisualizerWrapper";
 import LeafletMap from "./components/LeafletMap";
 import AgentMemoryPanel from "./AgentMemoryPanel";
@@ -165,6 +166,7 @@ export default function App(): React.ReactElement {
   const [state, dispatch] = React.useReducer(appReducer, initialState);
   const [navigation, setNavigation] = React.useState<NavigationSnapshot | null>(null);
   const [isGpsMode, setIsGpsMode] = React.useState(false);
+  const [cameraMode, setCameraMode] = React.useState<"camera" | "navigation" | "path">("camera");
   const [cameraFit, setCameraFit] = React.useState<"fill" | "full">("fill");
   const [sidebarCollapsed, setSidebarCollapsed] = React.useState(false);
   const [agentDraft, setAgentDraft] = React.useState("");
@@ -597,17 +599,20 @@ export default function App(): React.ReactElement {
             <section className="view-card camera-card" aria-label="Go2 live camera">
               <header className="card-heading"><div><h1>Live Camera</h1><span>Robot video feed</span></div>
                 <div className="camera-heading-actions">
-                  <div className="camera-fit-controls" role="group" aria-label="Camera image display">
+                  <div className="camera-fit-controls" role="group" aria-label="View mode">
+                    {(["camera", "navigation", "path"] as const).map(mode => <button key={mode} type="button" aria-pressed={cameraMode === mode} onClick={() => setCameraMode(mode)}>{mode === "camera" ? "Camera" : mode === "navigation" ? "Navigation" : "3D path"}</button>)}
+                  </div>
+                  {cameraMode === "camera" && <div className="camera-fit-controls" role="group" aria-label="Camera image display">
                     <button type="button" aria-pressed={cameraFit === "fill"} onClick={() => setCameraFit("fill")}>Fill</button>
                     <button type="button" aria-pressed={cameraFit === "full"} onClick={() => setCameraFit("full")}>Full image</button>
-                  </div>
+                  </div>}
                   <span className={`view-status ${statusClass(state.cameraFrame !== null)}`}><i /> {dataStatus(state.cameraFrame !== null)}</span>
                 </div>
               </header>
-              <div className={`camera-view ${cameraFit === "fill" ? "is-filled" : "is-full"}`}>
+              {cameraMode !== "camera" ? <NavigationView mode={cameraMode} frame={state.cameraFrame} path={state.path} connected={state.socketConnected} /> : <div className={`camera-view ${cameraFit === "fill" ? "is-filled" : "is-full"}`}>
                 {state.cameraFrame ? <img src={state.cameraFrame.src} alt="Live Go2 camera" /> :
                   <div className="camera-placeholder"><span className="camera-placeholder-icon">▣</span><span>Waiting for camera feed</span></div>}
-              </div>
+              </div>}
             </section>
           </div>
 
