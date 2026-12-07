@@ -12,7 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections import deque
 from dataclasses import dataclass
+import math
 import os
 from pathlib import Path
 import tempfile
@@ -30,6 +32,7 @@ from dimos.core.core import rpc
 from dimos.core.global_config import GlobalConfig, global_config
 from dimos.core.module import Module, ModuleConfig
 from dimos.core.stream import In, Out
+from dimos.msgs.geometry_msgs import PoseStamped
 from dimos.msgs.sensor_msgs import PointCloud2
 from dimos.utils.decorators import simple_mcache
 from dimos.utils.logging_config import setup_logger
@@ -49,6 +52,8 @@ class Config(ModuleConfig):
     carve_columns: bool = True
     load_path: str = ""
     latest_only: bool = False
+    update_radius_m: float = 0.0
+    update_pose_tolerance_sec: float = 0.2
 
 
 class VoxelGridMapper(Module):
@@ -56,11 +61,16 @@ class VoxelGridMapper(Module):
     config: Config
 
     lidar: In[PointCloud2]
+    odom: In[PoseStamped]
     global_map: Out[PointCloud2]
 
     def __init__(self, cfg: GlobalConfig = global_config, **kwargs: object) -> None:
         super().__init__(**kwargs)
         self._global_config = cfg
+        if not math.isfinite(self.config.update_radius_m) or self.config.update_radius_m < 0:
+            raise ValueError("update_radius_m must be finite and non-negative")
+        if not math.isfinite(self.config.update_pose_tolerance_sec) or self.config.update_pose_tolerance_sec < 0:
+            raise ValueError("update_pose_tolerance_sec must be finite and non-negative")
 
         dev = (
             o3c.Device(self.config.device)
@@ -86,6 +96,7 @@ class VoxelGridMapper(Module):
         self._latest_frame_ts: float = 0.0
         self._map_lock = threading.RLock()
         self._has_received_frame = False
+        self._recent_odom: deque[PoseStamped] = deque(maxlen=100)
 
     def __getstate__(self):  # type: ignore[no-untyped-def]
         state = super().__getstate__()
@@ -99,6 +110,9 @@ class VoxelGridMapper(Module):
     @rpc
     def start(self) -> None:
         super().start()
+
+        if self.config.update_radius_m > 0:
+            self._disposables.add(Disposable(self.odom.subscribe(self._on_odom)))
 
         if self.config.load_path:
             self.load_map(self.config.load_path)
@@ -166,9 +180,13 @@ class VoxelGridMapper(Module):
                 logger.exception("Failed to process lidar frame")
 
     def _on_frame(self, frame: PointCloud2) -> None:
-        self.add_frame(frame)
-        if self.config.publish_interval == 0:
+        accepted = self._integrate_frame(frame)
+        if accepted and self.config.publish_interval == 0:
             self._publish_trigger.on_next(None)
+
+    def _on_odom(self, odom: PoseStamped) -> None:
+        with self._map_lock:
+            self._recent_odom.append(odom)
 
     def publish_global_map(self) -> None:
         pc = self.get_global_pointcloud2()
@@ -183,16 +201,41 @@ class VoxelGridMapper(Module):
 
     # @timed()  # TODO: fix thread leak in timed decorator
     def add_frame(self, frame: PointCloud2) -> None:
+        self._integrate_frame(frame)
+
+    def _integrate_frame(self, frame: PointCloud2) -> bool:
         with self._map_lock:
+            pose = None
+            if self.config.update_radius_m > 0:
+                if frame.frame_id != self.config.frame_id or not frame.ts or not math.isfinite(frame.ts):
+                    return False
+                candidates = [p for p in self._recent_odom if p.frame_id == frame.frame_id
+                              and math.isfinite(p.ts) and math.isfinite(p.x) and math.isfinite(p.y)]
+                if not candidates:
+                    return False
+                pose = min(candidates, key=lambda p: abs(p.ts - frame.ts))
+                if abs(pose.ts - frame.ts) > self.config.update_pose_tolerance_sec:
+                    return False
+
+            pcd = ensure_tensor_pcd(frame.pointcloud, self._dev)
+            if pose is not None and pcd.is_empty():
+                return False
+            if pose is not None:
+                positions = pcd.point["positions"].to(self._dev, o3c.float32)
+                points = positions.cpu().numpy()
+                mask = (points[:, 0] - pose.x) ** 2 + (points[:, 1] - pose.y) ** 2 <= self.config.update_radius_m ** 2
+                if not mask.any():
+                    return False
+                pts = positions[o3c.Tensor(mask, o3c.bool, self._dev)]
+            elif not pcd.is_empty():
+                pts = pcd.point["positions"].to(self._dev, o3c.float32)
             self._has_received_frame = True
             if hasattr(frame, "ts") and frame.ts:
                 self._latest_frame_ts = frame.ts
 
-            pcd = ensure_tensor_pcd(frame.pointcloud, self._dev)
             if pcd.is_empty():
-                return
+                return True
 
-            pts = pcd.point["positions"].to(self._dev, o3c.float32)
             vox = (pts / self.config.voxel_size).floor().to(self._key_dtype)
             keys_Nx3 = vox.contiguous()
 
@@ -202,6 +245,7 @@ class VoxelGridMapper(Module):
                 self._voxel_hashmap.activate(keys_Nx3)
 
             self._invalidate_map_cache()
+            return True
 
     def _invalidate_map_cache(self) -> None:
         self._get_global_pointcloud_cached.invalidate_cache(self)  # type: ignore[attr-defined]

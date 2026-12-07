@@ -22,6 +22,7 @@ Visual navigation environment (export before starting):
   DIMOS_NX_VISUAL_FOOTPRINT_RADIUS_M  Collision clearance radius in metres (default 0.35).
   DIMOS_NX_VISUAL_STANDOFF_M       Distance from target surface in metres (default 1.0).
   DIMOS_NX_MAP_PUBLISH_INTERVAL   Global map publication interval in seconds (default 0.5).
+  DIMOS_NX_MAP_UPDATE_RADIUS_M   Limit normal NX map updates to this XY radius in meters (default 0: disabled; try 5). Corrected navigation uses a separate shadow mapper.
   DIMOS_NX_WEB_MAP_INTERVAL       Web costmap update interval in seconds (default 0.5).
   DIMOS_NX_WEB_CAMERA_INTERVAL    Minimum web frame interval in seconds (default 0 compressed, 0.16 raw).
   DIMOS_NX_WEB_CAMERA_WIDTH       Maximum raw-path web frame width (default 1280).

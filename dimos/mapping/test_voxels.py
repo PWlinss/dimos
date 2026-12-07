@@ -17,16 +17,56 @@ import threading
 import time
 
 import numpy as np
+import open3d as o3d  # type: ignore[import-untyped]
 import open3d.core as o3c  # type: ignore[import-untyped]
 import pytest
 
 from dimos.core.transport import LCMTransport
 from dimos.mapping.voxels import VoxelGridMapper
+from dimos.msgs.geometry_msgs import PoseStamped
 from dimos.msgs.sensor_msgs import PointCloud2
 from dimos.utils.data import get_data
 from dimos.utils.testing.moment import OutputMoment
 from dimos.utils.testing.replay import TimedSensorReplay
 from dimos.utils.testing.test_moment import Go2Moment
+
+
+def test_near_field_updates_preserve_far_columns() -> None:
+    mapper = VoxelGridMapper(device="CPU:0", frame_id="odom", voxel_size=1.0,
+                             block_count=1000, update_radius_m=5.0)
+
+    def scan(x: float, z: float, ts: float, frame: str = "odom") -> PointCloud2:
+        pc = o3d.geometry.PointCloud()
+        pc.points = o3d.utility.Vector3dVector(np.array([[x, 0.0, z]]))
+        return PointCloud2(pc, frame_id=frame, ts=ts)
+
+    def pose(x: float, ts: float, frame: str = "odom") -> PoseStamped:
+        return PoseStamped(position=[x, 0.0, 0.0], frame_id=frame, ts=ts)
+
+    try:
+        assert not mapper._integrate_frame(scan(6.0, 1.0, 10.0))
+        assert mapper.size() == 0
+        mapper._on_odom(pose(6.0, 10.0))
+        assert mapper._integrate_frame(scan(6.0, 1.0, 10.0))
+        old = {tuple(row) for row in mapper._active_keys()}
+        mapper._on_odom(pose(0.0, 11.0))
+        mixed = o3d.geometry.PointCloud()
+        mixed.points = o3d.utility.Vector3dVector(np.array([[1.0, 0.0, 3.0], [6.0, 0.0, 2.0]]))
+        assert mapper._integrate_frame(PointCloud2(mixed, frame_id="odom", ts=11.0))
+        old.add((1, 0, 3))
+        assert {tuple(row) for row in mapper._active_keys()} == old
+        assert not mapper._integrate_frame(scan(6.0, 2.0, 11.0))
+        assert not mapper._integrate_frame(scan(6.0, 2.0, 12.0))
+        assert not mapper._integrate_frame(scan(6.0, 2.0, 11.0, "map"))
+        assert {tuple(row) for row in mapper._active_keys()} == old
+        assert mapper._latest_frame_ts == 11.0
+        mapper._on_odom(pose(6.0, 13.0, "map"))
+        assert not mapper._integrate_frame(scan(6.0, 2.0, 13.0))
+        mapper._on_odom(pose(6.0, 14.0))
+        assert mapper._integrate_frame(scan(6.0, 2.0, 14.0))
+        assert {tuple(row) for row in mapper._active_keys()} == {(6, 0, 2), (1, 0, 3)}
+    finally:
+        mapper.stop()
 
 
 @pytest.fixture

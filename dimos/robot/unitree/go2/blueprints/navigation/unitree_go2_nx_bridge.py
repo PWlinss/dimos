@@ -528,6 +528,7 @@ def make_unitree_go2_nx_bridge(world_frame_id: str, *, publish_raw_lidar: bool =
                 publish_interval=float(os.getenv("DIMOS_NX_MAP_PUBLISH_INTERVAL", "0")),
                 device=os.getenv("DIMOS_NX_VOXEL_DEVICE", "CPU:0"),
                 load_path=os.getenv("DIMOS_NX_SCENE_MAP", ""),
+                update_radius_m=float(os.getenv("DIMOS_NX_MAP_UPDATE_RADIUS_M", "0")),
             ),
             cost_mapper(algo=_costmap_algo, config=_costmap_config(_costmap_algo)),
             replanning_a_star_planner(),
