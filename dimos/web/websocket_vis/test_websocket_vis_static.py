@@ -6,6 +6,7 @@
 
 """The command center serves the checkout's build rather than a stale cached UI."""
 
+import asyncio
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -33,3 +34,20 @@ def test_local_command_center_build_and_assets(tmp_path: Path, monkeypatch) -> N
         assert response.status_code == 200
         assert "/assets/main.js" in response.text
         assert client.get("/assets/main.js").text == "window.localBuild = true;"
+
+
+def test_control_events_require_finite_numeric_payloads() -> None:
+    module = web_module.WebsocketVisModule.__new__(web_module.WebsocketVisModule)
+    module._global_config = SimpleNamespace(viewer="none")
+    module.goal_frame_id = "odom"
+    goals = []
+    module.goal_request = SimpleNamespace(publish=goals.append)
+    module._create_server()
+    handlers = module.sio.handlers["/"]
+    for point in ([float("nan"), 0], [1], [True, 2], {"x": 1, "y": 2}):
+        asyncio.run(handlers["click"]("test", point))
+    asyncio.run(handlers["gps_goal"]("test", {"lat": 91, "lon": 0}))
+    asyncio.run(handlers["move_command"]("test", {"linear": {"x": float("inf")}}))
+    assert goals == []
+    asyncio.run(handlers["click"]("test", [1, 2]))
+    assert len(goals) == 1 and goals[0].x == 1 and goals[0].y == 2

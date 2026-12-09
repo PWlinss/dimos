@@ -67,6 +67,11 @@ _browser_open_lock = threading.Lock()
 _browser_opened = False
 
 
+def _valid_control_numbers(values: tuple[Any, ...]) -> bool:
+    # Control messages can be encoded by transports using float32.
+    return all(type(value) in (int, float) and -3.4e38 <= value <= 3.4e38 for value in values)
+
+
 class WebsocketVisModule(Module):
     """
     WebSocket-based visualization module for real-time navigation data.
@@ -300,6 +305,10 @@ class WebsocketVisModule(Module):
 
         @self.sio.event  # type: ignore[untyped-decorator]
         async def click(sid, position) -> None:  # type: ignore[no-untyped-def]
+            if not isinstance(position, (list, tuple)) or len(position) != 2:
+                return
+            if not _valid_control_numbers(tuple(position)):
+                return
             goal = PoseStamped(
                 position=(position[0], position[1], 0),
                 orientation=(0, 0, 0, 1),  # Default orientation
@@ -312,6 +321,14 @@ class WebsocketVisModule(Module):
 
         @self.sio.event  # type: ignore[untyped-decorator]
         async def gps_goal(sid: str, goal: dict[str, float]) -> None:
+            if not isinstance(goal, dict):
+                return
+            lat, lon = goal.get("lat"), goal.get("lon")
+            if lat is None or lon is None or not _valid_control_numbers((lat, lon)):
+                return
+            if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+                return
+            goal = {"lat": lat, "lon": lon}
             logger.info(f"Received GPS goal: {goal}")
 
             # Publish the goal to LCM
@@ -348,14 +365,20 @@ class WebsocketVisModule(Module):
 
         @self.sio.event  # type: ignore[untyped-decorator]
         async def move_command(sid: str, data: dict[str, Any]) -> None:
+            if not isinstance(data, dict):
+                return
+            linear, angular = data.get("linear"), data.get("angular")
+            if not isinstance(linear, dict) or not isinstance(angular, dict):
+                return
+            linear_values = (linear.get("x"), linear.get("y"), linear.get("z"))
+            angular_values = (angular.get("x"), angular.get("y"), angular.get("z"))
+            if not _valid_control_numbers(linear_values + angular_values):
+                return
+            linear_vector = Vector3(*linear_values)
+            angular_vector = Vector3(*angular_values)
             # Publish Twist if transport is configured
             if self.cmd_vel and self.cmd_vel.transport:
-                twist = Twist(
-                    linear=Vector3(data["linear"]["x"], data["linear"]["y"], data["linear"]["z"]),
-                    angular=Vector3(
-                        data["angular"]["x"], data["angular"]["y"], data["angular"]["z"]
-                    ),
-                )
+                twist = Twist(linear=linear_vector, angular=angular_vector)
                 self.cmd_vel.publish(twist)
 
             # Publish TwistStamped if transport is configured
@@ -363,10 +386,8 @@ class WebsocketVisModule(Module):
                 twist_stamped = TwistStamped(
                     ts=time.time(),
                     frame_id="base_link",
-                    linear=Vector3(data["linear"]["x"], data["linear"]["y"], data["linear"]["z"]),
-                    angular=Vector3(
-                        data["angular"]["x"], data["angular"]["y"], data["angular"]["z"]
-                    ),
+                    linear=linear_vector,
+                    angular=angular_vector,
                 )
                 self.movecmd_stamped.publish(twist_stamped)
 
