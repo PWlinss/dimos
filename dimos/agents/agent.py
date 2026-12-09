@@ -207,7 +207,17 @@ class Agent(Module[AgentConfig]):
                 self.agent_idle.publish(True)
             return
         with self._cancel_lock:
-            if self._turn_cancel.is_set():
+            if self._turn_cancel.is_set() or (
+                generation is not None and generation != self._input_generation
+            ):
+                if self._message_queue.empty():
+                    self.agent_idle.publish(True)
+                return
+            terminal_report = message.additional_kwargs.get("dimos_navigation_terminal")
+            if task_id is not None and generation is not None and isinstance(terminal_report, str):
+                reply = AIMessage(content=terminal_report)
+                self._history.append(reply)
+                self.agent.publish(reply)
                 if self._message_queue.empty():
                     self.agent_idle.publish(True)
                 return
@@ -335,6 +345,10 @@ def _is_yield_segment_message(message: BaseMessage) -> bool:
     return isinstance(value, dict) and value.get("__dimos_yield_segment__") is True
 
 
+def _is_terminal_payload(value: Any) -> bool:
+    return isinstance(value, dict) and value.get("dimos_terminal") is True
+
+
 def _is_terminal_tool_message(message: BaseMessage) -> bool:
     if not isinstance(message, ToolMessage) or not isinstance(message.content, str):
         return False
@@ -342,7 +356,7 @@ def _is_terminal_tool_message(message: BaseMessage) -> bool:
         value = json.loads(message.content)
     except (ValueError, TypeError):
         return False
-    return isinstance(value, dict) and value.get("dimos_terminal") is True
+    return _is_terminal_payload(value)
 
 
 def _get_tools_from_modules(
@@ -379,14 +393,18 @@ def _skill_to_tool(agent: Agent, skill: SkillInfo, rpc: RPCSpec) -> StructuredTo
             and isinstance(result, str)
             and (not result.startswith("Error:") or result == "Error: no active navigation task.")
         )
+        terminal_start_failure = (
+            skill.func_name == "start_navigation_task"
+            and isinstance(result, str)
+            and result.startswith("Task ")
+            and result.endswith(" failed: no fresh camera image.")
+        )
         if skill.class_name == "NXClosedLoopNavigationSkillContainer" and (
-            terminal_stop or terminal_stale or terminal_finish
+            terminal_stop or terminal_stale or terminal_finish or terminal_start_failure
         ):
             return json.dumps({"dimos_terminal": True, "message": str(result)})
 
-        if (skill.class_name == "NXClosedLoopNavigationSkillContainer"
-                and skill.func_name in ("search_frontiers", "inspect_arrival")
-                and isinstance(result, dict) and result.get("dimos_terminal") is True):
+        if skill.class_name == "NXClosedLoopNavigationSkillContainer" and _is_terminal_payload(result):
             return json.dumps(result, ensure_ascii=False)
 
         if result is None:

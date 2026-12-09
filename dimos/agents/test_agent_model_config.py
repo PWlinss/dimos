@@ -8,13 +8,36 @@
 
 from typing import Any
 import sys
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 import langchain.agents
 import langchain.chat_models
+from langchain_core.messages import HumanMessage
 import pytest
 
 from dimos.agents.agent import Agent
+
+
+def test_navigation_terminal_callback_publishes_without_running_agent() -> None:
+    agent = Agent()
+    reports = []
+    idle = []
+    agent.agent = SimpleNamespace(publish=reports.append)
+    agent.agent_idle = SimpleNamespace(publish=idle.append)
+    agent._input_generation = 3
+    message = HumanMessage(content="unused as an instruction", additional_kwargs={
+        "dimos_navigation_task_id": "task",
+        "dimos_navigation_generation": 3,
+        "dimos_navigation_terminal": "Search stopped because no safe route was available.",
+    })
+    agent._process_message(None, message)
+    assert [report.content for report in reports] == [
+        "Search stopped because no safe route was available."
+    ]
+    assert idle == [True]
+    agent._input_generation += 1
+    agent._process_message(None, message)
+    assert len(reports) == 1
 
 
 def _capture_model(monkeypatch: pytest.MonkeyPatch, agent: Agent) -> list[Any]:
@@ -174,10 +197,8 @@ def test_terminal_tool_result_stops_stream_but_next_input_works():
     agent.stop()
 
 def test_finish_terminal_marker_only_for_finished_or_no_active(monkeypatch):
-    import json
     from dimos.agents import agent as agent_module
     from dimos.core.module import SkillInfo
-    from langchain_core.messages import ToolMessage
     answer = ['Task t completed; verification=agent_confirmed.']
     monkeypatch.setattr(agent_module, 'RpcCall', lambda *args: lambda **kwargs: answer[0])
     agent = Agent()

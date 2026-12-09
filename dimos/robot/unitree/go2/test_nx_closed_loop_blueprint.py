@@ -78,6 +78,7 @@ def test_closed_loop_exposes_only_task_tools_and_prompt_describes_feedback() -> 
         "inspect_arrival",
         "stop_navigation",
         "get_navigation_state",
+        "list_saved_places",
         "tag_location",
     }
     instances = [object.__new__(cls) for cls in (NXClosedLoopNavigationSkillContainer, NXReadOnlySkill)]

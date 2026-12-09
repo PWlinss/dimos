@@ -891,6 +891,22 @@ class SpatialMemory(Module):
         return True
 
     @rpc
+    def tag_location_if_absent(self, robot_location: RobotLocation) -> bool:
+        """Store a named observation once, checking the name under the write lock."""
+        try:
+            with self._process_lock:
+                existing = self.vector_db.location_collection.get(
+                    where={"location_name": robot_location.name}, include=[]
+                )
+                if existing.get("ids"):
+                    return False
+                self.vector_db.tag_location(robot_location)
+        except Exception:
+            logger.exception("Could not save named observation")
+            return False
+        return True
+
+    @rpc
     def query_tagged_location(self, query: str) -> RobotLocation | None:
         location, semantic_distance = self.vector_db.query_tagged_location(query)
         if semantic_distance < 0.3:

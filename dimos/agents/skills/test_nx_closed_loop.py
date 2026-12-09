@@ -27,7 +27,7 @@ from dimos.navigation.base import NavigationState
 
 @pytest.fixture(autouse=True)
 def _scene(monkeypatch: Any, tmp_path: Any) -> None:
-    monkeypatch.setenv("DIMOS_NX_SCENE_MEMORY", "/tmp/test-scene")
+    monkeypatch.setenv("DIMOS_NX_SCENE_MEMORY", str(tmp_path / "scene"))
     monkeypatch.setenv("DIMOS_NX_NAVIGATION_LOG_DIR", str(tmp_path / "navlogs"))
 
 
@@ -288,6 +288,7 @@ def test_observe_is_task_scoped_new_frame_only_and_bounded() -> None:
     _candidate_id(skill.navigate_with_text("chair"))
     assert "no new camera image" in skill.observe()
 
+    skill._task.started = time.monotonic() - 0.01
     skill._on_color_image(FakeImage())  # type: ignore[arg-type]
     assert skill.observe()["__dimos_tool_image__"]
     assert "observation limit reached" in skill.observe()
@@ -575,11 +576,12 @@ def test_detour_travelled_distance_bounds_segment() -> None:
     thread.start()
     try:
         assert "started" in skill.navigate_to_candidate(candidate_id)["message"]
+        stamp = time.time()
         skill._on_odom(
-            PoseStamped(frame_id="odom", position=Vector3(0, 1.1, 0), orientation=Quaternion())
+            PoseStamped(ts=stamp + 0.001, frame_id="odom", position=Vector3(0, 1.1, 0), orientation=Quaternion())
         )
         skill._on_odom(
-            PoseStamped(frame_id="odom", position=Vector3(0, 0.2, 0), orientation=Quaternion())
+            PoseStamped(ts=stamp + 0.002, frame_id="odom", position=Vector3(0, 0.2, 0), orientation=Quaternion())
         )
         assert skill._agent_spec.event.wait(1)
         result = skill._task.last_result
@@ -657,6 +659,7 @@ def test_object_finish_accepts_new_observe_after_partial() -> None:
     skill._expire_task = lambda task: None
     skill._tf = SimpleNamespace(get=lambda *args, **kwargs: None)
     task = skill._new_task("chair")
+    task.started = time.monotonic() - 1
     task.last_result = {"status": "partial", "observation_id": "old"}
     task.observation_id = "old"
     task.observation = FakeImage(time.time() - 1)
@@ -1566,3 +1569,131 @@ def test_pit_patrol_rejects_explicit_negative_request(user_text: str) -> None:
     skill._last_human_input = user_text
     assert "excludes exploration" in skill.start_pit_patrol()
     assert not skill._navigation_spec.goals and skill._task is None
+
+
+def test_listing_saved_places_does_not_start_navigation():
+    skill = _skill(locations=[{"name": "乙"}, {"name": "甲"}, {"name": "甲"}])
+    skill._on_human_input("请列出所有已保存的地点")
+    assert skill.start_navigation_task("saved places list") == "Error: use list_saved_places for this request."
+    assert {"甲", "乙"} == set(skill.list_saved_places().splitlines()[1:])
+    assert skill._task is None and not skill._navigation_spec.goals
+
+
+def test_stop_cancels_planner_goal_without_agent_task():
+    skill = _skill()
+    assert skill.stop_navigation() == "Stopped navigation."
+    assert skill._navigation_spec.cancel_count == 1
+
+
+def test_ordered_patrol_cannot_fall_back_after_invented_questions():
+    skill = _skill()
+    skill._on_human_input("请依次巡检甲、乙，最后回到甲，并汇报每一站的检查结果。")
+    response = skill.start_patrol(["甲", "乙"], ["设备是否正常？", ""], "甲")
+    assert "empty question" in response
+    assert "use start_patrol" in skill.start_navigation_task("甲", goal_type="place")
+    assert skill._task is None and not skill._navigation_spec.goals
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_named_observation_only_saves_after_verified_arrival(monkeypatch, confirmed):
+    from types import SimpleNamespace
+
+    skill = _skill()
+    skill._verifier_model = "mock"
+    skill._expire_task = lambda task: None
+    skill._tf = SimpleNamespace(get=lambda *args, **kwargs: None)
+    skill._wait_for_post_result_image = lambda *args: FakeImage()
+    skill._on_human_input("请自主寻找长方体设备箱，到达后自动保存一个名为「设备箱观察点」的地点。")
+    assert skill.start_navigation_task("长方体设备箱")["__dimos_tool_image__"]
+    task = skill._task
+    assert task.observation_name == "设备箱观察点"
+    assert "fresh image" in skill.finish_navigation_task("箱体清晰", True)
+    assert "through finish_navigation_task" in skill.tag_location("设备箱观察点")
+    task.steps = skill._max_steps
+    task.last_result = {
+        "full_candidate_reached": True, "planner_confirmed_arrival": True,
+        "observation_id": task.observation_id,
+    }
+    task.observation_pose = {
+        "x": 0.0, "y": 0.0, "z": 0.0, "yaw": 0.0,
+        "frame_id": "odom", "ts": task.observation.ts,
+    }
+    task.last_observed_image_received_monotonic = time.monotonic()
+    saved = []
+
+    def save(location):
+        saved.append(location)
+        return True
+
+    skill.get_rpc_calls = lambda method: save
+    monkeypatch.setattr(
+        "dimos.agents.skills.site_inspection.classify_object",
+        lambda model, image, target: ("confirmed" if confirmed else "uncertain", "箱体特征"),
+    )
+    result = skill.finish_navigation_task("箱体清晰", True)
+    assert task.active is False
+    if confirmed:
+        assert "已确认长方体设备箱并保存「设备箱观察点」" in result
+        assert saved[0].name == "设备箱观察点"
+        assert saved[0].metadata["observation_id"] == task.observation_id
+    else:
+        assert "未保存观察点" in result and saved == []
+
+
+def test_discard_visual_projection_after_new_user_request():
+    from types import SimpleNamespace
+
+    skill = _skill()
+    skill._expire_task = lambda task: None
+    task = skill._new_task("旧目标")
+    task.observation_id = "old"
+    task.observation = SimpleNamespace(data=SimpleNamespace(shape=(10, 10, 3)), ts=time.time())
+    task.observation_pose = {"frame_id": "odom"}
+
+    def project(*args):
+        skill._on_human_input("新的任务")
+        return {"ok": True, "x": 1, "y": 0, "yaw": 0, "frame_id": "odom",
+                "target_odom": [2, 0], "standoff": 1}
+
+    skill._visual_goal = SimpleNamespace(locate_visual_goal=project)
+    assert "task ended" in skill.navigate_to_visual_point("old", [0.5, 0.5])
+    assert task.phase == "cancelled" and not skill._navigation_spec.goals
+
+
+def test_no_new_frontier_preserves_partial_candidate():
+    from types import SimpleNamespace
+
+    skill = _skill()
+    skill._expire_task = lambda task: None
+    task = skill._new_task("设备箱")
+    task.exploration_allowed = True
+    task.candidate_id = "current"
+    task.last_result = {"status": "partial"}
+    skill._visual_goal = SimpleNamespace(frontier_candidates=lambda *args: {"ok": True, "candidates": []})
+    assert "Continue the current candidate current" in skill.search_frontiers()
+    assert task.active
+
+
+def test_named_perimeter_requires_operator_survey_for_the_same_target(monkeypatch, tmp_path):
+    skill = _skill()
+    skill._expire_task = lambda task: None
+    skill._pit_patrol_timeout_sec = 60
+    skill._pit_patrol_max_steps = 60
+    path = tmp_path / "survey.json"
+    path.write_text(json.dumps({
+        "frame_id": "odom", "scene_map": "scene", "target_name": "设备箱",
+        "boundary": [[2, 2], [4, 2], [4, 4], [2, 4]],
+        "clearance_m": 0.5, "robot_radius_m": 0.3, "margin_m": 0.5,
+    }))
+    monkeypatch.setenv("DIMOS_NX_PIT_BOUNDARY_FILE", str(path))
+    monkeypatch.setenv("DIMOS_NX_SCENE_MAP", "scene")
+    monkeypatch.setenv("DIMOS_NX_PIT_PERIMETER", "1")
+    skill._on_human_input("绕「其他物体」外围走一圈")
+    assert "surveyed target does not match" in skill.start_pit_perimeter()
+    assert skill._task is None
+    skill._on_human_input("绕「设备箱」外围走一圈")
+    monkeypatch.setattr(skill, "_navigate_to_candidate", lambda candidate: {
+        "__dimos_yield_segment__": True, "segment_id": candidate,
+    })
+    assert skill.start_pit_perimeter()["__dimos_yield_segment__"]
+    assert skill._task.perimeter_forbidden

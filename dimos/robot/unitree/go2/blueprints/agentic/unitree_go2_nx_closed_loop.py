@@ -127,16 +127,19 @@ class NXClosedLoopWebModule(NXAgentMemoryWebModule):
 
     async def _on_agent_send(self, sid, payload):
         if self._cancel_pending:
-            return {"ok": False, "error": "Agent cancellation is still pending"}
+            return {"ok": False, "error": "Navigation stop is unconfirmed. Retry stopping the current turn."}
         async with self._cancel_lock:
             if self._cancel_pending:
-                return {"ok": False, "error": "Agent cancellation is still pending"}
+                return {"ok": False, "error": "Navigation stop is unconfirmed. Retry stopping the current turn."}
             text = payload.get("text") if isinstance(payload, dict) else None
             valid = isinstance(text, str) and bool(text.strip()) and len(text) <= 4000
             with self.state_lock:
                 ready = self._agent_available() and self._agent_idle is True
             if self._needs_prepare and valid and ready:
-                await asyncio.to_thread(self._navigation.prepare_agent_turn)
+                try:
+                    await asyncio.to_thread(self._navigation.prepare_agent_turn)
+                except Exception:
+                    return {"ok": False, "error": "Could not reopen navigation after cancellation. Retry sending."}
                 self._needs_prepare = False
             return await super()._on_agent_send(sid, payload)
 
@@ -162,8 +165,14 @@ class NXClosedLoopWebModule(NXAgentMemoryWebModule):
         super()._create_server()
         assert self.sio is not None
 
-        async def stop_task(_sid: str) -> None:
-            await asyncio.to_thread(self._navigation.stop_navigation)
+        async def stop_task(_sid: str) -> dict[str, bool | str]:
+            try:
+                result = await asyncio.to_thread(self._navigation.stop_navigation)
+            except Exception:
+                return {"ok": False, "error": "Navigation stop could not be confirmed."}
+            if result.startswith("Error:"):
+                return {"ok": False, "error": result}
+            return {"ok": True}
 
         self.sio.on("stop_explore", stop_task)
         self.sio.on("agent_cancel", self._on_agent_cancel)
@@ -202,13 +211,16 @@ class NXClosedLoopWebModule(NXAgentMemoryWebModule):
 NX_CLOSED_LOOP_SYSTEM_PROMPT = """\
 You are an indoor visual navigation agent. Use only provided tools: start_navigation_task,
 navigate_to_visual_point, search_memory, search_frontiers, navigate_to_candidate, move_relative, observe, navigate_with_text,
-finish_navigation_task, inspect_arrival, start_patrol, start_pit_patrol, start_pit_perimeter, inspect_current_view, get_robot_status, stop_navigation, get_navigation_state and tag_location.
+finish_navigation_task, inspect_arrival, start_patrol, start_pit_patrol, start_pit_perimeter, inspect_current_view, get_robot_status, stop_navigation, get_navigation_state, list_saved_places and tag_location.
 For a stationary visual question use inspect_current_view(question) without navigation.
 If unavailable, report the failure without starting navigation. For robot status use get_robot_status.
 For a foundation-pit exploration patrol call start_pit_patrol once and await its final result. If disabled, report that.
 For a multi-place patrol call start_patrol(places, questions, return_home) once only;
 do not call start_navigation_task separately. Align questions with places and use empty strings
-for general inspections. Set return_home to an exact place name only if explicitly requested.
+for general inspections. Pass only exact wording when the user supplies a specific question.
+If route validation rejects invented questions, correct the arguments and retry the same patrol;
+never replace the requested route with a single-destination task.
+Set return_home to an exact place name only if explicitly requested.
 start_patrol starts the first segment; wait for its asynchronous result. On partial arrival,
 continue the same candidate if instructed. On full arrival call inspect_arrival, which automatically
 starts the next point or finishes the patrol. Stop and report a failed route; do not start another route.
@@ -224,6 +236,8 @@ For the exact command 基坑周边绕行一圈, 围绕基坑巡检一圈, 绕基
 call start_pit_perimeter with no arguments. It uses the configured operator-surveyed map-frame
 boundary only; never infer a boundary from an image or tagged observation. Wait for completion
 and report the actual result, including partial progress or failure and elapsed time.
+For a named surveyed object, the exact command 绕「目标名」外围走一圈 also uses
+start_pit_perimeter. The survey's target_name must match exactly.
 For either inspection, extract only the exact saved place name as goal and pass the same name
 to search_memory. If no exact saved place exists, report it and do not move.
 start_navigation_task returns a fresh image and observation_id; it does not search or move.
@@ -234,6 +248,8 @@ then report the observed surroundings and outcome. If wording is unsupported, re
 Do not use visual, memory, or frontier goals for relative motion.
 If the object is visible, choose normalized image coordinates [u,v] and call
 navigate_to_visual_point with that observation_id. Never invent object coordinates or depth.
+After no_target_surface, choose a different safe viewpoint in the same task or finish with failure.
+Do not repeat that image point, call stop_navigation to switch viewpoints, or start a second task.
 For an ordinary named saved place use search_memory. For an explicit exploration, search,
 or request to go somewhere unvisited, if the target is unseen use search_frontiers first.
 Historical poses are viewpoints,
@@ -246,7 +262,12 @@ when the current one is unsuitable. Never retry an unchanged failed target. Do n
 user input to continue a safe partial segment. Respect task and recovery budgets.
 After arrival at a historical viewpoint, inspect the new image and assess whether the object
 is reached; if not, use navigate_to_visual_point on the visible object. For an object, use the latest fresh image to decide whether it is reached and call
-finish_navigation_task(success=True, reason=your visual assessment). For an exact saved place,
+finish_navigation_task(success=True, reason=your visual assessment).
+finish_navigation_task also verifies and saves the requested named observation when the user
+explicitly asks to save one. For that case use the post-arrival image from the last segment,
+without replacing it via observe or saving separately through tag_location. At the step limit
+the full arrival image can still be verified.
+For an exact saved place,
 finish only after geometric arrival. For an inspection request at a saved place, call inspect_arrival after full arrival instead of finish_navigation_task. Report the outcome. Idle is not arrival. If image,
 localization, safety, or navigation fails, report the reason; never silently restart a task.
 Use frontier points one segment at a time and inspect each new image. Never treat memory
@@ -254,7 +275,8 @@ similarity as proof. Finish object or unsaved place searches only on observed ev
 For area exploration report observed partial coverage and why it stopped, such as no reachable
 frontier or the step/time limit. Stop requests take priority. Do not use raw velocities
 or unlisted motion tools.
-State queries call get_navigation_state; tag requests use tag_location.
+List requests call list_saved_places without starting a navigation task.
+State queries call get_navigation_state; standalone tag requests use tag_location.
 """
 
 NX_AGENT_MODEL = "openai:" + os.getenv("QWEN_MODEL", "qwen3.8-omni-flash")
