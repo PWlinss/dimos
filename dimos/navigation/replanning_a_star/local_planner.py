@@ -230,13 +230,17 @@ class LocalPlanner(Resource):
         except Exception as e:
             traceback.print_exc()
             logger.exception("Error in local planning", exc_info=e)
-            if not event.is_set():
-                self.stopped_navigating.on_next("error")
+            self._report_stop(event, "error")
         finally:
             with self._lock:
                 if not event.is_set():
                     self._reset_state()
                     self.cmd_vel.on_next(Twist())
+
+    def _report_stop(self, event: Event, reason: StopMessage) -> None:
+        with self._lock:
+            if not event.is_set():
+                self.stopped_navigating.on_next(reason)
 
     def _change_state(self, new_state: PlannerState) -> None:
         self._state = new_state
@@ -286,7 +290,7 @@ class LocalPlanner(Resource):
 
             if path_clearance.is_obstacle_ahead():
                 logger.info("Obstacle detected ahead, stopping local planner.")
-                self.stopped_navigating.on_next("obstacle_found")
+                self._report_stop(stop_event, "obstacle_found")
                 break
 
             with self._lock:
@@ -299,7 +303,7 @@ class LocalPlanner(Resource):
             elif state == "final_rotation":
                 cmd_vel = self._compute_final_rotation()
             elif state == "arrived":
-                self.stopped_navigating.on_next("arrived")
+                self._report_stop(stop_event, "arrived")
                 break
             elif state == "idle":
                 cmd_vel = None

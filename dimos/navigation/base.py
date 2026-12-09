@@ -21,6 +21,7 @@ from dimos.msgs.geometry_msgs import PoseStamped
 
 class NavigationState(Enum):
     IDLE = "idle"
+    PLANNING = "planning"
     FOLLOWING_PATH = "following_path"
     RECOVERY = "recovery"
 

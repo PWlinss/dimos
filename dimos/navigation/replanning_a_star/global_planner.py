@@ -80,13 +80,12 @@ class GlobalPlanner(Resource):
     _disposables: CompositeDisposable
     _stop_planner: Event
     _replan_event: Event
-    _replan_reason: StopMessage | None
+    _replan_reason: tuple[PoseStamped, StopMessage] | None
     _lock: RLock
 
     _safe_goal_tolerance: float = 4.0
     _goal_tolerance: float = 0.2
     _rotation_tolerance: float = math.radians(15)
-    _replan_goal_tolerance: float = 0.5
     _max_replan_attempts: int = 10
     _stuck_time_window: float = 8.0
     _max_path_deviation: float = 0.9
@@ -152,11 +151,11 @@ class GlobalPlanner(Resource):
             self._navigation_map.update(msg)
             self._map_received = time.monotonic()
 
-    def handle_goal_request(self, goal: PoseStamped, known_free_only: bool = False, forbidden_boundary=None) -> None:
+    def handle_goal_request(self, goal: PoseStamped, known_free_only: bool = False, forbidden_boundary=None) -> bool:
         with self._command_lock:
-            self._handle_goal_request(goal, known_free_only, forbidden_boundary)
+            return self._handle_goal_request(goal, known_free_only, forbidden_boundary)
 
-    def _handle_goal_request(self, goal: PoseStamped, known_free_only: bool = False, forbidden_boundary=None) -> None:
+    def _handle_goal_request(self, goal: PoseStamped, known_free_only: bool = False, forbidden_boundary=None) -> bool:
         forbidden = None
         if forbidden_boundary is not None:
             from shapely.geometry import Polygon
@@ -164,10 +163,10 @@ class GlobalPlanner(Resource):
             if not known_free_only or not forbidden.is_valid or forbidden.is_empty or forbidden.area <= 0:
                 raise ValueError("invalid forbidden region")
         logger.info("Got new goal", goal=str(goal))
-        # Stop the old controller before changing the strict command gate.
-        if self._known_free_only or known_free_only:
-            self._local_planner.stop_planning()
+        # Quiesce the old controller before publishing a replacement goal.
+        self._local_planner.stop_planning()
         with self._lock:
+            self._replan_reason = None
             self._current_goal = goal
             self._known_free_only = known_free_only
             self._forbidden_polygon = forbidden
@@ -176,7 +175,10 @@ class GlobalPlanner(Resource):
             self._direct_result = None
             self._goal_reached = False
         self._replan_limiter.reset()
-        self._plan_path()
+        accepted = self._plan_path()
+        if not accepted:
+            self.cancel_goal()
+        return accepted
 
     def handle_direct_goal(self, goal: PoseStamped) -> bool:
         with self._command_lock:
@@ -348,7 +350,12 @@ class GlobalPlanner(Resource):
             self.goal_reached.on_next(Bool(arrived))
 
     def get_state(self) -> NavigationState:
-        return self._local_planner.get_state()
+        state = self._local_planner.get_state()
+        with self._lock:
+            # A global goal can still be active while the local controller is idle.
+            if state is NavigationState.IDLE and self._current_goal is not None and not self._direct:
+                return NavigationState.PLANNING
+        return state
 
     def is_goal_reached(self) -> bool:
         with self._lock:
@@ -393,7 +400,7 @@ class GlobalPlanner(Resource):
                     continue
 
                 if reason is not None:
-                    self._handle_stop_message(reason)
+                    self._handle_stop_message(reason[1], expected_goal=reason[0])
                     last_stuck_check = time.perf_counter()
                     continue
 
@@ -411,7 +418,10 @@ class GlobalPlanner(Resource):
             if final_tolerance is None:
                 final_tolerance = self._rotation_tolerance
             if (
-                current_goal.position.distance(current_odom.position) < self._goal_tolerance
+                math.hypot(
+                    current_goal.position.x - current_odom.position.x,
+                    current_goal.position.y - current_odom.position.y,
+                ) < self._goal_tolerance
                 and abs(
                     angle_diff(current_goal.orientation.euler[2], current_odom.orientation.euler[2])
                 )
@@ -433,7 +443,7 @@ class GlobalPlanner(Resource):
                     deviation=round(deviation, 2),
                     threshold=self._max_path_deviation,
                 )
-                self._replan_path()
+                self._replan_path(expected_goal=current_goal)
                 last_stuck_check = time.perf_counter()
                 continue
 
@@ -450,20 +460,27 @@ class GlobalPlanner(Resource):
                 and self._position_tracker.is_stuck()
             ):
                 logger.info("Robot is stuck. Replanning.")
-                self._replan_path()
+                self._replan_path(expected_goal=current_goal)
                 last_stuck_check = time.perf_counter()
 
     def _on_stopped_navigating(self, stop_message: StopMessage) -> None:
         with self._lock:
-            self._replan_reason = stop_message
+            goal = self._current_goal
+            if goal is None or self._direct:
+                return
+            self._replan_reason = goal, stop_message
         # Signal the monitoring thread to do the replanning. This is so we don't have two
         # threads which could be replanning at the same time.
         self._replan_event.set()
 
-    def _handle_stop_message(self, stop_message: StopMessage) -> None:
+    def _handle_stop_message(
+        self, stop_message: StopMessage, *, expected_goal: PoseStamped | None = None,
+    ) -> None:
         with self._command_lock:
             with self._lock:
-                if self._direct:
+                if self._direct or (
+                    expected_goal is not None and self._current_goal is not expected_goal
+                ):
                     return
             self._handle_normal_stop_message(stop_message)
 
@@ -483,10 +500,12 @@ class GlobalPlanner(Resource):
             logger.error(f"No code to handle '{stop_message}'.")
             self.cancel_goal()
 
-    def _replan_path(self) -> None:
+    def _replan_path(self, *, expected_goal: PoseStamped | None = None) -> None:
         with self._command_lock:
             with self._lock:
-                if self._direct:
+                if self._direct or (
+                    expected_goal is not None and self._current_goal is not expected_goal
+                ):
                     return
             self._replan_normal_path()
 
@@ -510,7 +529,10 @@ class GlobalPlanner(Resource):
             angle_diff(current_goal.orientation.euler[2], current_odom.orientation.euler[2])
         ) < final_tolerance
         if (
-            current_goal.position.distance(current_odom.position) < self._replan_goal_tolerance
+            math.hypot(
+                current_goal.position.x - current_odom.position.x,
+                current_goal.position.y - current_odom.position.y,
+            ) < self._goal_tolerance
             and yaw_aligned
         ):
             self.cancel_goal(arrived=True)
@@ -522,9 +544,10 @@ class GlobalPlanner(Resource):
 
         self._replan_limiter.will_retry()
 
-        self._plan_path()
+        if not self._plan_path():
+            self.cancel_goal()
 
-    def _plan_path(self) -> None:
+    def _plan_path(self) -> bool:
         self.cancel_goal(but_will_try_again=True)
 
         with self._lock:
@@ -535,18 +558,18 @@ class GlobalPlanner(Resource):
             logger.warning(
                 "Ignoring plan request because goal was cleared before planning started."
             )
-            return
+            return False
 
         if current_odom is None:
             logger.warning("Cannot handle goal request: missing odometry.")
-            return
+            return False
 
         if self._known_free_only:
             with self._lock:
                 try:
                     grid = self._navigation_map.binary_costmap
                 except ValueError:
-                    return
+                    return False
                 now = time.monotonic()
                 if not (
                     current_odom.frame_id and current_odom.frame_id == grid.frame_id
@@ -555,12 +578,16 @@ class GlobalPlanner(Resource):
                     and 0 <= now - self._map_received <= 3.0
                 ):
                     logger.warning("Cannot plan known-free route with stale or mismatched inputs.")
-                    return
+                    return False
 
-        safe_goal = self._find_safe_goal(current_goal.position)
+        try:
+            safe_goal = self._find_safe_goal(current_goal.position)
+        except ValueError:
+            logger.warning("Cannot plan a route without a valid costmap.")
+            return False
 
         if not safe_goal:
-            return
+            return False
 
         path = self._find_wide_path(safe_goal, current_odom.position)
 
@@ -568,7 +595,7 @@ class GlobalPlanner(Resource):
             logger.warning(
                 "No path found to the goal.", x=round(safe_goal.x, 3), y=round(safe_goal.y, 3)
             )
-            return
+            return False
 
         resampled_path = smooth_resample_path(path, current_goal, 0.1)
         if (
@@ -582,13 +609,13 @@ class GlobalPlanner(Resource):
             self._global_config.robot_rotation_diameter / 2,
         ):
             logger.warning("Smoothed path leaves known free space.")
-            return
+            return False
 
         if self._forbidden_polygon is not None:
             from dimos.navigation.pit_perimeter import safe_path
             if not safe_path(self._forbidden_polygon, [(current_odom.position.x, current_odom.position.y)] + [(p.position.x, p.position.y) for p in resampled_path.poses]):
                 logger.warning("Smoothed path intersects the forbidden region.")
-                return
+                return False
 
         self.path.on_next(resampled_path)
 
@@ -596,6 +623,7 @@ class GlobalPlanner(Resource):
             self._local_planner.start_planning(resampled_path, known_free_only=True)
         else:
             self._local_planner.start_planning(resampled_path)
+        return True
 
     def _find_wide_path(self, goal: Vector3, robot_pos: Vector3) -> Path | None:
         #        sizes_to_try: list[float] = [2.2, 1.7, 1.3, 1]

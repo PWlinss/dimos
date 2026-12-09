@@ -126,8 +126,9 @@ class ReplanningAStarPlanner(Module, NavigationInterface):
 
     @rpc
     def set_goal(self, goal: PoseStamped, known_free_only: bool = False, forbidden_boundary=None) -> bool:
-        self._planner.handle_goal_request(goal, known_free_only=known_free_only, forbidden_boundary=forbidden_boundary)
-        return True
+        return self._planner.handle_goal_request(
+            goal, known_free_only=known_free_only, forbidden_boundary=forbidden_boundary,
+        )
 
     @rpc
     def set_direct_goal(self, goal: PoseStamped) -> bool:

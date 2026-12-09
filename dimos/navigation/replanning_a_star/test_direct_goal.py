@@ -163,7 +163,12 @@ def test_replan_near_goal_requires_nx_final_heading(monkeypatch):
     planner._current_goal = pose()
     planner._current_odom = pose(yaw=np.deg2rad(15))
     actions = []
-    monkeypatch.setattr(planner, "_plan_path", lambda: actions.append("plan"))
+
+    def plan():
+        actions.append("plan")
+        return True
+
+    monkeypatch.setattr(planner, "_plan_path", plan)
     monkeypatch.setattr(planner, "cancel_goal", lambda **kwargs: actions.append(kwargs))
     planner._replan_normal_path()
     assert actions == ["plan"]
@@ -174,3 +179,25 @@ def test_replan_near_goal_requires_nx_final_heading(monkeypatch):
     planner._current_odom = pose(yaw=np.deg2rad(15))
     planner._replan_normal_path()
     assert actions[-1] == {"arrived": True}
+
+
+def test_normal_replan_is_not_idle_or_arrived_at_loose_tolerance(monkeypatch):
+    planner = GlobalPlanner(GlobalConfig())
+    planner._current_odom = pose()
+    planner._current_goal = pose(0.274)
+    assert planner.get_state().value == "planning"
+    called = []
+
+    def plan():
+        called.append(planner.get_state().value)
+        return True
+
+    monkeypatch.setattr(planner, "_plan_path", plan)
+    planner._replan_normal_path()
+    assert called == ["planning"]
+    assert not planner.is_goal_reached()
+    old_goal = planner._current_goal
+    planner._current_goal = pose(1.0)
+    planner._handle_stop_message("arrived", expected_goal=old_goal)
+    assert planner.get_state().value == "planning"
+    assert not planner.is_goal_reached()
