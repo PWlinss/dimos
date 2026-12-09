@@ -1639,6 +1639,26 @@ def test_named_observation_only_saves_after_verified_arrival(monkeypatch, confir
         assert "未保存观察点" in result and saved == []
 
 
+def test_partial_arrival_redirects_named_observation_to_safe_continuation():
+    skill = _skill()
+    skill._expire_task = lambda task: None
+    task = skill._new_task("扫把")
+    task.observation_name = "扫把观察点"
+    task.candidate_id = "valid-candidate"
+    task.steps = 1
+    task.last_result = {"status": "partial", "full_candidate_reached": False}
+    status = skill._result_text(task, 1, "partial", "current pose", False)
+    rejected = skill.finish_navigation_task("画面已经能看清扫把", True)
+
+    for text in (status, rejected):
+        assert "has not been reached" in text
+        assert "navigate_to_candidate with candidate_id=valid-candidate" in text
+        assert "finish_navigation_task(success=False)" in text
+        assert "success=True" not in text
+    assert task.active
+    assert not skill._spatial_memory.saved_observations
+
+
 def test_discard_visual_projection_after_new_user_request():
     from types import SimpleNamespace
 

@@ -264,7 +264,10 @@ After arrival at a historical viewpoint, inspect the new image and assess whethe
 is reached; if not, use navigate_to_visual_point on the visible object. For an object, use the latest fresh image to decide whether it is reached and call
 finish_navigation_task(success=True, reason=your visual assessment).
 finish_navigation_task also verifies and saves the requested named observation when the user
-explicitly asks to save one. For that case use the post-arrival image from the last segment,
+explicitly asks to save one. Start this task with the exact object description from the user's
+message. After status=partial, continue to the same candidate if safe, select another safe
+viewpoint, or finish with success=False. A visible object during a partial segment is insufficient
+to save a named observation. After a confirmed full arrival use the image from that segment,
 without replacing it via observe or saving separately through tag_location. At the step limit
 the full arrival image can still be verified.
 For an exact saved place,

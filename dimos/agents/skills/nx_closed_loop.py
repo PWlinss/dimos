@@ -1789,6 +1789,15 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             cancel.wait(min(0.05, max(0.0, deadline - time.monotonic())))
         return None
 
+    @staticmethod
+    def _continue_observation_after_partial(task: _Task) -> str:
+        return (
+            "The observation viewpoint has not been reached. "
+            f"If the current route is safe, call navigate_to_candidate with candidate_id={task.candidate_id}. "
+            "If that viewpoint is unsuitable, select a different safe candidate within this task "
+            "or finish_navigation_task(success=False). A new image alone cannot complete the arrival."
+        )
+
     def _result_text(self, task: _Task, step: int, result: str, pose: str, full: bool) -> str:
         if task.perimeter_route:
             return (f"Pit perimeter segment {result}; completed waypoints "
@@ -1838,6 +1847,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             next_action = "Inspect the image and call finish_navigation_task with your decision and reason."
         elif can_continue and task.phase == "recovering":
             next_action = "Use this new image to choose a different target, or finish unsuccessfully; do not repeat the failed target."
+        elif can_continue and result == "partial" and task.observation_name:
+            next_action = self._continue_observation_after_partial(task)
         elif can_continue and not full:
             next_action = (
                 "Inspect the image and choose now: if the object is reached, call finish_navigation_task "
@@ -2150,6 +2161,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 return "Error: no active navigation task."
             if task.segment_active or task.phase == "assessing":
                 return "Error: wait for the current motion or visual verification."
+            if task.last_result.get("status") == "partial":
+                return f"Error: {self._continue_observation_after_partial(task)}"
             observation_id = task.observation_id
             image, pose = task.observation, task.observation_pose
             received = task.last_observed_image_received_monotonic
