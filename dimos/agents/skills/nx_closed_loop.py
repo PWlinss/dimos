@@ -50,6 +50,7 @@ class SpatialMemorySpec(Spec, Protocol):
     def query_by_text(self, text: str, limit: int = 5) -> list[dict[str, Any]]: ...
     def search_visualization(self, query: str) -> list[dict[str, Any]]: ...
     def query_tagged_location(self, query: str) -> RobotLocation | None: ...
+    def tag_location_if_absent(self, robot_location: RobotLocation) -> bool: ...
 
 
 class VisualGoalSpec(Spec, Protocol):
@@ -2188,7 +2189,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                           "image_ts": image.ts, "evidence": evidence},
             )
             try:
-                saved = self.get_rpc_calls("SpatialMemory.tag_location_if_absent")(location)
+                saved = self._spatial_memory.tag_location_if_absent(location)
             except Exception as exc:
                 logging.getLogger(__name__).warning("Observation save RPC failed (%s)", type(exc).__name__)
                 saved = False

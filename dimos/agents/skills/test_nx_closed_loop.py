@@ -42,9 +42,14 @@ class FakeImage:
 class FakeSnapshot:
     def __init__(self, locations: list[dict[str, Any]] | None = None) -> None:
         self.locations = locations or []
+        self.saved_observations: list[Any] = []
 
     def get_visualization_snapshot(self) -> dict[str, Any]:
         return {"locations": self.locations}
+
+    def tag_location_if_absent(self, robot_location: Any) -> bool:
+        self.saved_observations.append(robot_location)
+        return True
 
 
 class FakeNavigation:
@@ -1619,13 +1624,7 @@ def test_named_observation_only_saves_after_verified_arrival(monkeypatch, confir
         "frame_id": "odom", "ts": task.observation.ts,
     }
     task.last_observed_image_received_monotonic = time.monotonic()
-    saved = []
-
-    def save(location):
-        saved.append(location)
-        return True
-
-    skill.get_rpc_calls = lambda method: save
+    saved = skill._spatial_memory.saved_observations
     monkeypatch.setattr(
         "dimos.agents.skills.site_inspection.classify_object",
         lambda model, image, target: ("confirmed" if confirmed else "uncertain", "箱体特征"),
