@@ -27,6 +27,7 @@ Visual navigation environment (export before starting):
   DIMOS_NX_WEB_CAMERA_INTERVAL    Minimum web frame interval in seconds (default 0 compressed, 0.16 raw).
   DIMOS_NX_WEB_CAMERA_WIDTH       Maximum raw-path web frame width (default 1280).
   DIMOS_NX_WEB_CAMERA_HEIGHT      Maximum raw-path web frame height (default 720).
+  DIMOS_NX_AGENT_CONTEXT_MEMORY  Set to 1 for session-scoped context and named-scene task memory (default: off).
 
 Without verified calibration, visual movement is refused. User-accepted defaults
 are not measured calibration. The 640x360 Go2 candidate is for preview only and has not been measured

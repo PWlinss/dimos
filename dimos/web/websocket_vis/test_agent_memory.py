@@ -1,5 +1,6 @@
-from threading import RLock
+import asyncio
 import json
+from threading import RLock
 from types import SimpleNamespace
 
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
@@ -9,6 +10,8 @@ from dimos.perception.spatial_perception import SpatialMemory
 from dimos.web.websocket_vis.agent_memory import (
     AgentMemoryWebConfig,
     NXAgentMemoryWebModule,
+    _chat_room,
+    _context_owner,
     recent_response_duration_seconds,
     serialize_chat_message,
 )
@@ -128,6 +131,7 @@ def test_viewer_none_still_starts_command_center_web_server(monkeypatch) -> None
         agent=stream,
         agent_idle=stream,
         color_image=stream,
+        _tf=SimpleNamespace(start=lambda: None),
     )
 
     fake._subscribe_camera = lambda: NXAgentMemoryWebModule._subscribe_camera(fake)
@@ -196,7 +200,8 @@ def test_agent_publishes_initial_idle_after_graph_and_worker_are_ready(monkeypat
     fake = SimpleNamespace(
         rpc=object(),
         config=SimpleNamespace(
-            model_fixture=None, model_kwargs={}, model="test", system_prompt="test prompt"
+            model_fixture=None, model_kwargs={}, model="test", system_prompt="test prompt",
+            context_memory_enabled=False,
         ),
         _lock=RLock(),
         _state_graph=None,
@@ -461,3 +466,74 @@ def test_navigation_snapshot_returns_task_and_handles_unavailable_rpc() -> None:
         "ok": True, "data": None,
     }
     assert NXAgentMemoryWebModule.read_navigation_snapshot(fake) is None
+
+
+def test_scoped_socket_connect_reconnect_routes_chat_and_snapshot(monkeypatch) -> None:
+    web = NXAgentMemoryWebModule(context_memory_enabled=True)
+    web.agent = SimpleNamespace(transport=object())
+    web._agent_idle = True
+    web._reset_costmap_encoder = lambda: None
+    web._create_server()
+
+    async def exercise() -> None:
+        emitted = []
+        rooms = []
+        submitted = []
+        web._context_agent = SimpleNamespace(
+            submit_context_turn=lambda *args: submitted.append(args) or True,
+        )
+        web.read_private_navigation_snapshot = lambda owner: {"is_owner_a": owner == owner_a}
+        web.read_navigation_snapshot = lambda: None
+
+        async def emit(event, data, room=None):
+            emitted.append((event, data, room))
+
+        async def enter_room(sid, room):
+            rooms.append((sid, room))
+
+        monkeypatch.setattr(web.sio, "emit", emit)
+        monkeypatch.setattr(web.sio, "enter_room", enter_room)
+        handlers = web.sio.handlers["/"]
+        cap_a = {"agentContext": "a" * 64}
+        cap_b = {"agentContext": "b" * 64}
+        owner_a = _context_owner("socket-a", cap_a)
+        owner_b = _context_owner("socket-b", cap_b)
+
+        await handlers["connect"]("socket-a", {}, cap_a)
+        await handlers["connect"]("socket-b", {}, cap_b)
+        assert rooms == [("socket-a", _chat_room(owner_a)), ("socket-b", _chat_room(owner_b))]
+        assert await handlers["agent_send"]("socket-a", {
+            "text": "private request",
+            "owner": owner_b,
+            "sid": "socket-b",
+        }) == {"ok": True}
+        assert submitted == [("private request", owner_a, "socket-a")]
+        assert (await handlers["navigation_snapshot"]("socket-a"))["data"] == {"is_owner_a": True}
+        assert (await handlers["navigation_snapshot"]("socket-b"))["data"] == {"is_owner_a": False}
+
+        web._broadcast_loop = asyncio.get_running_loop()
+        await asyncio.to_thread(web._on_agent_message, AIMessage(
+            content="private result",
+            additional_kwargs={"dimos_context_owner": owner_a, "dimos_context_sid": "socket-a"},
+        ))
+        assert [(item["content"], room) for event, item, room in emitted if event == "agent_message"] == [
+            ("private result", _chat_room(owner_a)),
+        ]
+        assert "agent_messages" not in web.vis_state
+
+        await handlers["disconnect"]("socket-a", "test")
+        assert not (await handlers["agent_send"]("socket-a", {"text": "late"}))["ok"]
+        await handlers["connect"]("new-a", {}, cap_a)
+        await handlers["connect"]("new-b", {}, cap_b)
+        await handlers["connect"]("ephemeral", {}, {"agentContext": "invalid"})
+        snapshots = {room: item for event, item, room in emitted if event == "full_state"}
+        assert [msg["content"] for msg in snapshots["new-a"]["agent_messages"]] == ["private result"]
+        assert snapshots["new-b"]["agent_messages"] == []
+        assert snapshots["ephemeral"]["agent_messages"] == []
+        assert cap_a["agentContext"] not in repr(emitted)
+        assert owner_a not in repr(snapshots)
+
+    try:
+        _run(exercise())
+    finally:
+        web.stop()

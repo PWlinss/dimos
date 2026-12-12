@@ -34,6 +34,7 @@ from dimos.core.transport import LCMTransport
 from dimos.msgs.geometry_msgs import Transform
 from dimos.msgs.sensor_msgs import Image
 from dimos.perception.spatial_perception import SpatialMemory
+from dimos.perception.task_events import TASK_EVENT_FILENAME, TaskEventJournal
 from dimos.robot.unitree.type.odometry import Odometry
 from dimos.utils.data import get_data
 from dimos.utils.logging_config import setup_logger
@@ -274,9 +275,21 @@ def test_spatial_memory_snapshot_rebuilds_chroma_and_visual_memory(tmp_path) -> 
     memory.visual_memory_path = str(tmp_path / "source-visual.pkl")
     memory.vector_db = SimpleNamespace(client=source_client, collection_name="spatial_memory")
     memory._process_lock = RLock()
+    memory._task_events = TaskEventJournal()
+    owner = "a" * 64
+    assert memory.record_task_event(owner, {"task_id": "1", "phase": "completed", "saved": True})
+    assert not memory.record_task_event(owner, {"task_id": "2", "phase": "cancelled", "saved": True})
 
     destination = tmp_path / "snapshot"
     assert memory.snapshot_memory(str(destination)) is True
+
+    source_scope = memory.get_task_memory_scope()
+    source_events = memory.recent_task_events(owner)
+    assert [event["task_id"] for event in source_events] == ["1"]
+    memory._task_events = TaskEventJournal(str(destination / TASK_EVENT_FILENAME))
+    assert memory.get_task_memory_scope() != source_scope
+    assert memory.recent_task_events(owner) == source_events
+    assert memory.recent_task_events("b" * 64) == []
 
     snapshot_client = chromadb.PersistentClient(
         path=str(destination / "chromadb_data"),

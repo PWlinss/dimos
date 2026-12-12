@@ -15,11 +15,14 @@
 """WebSocket chat and read-only spatial-memory views for the NX panel."""
 
 import asyncio
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
+import hashlib
 import json
 import logging
 import os
+import re
 import socket
 import time
 from typing import Any, Literal, Protocol, TypedDict
@@ -79,6 +82,27 @@ class SpatialVisualizationSpec(Spec, Protocol):
     def search_visualization(self, query: str) -> list[MemoryRecord]: ...
 
 
+class ContextTurnAgentSpec(Spec, Protocol):
+    def submit_context_turn(self, text: str, owner: str, sid: str) -> bool: ...
+
+
+def _context_enabled(module: Any) -> bool:
+    return bool(getattr(getattr(module, "config", None), "context_memory_enabled", False))
+
+
+def _context_owner(sid: str, auth: Any) -> str:
+    token = auth.get("agentContext") if isinstance(auth, dict) else None
+    if isinstance(token, str) and re.fullmatch(r"[0-9a-f]{64}", token):
+        scope = f"browser:{token}"
+    else:
+        scope = f"socket:{sid}"
+    return hashlib.sha256(scope.encode()).hexdigest()
+
+
+def _chat_room(owner: str) -> str:
+    return f"agent-context:{owner}"
+
+
 class ChatMessage(TypedDict):
     id: str
     role: Literal["human", "ai", "tool"]
@@ -92,6 +116,7 @@ class ChatMessage(TypedDict):
 @dataclass
 class AgentMemoryWebConfig(ModuleConfig):
     agent_model: str | None = None
+    context_memory_enabled: bool = False
 
 
 class NXAgentMemoryWebModule(WebsocketVisModule):
@@ -110,6 +135,8 @@ class NXAgentMemoryWebModule(WebsocketVisModule):
         super().__init__(*args, **kwargs)
         self.world_frame_id = world_frame_id
         self._chat_messages: list[ChatMessage] = []
+        self._chat_by_owner: OrderedDict[str, list[ChatMessage]] = OrderedDict()
+        self._socket_owners: dict[str, str] = {}
         self._agent_idle: bool | None = None
         self._last_response_duration_seconds: float | None = None
         self._last_camera_emit = 0.0
@@ -165,11 +192,36 @@ class NXAgentMemoryWebModule(WebsocketVisModule):
         self._emit("agent_idle", bool(idle))
 
     def _on_agent_message(self, message: BaseMessage) -> None:
-        item = serialize_chat_message(message)
+        if _context_enabled(self):
+            owner = message.additional_kwargs.get("dimos_context_owner")
+            sid = message.additional_kwargs.get("dimos_context_sid")
+            if not isinstance(owner, str) or not re.fullmatch(r"[0-9a-f]{64}", owner) or not sid:
+                return
+            item = serialize_chat_message(message)
+            with self.state_lock:
+                messages = self._chat_by_owner.setdefault(owner, [])
+                messages.append(item)
+                del messages[:-200]
+                self._chat_by_owner.move_to_end(owner)
+                if len(self._chat_by_owner) > 32:
+                    self._chat_by_owner.popitem(last=False)
+            self._emit_context_message(owner, item)
+        else:
+            item = serialize_chat_message(message)
+            with self.state_lock:
+                self._chat_messages.append(item)
+                del self._chat_messages[:-200]
+            self._emit("agent_message", item)
+
+    def _emit_context_message(self, owner: str, item: ChatMessage) -> None:
+        if self.sio and self._broadcast_loop and not self._broadcast_loop.is_closed():
+            asyncio.run_coroutine_threadsafe(
+                self.sio.emit("agent_message", item, room=_chat_room(owner)), self._broadcast_loop
+            )
+
+    def _owner_for_sid(self, sid: str) -> str | None:
         with self.state_lock:
-            self._chat_messages.append(item)
-            del self._chat_messages[:-200]
-        self._emit("agent_message", item)
+            return self._socket_owners.get(sid)
 
     def _create_server(self) -> None:
         super()._create_server()
@@ -180,11 +232,28 @@ class NXAgentMemoryWebModule(WebsocketVisModule):
         connect_handler = self.sio.handlers["/"]["connect"]
 
         async def connect(sid: str, environ: dict[str, Any], auth: Any = None) -> Any:
+            if _context_enabled(self):
+                owner = _context_owner(sid, auth)
+                with self.state_lock:
+                    self._socket_owners[sid] = owner
+                assert self.sio is not None
+                await self.sio.enter_room(sid, _chat_room(owner))
+                with self.state_lock:
+                    details = self._connection_state()
+                    messages = list(self._chat_by_owner.get(owner, ()))
+                    details["agent_messages"] = messages
+                    details["agent_response_duration_seconds"] = recent_response_duration_seconds(messages)
+                return await connect_handler(sid, environ, client_state=details)
             with self.state_lock:
                 self.vis_state.update(self._connection_state())
             return await connect_handler(sid, environ)
 
+        async def disconnect(sid: str, _reason: Any = None) -> None:
+            with self.state_lock:
+                self._socket_owners.pop(sid, None)
+
         self.sio.handlers["/"]["connect"] = connect
+        self.sio.on("disconnect", disconnect)
         self.sio.on("agent_send", self._on_agent_send)
         self.sio.on("navigation_snapshot", self._on_navigation_snapshot)
         self.sio.on("memory_snapshot", self._on_memory_snapshot)
@@ -199,7 +268,7 @@ class NXAgentMemoryWebModule(WebsocketVisModule):
             "navigation_task_supported": getattr(type(self), "read_navigation_snapshot", NXAgentMemoryWebModule.read_navigation_snapshot) is not NXAgentMemoryWebModule.read_navigation_snapshot,
             "agent_available": self._agent_available(),
             "agent_idle": self._agent_idle,
-            "agent_messages": list(self._chat_messages),
+            "agent_messages": [] if _context_enabled(self) else list(self._chat_messages),
             "agent_model": getattr(getattr(self, "config", None), "agent_model", None),
             "agent_response_duration_seconds": getattr(
                 self, "_last_response_duration_seconds", None
@@ -208,6 +277,8 @@ class NXAgentMemoryWebModule(WebsocketVisModule):
         }
 
     def _agent_available(self) -> bool:
+        if _context_enabled(self):
+            return self.agent.transport is not None and getattr(self, "_context_agent", None) is not None
         return self.agent.transport is not None and self.human_input.transport is not None
 
     async def _on_agent_send(self, _sid: str, payload: Any) -> dict[str, Any]:
@@ -216,6 +287,10 @@ class NXAgentMemoryWebModule(WebsocketVisModule):
             return {"ok": False, "error": "text must be a non-empty string"}
         if len(text) > 4000:
             return {"ok": False, "error": "text must be at most 4000 characters"}
+        private = _context_enabled(self)
+        owner = self._owner_for_sid(_sid) if private else None
+        if private and owner is None:
+            return {"ok": False, "error": "agent session is not connected"}
         with self.state_lock:
             if not self._agent_available():
                 return {"ok": False, "error": "agent transport is not bound"}
@@ -224,21 +299,35 @@ class NXAgentMemoryWebModule(WebsocketVisModule):
             self._agent_idle = False
         self._emit("agent_idle", False)
         try:
-            self.human_input.publish(text)
+            if owner is not None:
+                context_agent: ContextTurnAgentSpec = getattr(self, "_context_agent")
+                submitted = await asyncio.to_thread(context_agent.submit_context_turn, text, owner, _sid)
+                if not submitted:
+                    raise RuntimeError("agent did not accept the turn")
+            else:
+                self.human_input.publish(text)
         except Exception as exc:
             with self.state_lock:
                 self._agent_idle = True
             self._emit("agent_idle", True)
-            return {"ok": False, "error": f"agent input publish failed: {exc}"}
+            error = "agent could not accept the turn" if owner is not None else f"agent input publish failed: {exc}"
+            return {"ok": False, "error": error}
         return {"ok": True}
 
     def read_navigation_snapshot(self) -> dict[str, Any] | None:
         """Return the navigation task snapshot when a navigator is connected."""
         return None
 
+    def read_private_navigation_snapshot(self, owner: str) -> dict[str, Any] | None:
+        return None
+
     async def _on_navigation_snapshot(self, _sid: str, _payload: Any = None) -> dict[str, Any]:
         try:
-            snapshot = await asyncio.to_thread(self.read_navigation_snapshot)
+            if _context_enabled(self):
+                owner = self._owner_for_sid(_sid)
+                snapshot = await asyncio.to_thread(self.read_private_navigation_snapshot, owner) if owner else None
+            else:
+                snapshot = await asyncio.to_thread(self.read_navigation_snapshot)
         except Exception:
             snapshot = None
         return {"ok": True, "data": snapshot}
@@ -434,12 +523,13 @@ def recent_response_duration_seconds(messages: list[ChatMessage]) -> float | Non
 
 
 __all__ = [
-    "ChatMessage",
     "AgentMemoryWebConfig",
+    "ChatMessage",
+    "ContextTurnAgentSpec",
     "MemoryRecord",
     "MemorySnapshot",
     "NXAgentMemoryWebModule",
     "SpatialVisualizationSpec",
-    "serialize_chat_message",
     "recent_response_duration_seconds",
+    "serialize_chat_message",
 ]

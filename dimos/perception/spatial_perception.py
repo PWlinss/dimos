@@ -16,8 +16,8 @@
 Spatial Memory module for creating a semantic map of the environment.
 """
 
-from datetime import datetime
 import base64
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -43,6 +43,7 @@ from dimos.core.module import Module
 from dimos.core.module_coordinator import ModuleCoordinator
 from dimos.core.stream import In
 from dimos.msgs.sensor_msgs import Image
+from dimos.perception.task_events import TASK_EVENT_FILENAME, TaskEventJournal
 from dimos.types.robot_location import RobotLocation
 from dimos.utils.logging_config import setup_logger
 
@@ -96,6 +97,7 @@ class SpatialMemory(Module):
         transform_tolerance_sec: float = 0.2,
         min_rotation_threshold: float = 0.0,
         similarity_threshold: float | None = None,
+        task_event_path: str = "",
     ) -> None:
         """
         Initialize the spatial perception system.
@@ -112,6 +114,7 @@ class SpatialMemory(Module):
             world_frame_id: Frame in which the stored poses are expressed
             base_frame_id: Robot base frame to query from TF
             transform_tolerance_sec: Maximum allowed timestamp distance for TF lookup
+            task_event_path: Named scene's journal, empty for a run-local journal
         """
         self.collection_name = collection_name
         self.embedding_model = embedding_model
@@ -208,6 +211,7 @@ class SpatialMemory(Module):
         self._latest_video_frame: np.ndarray | None = None  # type: ignore[type-arg]
         self._process_interval = 1
         self._process_lock = RLock()
+        self._task_events = TaskEventJournal(task_event_path)
         self._stopped = False
 
         logger.info(f"SpatialMemory initialized with model {embedding_model}")
@@ -432,6 +436,31 @@ class SpatialMemory(Module):
         return False
 
     @rpc
+    def get_task_memory_scope(self) -> str:
+        """Return the opaque identity of this named scene or the current blank run."""
+        return self._task_events.scope
+
+    @rpc
+    def record_task_event(self, owner: str, event: dict[str, Any]) -> bool:
+        """Record one terminal navigation outcome for the authenticated session."""
+        try:
+            with self._process_lock:
+                return self._task_events.record(owner, event)
+        except (OSError, TypeError, ValueError, RecursionError):
+            logger.warning("Could not record task memory event")
+            return False
+
+    @rpc
+    def recent_task_events(self, owner: str, limit: int = 12) -> list[dict[str, Any]]:
+        """Read this authenticated session's terminal task facts, newest first."""
+        try:
+            with self._process_lock:
+                return self._task_events.recent(owner, limit)
+        except (OSError, TypeError, ValueError, RecursionError):
+            logger.warning("Could not read task memory events")
+            return []
+
+    @rpc
     def snapshot_memory(self, destination: str) -> bool:
         """Export a consistent, independently loadable snapshot of spatial memory."""
         if not destination or self.db_path is None or self._visual_memory is None:
@@ -543,6 +572,7 @@ class SpatialMemory(Module):
                     json.dumps(integrity, ensure_ascii=False, indent=2) + "\n",
                     encoding="utf-8",
                 )
+                self._task_events.snapshot(staging / TASK_EVENT_FILENAME)
 
             if target.exists():
                 target.rmdir()

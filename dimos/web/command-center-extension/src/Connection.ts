@@ -20,13 +20,33 @@ import {
   Vector,
 } from "./types";
 
+function agentContextToken(): string | undefined {
+  // getRandomValues also works when the local NX panel is served over HTTP.
+  const key = "dimos-agent-context";
+  try {
+    const saved = sessionStorage.getItem(key);
+    if (saved && /^[0-9a-f]{64}$/.test(saved)) return saved;
+  } catch {
+    // Storage may be blocked. Use an in-memory token for this connection.
+  }
+  if (!globalThis.crypto?.getRandomValues) return undefined;
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  const token = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  try {
+    sessionStorage.setItem(key, token);
+  } catch {
+    // Socket.IO retains the token for reconnects.
+  }
+  return token;
+}
+
 export default class Connection {
   socket: Socket;
   dispatch: React.Dispatch<AppAction>;
 
   constructor(dispatch: React.Dispatch<AppAction>) {
     this.dispatch = dispatch;
-    this.socket = io();
+    this.socket = io({ auth: { agentContext: agentContextToken() } });
 
     this.socket.on("connect", () => {
       this.dispatch({ type: "RESET_AGENT_CONNECTION", payload: true });

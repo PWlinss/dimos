@@ -28,10 +28,16 @@ from dimos.agents.skills.nx_read_only import nx_read_only_skill
 from dimos.core.blueprints import autoconnect
 from dimos.core.transport import LCMTransport
 from dimos.mapping.nx_loop_shadow import NXLoopShadowMapper
-from dimos.mapping.nx_scenes import SCENE_ROOT, list_scenes, save_scene, select_scene
+from dimos.mapping.nx_scenes import (
+    SCENE_ROOT,
+    list_scenes,
+    save_scene,
+    select_scene,
+    task_event_path,
+)
 from dimos.mapping.odom_pointcloud_transform import OdomPointCloudTransformer
-from dimos.mapping.voxels import VoxelGridMapper
 from dimos.mapping.odom_tf_relay import odom_tf_relay
+from dimos.mapping.voxels import VoxelGridMapper
 from dimos.msgs.geometry_msgs import PoseStamped
 from dimos.msgs.nav_msgs import OccupancyGrid
 from dimos.msgs.sensor_msgs import Image, PointCloud2
@@ -43,7 +49,7 @@ from dimos.robot.unitree.go2.blueprints.navigation.unitree_go2_nx_bridge import 
 )
 from dimos.spec.utils import Spec
 from dimos.visualization.rerun.bridge import RerunBridgeModule
-from dimos.web.websocket_vis.agent_memory import NXAgentMemoryWebModule
+from dimos.web.websocket_vis.agent_memory import ContextTurnAgentSpec, NXAgentMemoryWebModule
 from dimos.web.websocket_vis.websocket_vis_module import WebsocketVisModule
 
 
@@ -59,6 +65,10 @@ class AgentCancelSpec(Spec, Protocol):
     def cancel_current_turn(self) -> None: ...
 
 
+class PrivateNavigationSnapshotSpec(Spec, Protocol):
+    def get_private_navigation_snapshot(self, owner: str) -> dict: ...
+
+
 class SceneMapSpec(Spec, Protocol):
     def save_map(self, path: str) -> str: ...
 
@@ -68,6 +78,7 @@ class SceneMemorySpec(Spec, Protocol):
 
 
 _corrected_nav = os.getenv("DIMOS_NX_CORRECTED_NAV") == "1"
+_context_memory_enabled = os.getenv("DIMOS_NX_AGENT_CONTEXT_MEMORY") == "1"
 
 
 class NXClosedLoopWebModule(NXAgentMemoryWebModule):
@@ -75,6 +86,9 @@ class NXClosedLoopWebModule(NXAgentMemoryWebModule):
 
     _navigation: ClosedLoopStopSpec
     _cancel_agent: AgentCancelSpec
+    if _context_memory_enabled:
+        _context_agent: ContextTurnAgentSpec
+        _private_navigation: PrivateNavigationSnapshotSpec
     if not _corrected_nav:
         _scene_map: SceneMapSpec
     _scene_memory: SceneMemorySpec
@@ -135,7 +149,7 @@ class NXClosedLoopWebModule(NXAgentMemoryWebModule):
             valid = isinstance(text, str) and bool(text.strip()) and len(text) <= 4000
             with self.state_lock:
                 ready = self._agent_available() and self._agent_idle is True
-            if self._needs_prepare and valid and ready:
+            if not _context_memory_enabled and self._needs_prepare and valid and ready:
                 try:
                     await asyncio.to_thread(self._navigation.prepare_agent_turn)
                 except Exception:
@@ -150,7 +164,7 @@ class NXClosedLoopWebModule(NXAgentMemoryWebModule):
             self._cancel_pending = True
             try:
                 await asyncio.to_thread(self._navigation.fence_agent_turn)
-                self._needs_prepare = True
+                self._needs_prepare = not _context_memory_enabled
                 await asyncio.to_thread(self._cancel_agent.cancel_current_turn)
                 await asyncio.to_thread(self._navigation.cancel_agent_navigation)
                 self._cancel_pending = False
@@ -160,6 +174,9 @@ class NXClosedLoopWebModule(NXAgentMemoryWebModule):
 
     def read_navigation_snapshot(self) -> dict:
         return self._navigation.get_navigation_snapshot()
+
+    def read_private_navigation_snapshot(self, owner: str) -> dict:
+        return self._private_navigation.get_private_navigation_snapshot(owner)
 
     def _create_server(self) -> None:
         super()._create_server()
@@ -282,13 +299,34 @@ List requests call list_saved_places without starting a navigation task.
 State queries call get_navigation_state; standalone tag requests use tag_location.
 """
 
+_CONTEXT_TOOLS_PROMPT = """\
+This blueprint also provides recall_task_history, remember_current_observation, and repeat_previous_patrol.
+Use recall_task_history for past sights, places, and inspection results. Report when the evidence is
+historical, and distinguish observed, arrived, and saved. A historical viewpoint is the robot's
+observation pose. Use inspect_current_view for current questions such as whether the object is still
+there or what color it is, without movement. Resolve the subject using the current turn's scene facts.
+For an explicit approach referring to the previous object, use the validated resolved_target with
+start_navigation_task(goal_type="object") and the new image only. If the object is not visible, report
+that and stop. For an explicit return to the recent saved viewpoint, use its validated resolved_target
+with start_navigation_task(goal_type="place") and exact-name search_memory. Never use historical IDs,
+images, coordinates, or outcomes to move or to infer current visibility.
+For an explicit go-home request, use resolved_target with goal_type="place" and the exact saved name.
+If the active scene has missing or ambiguous home aliases, ask which saved place to use.
+For an explicit request to remember the current observation point, call remember_current_observation.
+It checks the full arrival, the current pose and a fresh image, and handles saving in one call.
+For an explicit request to repeat, modify, or continue the previous patrol, call repeat_previous_patrol.
+Never replay a tool or restart a route on your own. If a reference is missing or ambiguous, ask for
+the object, place, or route. Current stop and negation requests take priority over prior context.
+"""
+
 NX_AGENT_MODEL = "openai:" + os.getenv("QWEN_MODEL", "qwen3.8-omni-flash")
 _scene_memory = os.getenv("DIMOS_NX_SCENE_MEMORY")
+_scene_map_path = os.getenv("DIMOS_NX_SCENE_MAP")
 _shadow_enabled = os.getenv("DIMOS_NX_LOOP_CLOSURE") == "1"
 if _corrected_nav and (
     not _shadow_enabled
     or _scene_memory
-    or os.getenv("DIMOS_NX_SCENE_MAP")
+    or _scene_map_path
     or os.getenv("DIMOS_NX_LOOP_REFERENCE")
 ):
     raise RuntimeError(
@@ -348,6 +386,7 @@ unitree_go2_nx_closed_loop = (
             agent_model=NX_AGENT_MODEL,
             world_frame_id=_world_frame,
             goal_frame_id=_world_frame if _corrected_nav else "world",
+            context_memory_enabled=_context_memory_enabled,
         ),
         spatial_memory(
             new_memory=False,
@@ -357,17 +396,27 @@ unitree_go2_nx_closed_loop = (
             min_distance_threshold=0.2,
             min_rotation_threshold=radians(15),
             similarity_threshold=0.95,
+            task_event_path=task_event_path(_scene_map_path, _scene_memory)
+            if _context_memory_enabled
+            else "",
             **_memory_paths,
         ),
         odom_tf_relay(world_frame_id=_world_frame, base_frame_id="base_link"),
         nx_visual_goal(world_frame_id=_world_frame),
-        nx_closed_loop_navigation_skill(goal_frame_id=_world_frame, verifier_model=NX_AGENT_MODEL,
-                                        pit_patrol_enabled=os.getenv("DIMOS_NX_PIT_PATROL") == "1"),
+        nx_closed_loop_navigation_skill(
+            goal_frame_id=_world_frame,
+            verifier_model=NX_AGENT_MODEL,
+            pit_patrol_enabled=os.getenv("DIMOS_NX_PIT_PATROL") == "1",
+            context_memory_enabled=_context_memory_enabled,
+        ),
         nx_read_only_skill(verifier_model=NX_AGENT_MODEL),
         agent(
-            system_prompt=NX_CLOSED_LOOP_SYSTEM_PROMPT,
+            system_prompt=NX_CLOSED_LOOP_SYSTEM_PROMPT + (
+                "\n" + _CONTEXT_TOOLS_PROMPT if _context_memory_enabled else ""
+            ),
             model=NX_AGENT_MODEL,
             reset_history_on_human_input=True,
+            context_memory_enabled=_context_memory_enabled,
             model_kwargs={
                 "streaming": True,
                 "reasoning_effort": "none",

@@ -13,9 +13,11 @@
 # limitations under the License.
 
 import json
+from collections import OrderedDict
 import re
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 from typing import Any
@@ -43,6 +45,18 @@ class FakeSnapshot:
     def __init__(self, locations: list[dict[str, Any]] | None = None) -> None:
         self.locations = locations or []
         self.saved_observations: list[Any] = []
+        self.scene = "selected-scene"
+        self.task_events: dict[tuple[str, str], list[dict[str, Any]]] = {}
+
+    def get_task_memory_scope(self) -> str:
+        return self.scene
+
+    def record_task_event(self, owner: str, event: dict[str, Any]) -> bool:
+        self.task_events.setdefault((self.scene, owner), []).insert(0, event)
+        return True
+
+    def recent_task_events(self, owner: str, limit: int = 12) -> list[dict[str, Any]]:
+        return self.task_events.get((self.scene, owner), [])[:limit]
 
     def get_visualization_snapshot(self) -> dict[str, Any]:
         return {"locations": self.locations}
@@ -165,6 +179,279 @@ def _feed_images(skill: NXClosedLoopNavigationSkillContainer, stop: threading.Ev
     while not stop.is_set():
         skill._on_color_image(FakeImage())  # type: ignore[arg-type]
         time.sleep(0.005)
+
+
+def _context_skill(*, locations=None, nav=None):
+    skill = _skill(locations=locations, nav=nav)
+    skill._context_memory_enabled = True
+    skill._context_owner = ""
+    skill._context_scene = ""
+    skill._context_stop_required = False
+    skill._context_recent = OrderedDict()
+    skill._session_tags = {}
+    skill._rememberable_task = None
+    skill._expire_task = lambda task: None
+    skill._verifier_model = "mock"
+    skill._tf = SimpleNamespace(get=lambda *args, **kwargs: SimpleNamespace(
+        translation=skill._latest_odom.position, rotation=skill._latest_odom.orientation,
+    ))
+
+    def fresh_image(*args):
+        image = FakeImage()
+        image.data = SimpleNamespace(shape=(20, 30, 3))
+        skill._on_color_image(image)
+        return image
+
+    skill._wait_for_post_result_image = fresh_image
+    return skill
+
+
+def test_context_broom_lifecycle_uses_fresh_goals_and_scoped_historical_evidence(monkeypatch):
+    owner = "a" * 64
+    skill = _context_skill(locations=[
+        {"name": "home", "position": {"x": 0, "y": 0}, "coordinate_frame": "odom"},
+    ])
+    nav, memory, agent = skill._navigation_spec, skill._spatial_memory, skill._agent_spec
+    skill._visual_goal = SimpleNamespace(locate_visual_goal=lambda *args: {
+        "ok": True, "x": 1.0, "y": 0.0, "z": 0.0, "yaw": 0.0,
+        "target_odom": [1.5, 0.0], "standoff": 0.5, "frame_id": "odom",
+    })
+    verified = []
+    monkeypatch.setattr(
+        "dimos.agents.skills.site_inspection.classify_object",
+        lambda model, image, query: (verified.append((image.ts, query)) or ("confirmed", "红色扫把")),
+    )
+
+    assert skill.begin_context_turn("找扫把", 1, owner)["ok"]
+    assert skill.start_navigation_task("扫把")["__dimos_tool_image__"]
+    found_image = skill._task.observation_id
+    assert skill.finish_navigation_task("看到红色扫把", True)["status"] == "completed"
+    assert not nav.goals
+    for generation, text in [(2, "它什么颜色？"), (3, "不要靠近它"), (4, "靠近它了吗")]:
+        facts = skill.begin_context_turn(text, generation, owner)["facts"]
+        assert facts["focus_object"] == "扫把" and "resolved_target" not in facts
+        assert "明确授权" in skill.start_navigation_task("扫把")
+        assert "扫把" in skill.recall_task_history("扫把")
+        assert not nav.goals
+
+    assert skill.begin_context_turn("  靠近它一点。 ", 5, owner)["facts"]["resolved_target"] == "扫把"
+    assert skill._last_human_input == "  靠近它一点。 "
+    assert "唯一目标" in skill.start_navigation_task("水桶")
+    assert skill.start_navigation_task("扫把")["__dimos_tool_image__"]
+    observation_id = skill._task.observation_id
+    assert found_image != observation_id
+    assert "新鲜深度" in skill.search_memory("扫把")
+    assert "stale" in skill.navigate_to_visual_point(found_image, [0.5, 0.5])
+    assert skill.navigate_to_visual_point(observation_id, [0.5, 0.5])["__dimos_yield_segment__"]
+    assert agent.event.wait(1)
+    agent.event.clear()
+    arrival_ts = skill._task.observation.ts
+    assert skill.finish_navigation_task("完整到达，扫把在眼前", True)["status"] == "completed"
+
+    assert skill.begin_context_turn("记住这里", 6, owner)["ok"]
+    assert "核验" in skill.tag_location("扫把观察点")
+    assert skill.remember_current_observation()["status"] == "completed"
+    assert verified == [(memory.saved_observations[0].metadata["image_ts"], "扫把")]
+    assert verified[0][0] > arrival_ts
+    assert memory.saved_observations[0].position == (1.0, 0.0, 0.0)
+    assert isinstance(skill.remember_current_observation(), str)
+    assert len(memory.saved_observations) == 1 and len(nav.goals) == 1
+    memory.locations.append({"name": "扫把观察点", "position": {"x": 1, "y": 0}, "coordinate_frame": "odom"})
+
+    assert skill.begin_context_turn("回家", 7, owner)["facts"]["resolved_target"] == "home"
+    assert skill.start_navigation_task("home", "place")["__dimos_tool_image__"]
+    assert skill.navigate_to_candidate(_candidate_id(skill.search_memory("home")))["__dimos_yield_segment__"]
+    assert agent.event.wait(1)
+    agent.event.clear()
+    assert skill.finish_navigation_task(success=True)["status"] == "completed"
+    assert "resolved_target" not in skill.begin_context_turn("再去刚才找到水桶的地方", 8, owner)["facts"]
+    assert "已保存的地点" in skill.start_navigation_task("扫把观察点", "place")
+    assert skill.begin_context_turn("再去刚才找到扫把的地方", 9, owner)["facts"]["resolved_target"] == "扫把观察点"
+    assert skill.start_navigation_task("扫把观察点", "place")["__dimos_tool_image__"]
+    assert skill.navigate_to_candidate(_candidate_id(skill.search_memory("扫把观察点")))["__dimos_yield_segment__"]
+    assert agent.event.wait(1)
+    assert skill.finish_navigation_task(success=True)["status"] == "completed"
+    assert [goal.position.x for goal in nav.goals] == [1, 0, 1]
+    for generation, text in [(10, "它还在吗"), (11, "总结")]:
+        assert skill.begin_context_turn(text, generation, owner)["ok"]
+        assert "historical_robot_observation_pose" in skill.recall_task_history("扫把")
+        assert "明确授权" in skill.start_navigation_task("扫把", "object")
+    assert len(nav.goals) == 3 and len(memory.saved_observations) == 1
+
+
+def test_context_home_requires_one_fresh_exact_saved_alias():
+    owner = "a" * 64
+    main = {"name": "Home", "position": {"x": 1, "y": 0}, "coordinate_frame": "odom"}
+    alias = {"name": "家", "position": {"x": 0, "y": 0}, "coordinate_frame": "odom"}
+    skill = _context_skill(locations=[main, alias])
+    nav, memory = skill._navigation_spec, skill._spatial_memory
+
+    facts = skill.begin_context_turn("请帮我回到家。", 1, owner)["facts"]
+    assert facts["requested_action"] == "home" and "resolved_target" not in facts
+    assert "无法唯一确认" in skill.start_navigation_task("Home", "place")
+    memory.locations = []
+    assert "resolved_target" not in skill.begin_context_turn("回家", 2, owner)["facts"]
+    assert "无法唯一确认" in skill.start_navigation_task("Home", "place")
+
+    memory.locations = [main]
+    for generation, text in [(3, "请你不要回家"), (4, "回家了吗？")]:
+        assert "resolved_target" not in skill.begin_context_turn(text, generation, owner)["facts"]
+        assert "明确授权" in skill.start_navigation_task("Home", "place")
+    assert not nav.goals
+
+    facts = skill.begin_context_turn("请帮我回家。", 5, owner)["facts"]
+    assert facts["resolved_target"] == "Home"
+    assert "无法唯一确认" in skill.start_navigation_task("home", "place")
+    assert "无法唯一确认" in skill.start_navigation_task("Home", "object")
+    assert skill.start_navigation_task("Home", "place")["__dimos_tool_image__"]
+    assert "已保存地点名称" in skill.search_memory("家")
+    candidate = _candidate_id(skill.search_memory("Home"))
+    main["position"]["x"] = 2
+    assert "地点有变化" in skill.navigate_to_candidate(candidate)
+    assert not nav.goals
+
+    memory.locations = [main, alias]
+    assert skill.begin_context_turn("前往「Home」", 6, owner)["ok"]
+    assert skill.start_navigation_task("Home", "place")["__dimos_tool_image__"]
+    assert skill.navigate_to_candidate(_candidate_id(skill.search_memory("Home")))["__dimos_yield_segment__"]
+    assert skill._agent_spec.event.wait(1)
+    assert len(nav.goals) == 1 and nav.goals[0].position.x == 2
+
+
+def test_context_rejects_partial_save_and_owner_scene_crossover():
+    owner = "a" * 64
+    skill = _context_skill()
+    memory = skill._spatial_memory
+    assert skill.begin_context_turn("找扫把", 1, owner)["ok"]
+    skill.start_navigation_task("扫把")
+    skill._task.last_result = {"status": "partial", "full_candidate_reached": False}
+    assert skill.finish_navigation_task("看到了红色扫把", True)["status"] == "completed"
+    event = memory.recent_task_events(owner)[0]
+    assert event["observed"] and not event["arrived"] and not event["saved"]
+    assert skill.begin_context_turn("记住这里", 2, owner)["ok"]
+    assert "无法保存" in skill.remember_current_observation()
+    assert memory.saved_observations == []
+    assert "resolved_target" not in skill.begin_context_turn("再去刚才找到扫把的地方", 3, owner)["facts"]
+
+    another_owner = "b" * 64
+    assert skill.get_private_navigation_snapshot(another_owner)["task_id"] is None
+    assert skill.begin_context_turn("靠近它", 4, another_owner)["facts"] == {
+        "scene": "selected-scene", "requested_action": "approach",
+    }
+    assert skill.get_navigation_snapshot()["task_id"] is None
+    assert "唯一目标" in skill.start_navigation_task("扫把")
+    memory.scene = "blank-scene"
+    assert "focus_object" not in skill.begin_context_turn("靠近它", 5, owner)["facts"]
+
+    restarted = _context_skill()
+    restarted._spatial_memory = memory
+    memory.scene = "selected-scene"
+    facts = restarted.begin_context_turn("上次在哪里看到扫把", 1, owner)["facts"]
+    assert facts["focus_object"] == "扫把"
+    assert "task_id" not in facts["last_task"] and "observation_pose" not in facts["last_task"]
+    assert "historical_robot_observation_pose" in restarted.recall_task_history("扫把")
+    assert not restarted._navigation_spec.goals
+
+
+def test_context_patrol_revises_questions_and_resumes_only_remaining_stations(monkeypatch):
+    owner = "a" * 64
+    locations = [
+        {"name": name, "position": {"x": index, "y": 0}, "coordinate_frame": "odom"}
+        for index, name in enumerate(("甲", "乙", "丁", "家"))
+    ]
+    skill = _context_skill(locations=locations)
+    nav, agent, memory = skill._navigation_spec, skill._agent_spec, skill._spatial_memory
+    request = "依次巡检甲和乙，看看阀门颜色，看看门是否关闭，最后返回家"
+    assert skill.begin_context_turn(request, 1, owner)["ok"]
+    assert "exact question" in skill.start_patrol(["甲", "乙"], ["看看表盘", ""], "家")
+    assert skill.start_patrol(["甲", "乙"], ["看看阀门颜色", "看看门是否关闭"], "家")["__dimos_yield_segment__"]
+    assert agent.event.wait(1)
+    agent.event.clear()
+    question_calls = []
+    monkeypatch.setattr("dimos.agents.skills.site_inspection.inspect_question", lambda _, image, place, question: (
+        question_calls.append((place, question)) or "良好"
+    ))
+    assert skill.inspect_arrival()["__dimos_yield_segment__"]
+    assert agent.event.wait(1)
+    assert [goal.position.x for goal in nav.goals] == [0, 1]
+
+    assert skill.begin_context_turn("上次巡检的结果如何？", 2, owner)["ok"]
+    assert "未完成站点" not in skill.recall_task_history("甲") and "甲: 良好" in skill.recall_task_history("甲")
+    assert "请明确" in skill.repeat_previous_patrol()
+    assert memory.recent_task_events(owner)[0]["phase"] == "cancelled"
+    assert memory.recent_task_events(owner)[0]["patrol"]["index"] == 1
+    assert len(nav.goals) == 2
+
+    assert skill.begin_context_turn("继续巡检", 3, owner)["ok"]
+    agent.event.clear()
+    assert skill.repeat_previous_patrol()["__dimos_yield_segment__"]
+    assert agent.event.wait(1)
+    assert skill._task.query == "乙" and skill._task.inspection_question == "看看门是否关闭"
+    agent.event.clear()
+    assert skill.inspect_arrival()["__dimos_yield_segment__"]
+    assert agent.event.wait(1)
+    assert skill._task.query == "家"
+    assert skill.inspect_arrival()["status"] == "completed"
+    assert question_calls == [("甲", "看看阀门颜色"), ("乙", "看看门是否关闭")]
+    assert memory.recent_task_events(owner)[0]["patrol"]["index"] == 2
+
+    assert skill.begin_context_turn("继续巡检", 4, owner)["ok"]
+    assert "没有可确认" in skill.repeat_previous_patrol()
+    assert skill.begin_context_turn("按上次巡检，把「甲」换成「丁」", 5, owner)["ok"]
+    agent.event.clear()
+    assert skill.repeat_previous_patrol()["__dimos_yield_segment__"]
+    assert agent.event.wait(1)
+    assert skill._task.query == "丁" and skill._task.inspection_question == "看看阀门颜色"
+    assert skill.begin_context_turn("按上次巡检，把「丁」的问题改为「看看阀门是否打开」", 6, owner)["ok"]
+    assert skill.repeat_previous_patrol()["__dimos_yield_segment__"]
+    assert skill._task.query == "丁" and skill._task.inspection_question == "看看阀门是否打开"
+    assert skill.begin_context_turn("按照上次的方式再巡检一次", 7, owner)["ok"]
+    assert skill.repeat_previous_patrol()["__dimos_yield_segment__"]
+    assert skill._task.query == "丁" and skill._task.inspection_question == "看看阀门是否打开"
+    assert skill.begin_context_turn("不要按照上次的方式再巡检一次", 8, owner)["ok"]
+    assert "请明确" in skill.repeat_previous_patrol()
+
+
+def test_context_turn_keeps_previous_scope_and_rejects_late_segment_until_stop_confirmed():
+    previous_owner, next_owner = "a" * 64, "b" * 64
+    nav = FakeNavigation(reached=False)
+    skill = _context_skill(locations=[
+        {"name": "家", "position": {"x": 1, "y": 0}, "coordinate_frame": "odom"},
+    ], nav=nav)
+    assert skill.begin_context_turn("回家", 1, previous_owner)["ok"]
+    skill.start_navigation_task("家", "place")
+    assert skill.navigate_to_candidate(_candidate_id(skill.search_memory("家")))["__dimos_yield_segment__"]
+    task = skill._task
+    nav.cancel_goal = lambda: False
+    assert not skill.begin_context_turn("靠近它", 2, next_owner)["ok"]
+    assert skill._context_owner == previous_owner and skill._human_input_count == 1
+    assert skill._last_human_input == "回家" and skill._turn_fenced
+    assert type(skill.start_navigation_task("家", "place")) is str
+    nav.cancel_goal = lambda: True
+    assert skill.begin_context_turn("靠近它", 3, next_owner)["ok"]
+    assert task.phase == "cancelled" and skill._context_owner == next_owner
+    assert not skill._agent_spec.event.wait(0.15)
+    assert len(nav.goals) == 1
+    assert skill._spatial_memory.recent_task_events(next_owner) == []
+    assert skill._spatial_memory.recent_task_events(previous_owner)[0]["phase"] == "cancelled"
+
+
+def test_context_rpc_rechecks_generation_at_the_tool_motion_boundary(monkeypatch):
+    owner = "a" * 64
+    skill = _context_skill()
+    assert skill.begin_context_turn("找扫把", 1, owner)["ok"]
+    original = skill.start_navigation_task
+
+    def delayed_start(*args, **kwargs):
+        assert skill.begin_context_turn("找扫把", 2, owner)["ok"]
+        return original(*args, **kwargs)
+
+    delayed_start.__skill__ = True
+    monkeypatch.setattr(skill, "start_navigation_task", delayed_start)
+    assert "turn" in skill.invoke_context_skill(1, "start_navigation_task", ["扫把"], {})
+    assert skill._task is None
+    assert "superseded" in skill.invoke_context_skill(1, "stop_navigation", [], {})
+    assert skill._navigation_spec.cancel_count == 0
 
 
 def _candidate_id(message: Any) -> str:

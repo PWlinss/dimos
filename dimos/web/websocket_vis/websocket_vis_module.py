@@ -287,9 +287,11 @@ class WebsocketVisModule(Module):
 
         # Register SocketIO event handlers
         @self.sio.event  # type: ignore[untyped-decorator]
-        async def connect(sid, environ) -> None:  # type: ignore[no-untyped-def]
+        async def connect(sid, environ, _auth=None, *, client_state=None) -> None:  # type: ignore[no-untyped-def]
             with self.state_lock:
                 current_state = dict(self.vis_state)
+            if client_state is not None:
+                current_state.update(client_state)
 
             # Include GPS goal points in the initial state
             if self.gps_goal_points:

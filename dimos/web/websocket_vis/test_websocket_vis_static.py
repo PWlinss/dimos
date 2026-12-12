@@ -8,7 +8,9 @@
 
 import asyncio
 from pathlib import Path
+from threading import RLock
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 from starlette.testclient import TestClient
 
@@ -51,3 +53,18 @@ def test_control_events_require_finite_numeric_payloads() -> None:
     assert goals == []
     asyncio.run(handlers["click"]("test", [1, 2]))
     assert len(goals) == 1 and goals[0].x == 1 and goals[0].y == 2
+
+
+def test_generic_websocket_connect_accepts_auth_and_scopes_initial_state() -> None:
+    module = web_module.WebsocketVisModule.__new__(web_module.WebsocketVisModule)
+    module.state_lock = RLock()
+    module.vis_state = {"map": "ready"}
+    module.gps_goal_points = []
+    module._reset_costmap_encoder = lambda: None
+    module._create_server()
+    module.sio.emit = AsyncMock()
+
+    connect = module.sio.handlers["/"]["connect"]
+    asyncio.run(connect("new-client", {}, {"agentContext": "a" * 64}))
+
+    module.sio.emit.assert_awaited_once_with("full_state", {"map": "ready"}, room="new-client")

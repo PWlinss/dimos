@@ -1,4 +1,4 @@
-"""Immutable NX scene snapshots and selection for the next startup."""
+"""NX scene snapshots, startup selection, and the scene task journal path."""
 
 import json
 import os
@@ -8,8 +8,10 @@ import tempfile
 import time
 
 from dimos.constants import DIMOS_PROJECT_ROOT
+from dimos.perception.task_events import TASK_EVENT_FILENAME
 
 SCENE_ROOT = DIMOS_PROJECT_ROOT / "assets" / "output" / "nx_scenes"
+_RUNTIME_SCENE = ".source_scene"
 
 
 def _name(value: object) -> str:
@@ -66,6 +68,10 @@ def save_scene(name: object, mapper, memory, root: Path = SCENE_ROOT) -> dict:
         mapper.save_map(str(stage / 'map.npz'))
         if not memory.snapshot_memory(str(stage / 'memory')):
             raise RuntimeError('空间记忆快照失败')
+        # Keep the journal outside the static memory copied into each runtime.
+        task_events = stage / 'memory' / TASK_EVENT_FILENAME
+        if task_events.is_file():
+            task_events.rename(stage / TASK_EVENT_FILENAME)
         integrity = stage / 'memory' / 'asset_memory_integrity.json'
         report = json.loads(integrity.read_text(encoding='utf-8')) if integrity.exists() else {}
         (stage / 'manifest.json').write_text(json.dumps({'version': 1, 'frame': 'odom', 'created': time.time()}, ensure_ascii=False), encoding='utf-8')
@@ -80,6 +86,32 @@ def save_scene(name: object, mapper, memory, root: Path = SCENE_ROOT) -> dict:
         result['warning'] = (f"原有记忆存在 {report.get('missing_image_count', 0)} 条向量缺少图片，"
                              f"{report.get('orphan_image_count', 0)} 张图片缺少向量；已保留全部现有数据。")
     return result
+
+
+def task_event_path(map_path: str | None, memory_path: str | None) -> str:
+    """Find the stable journal from the paths frozen by prepare_selected at startup."""
+    if not map_path or not memory_path:
+        return ""
+    scene_map = Path(map_path).resolve()
+    scene = scene_map.parent
+    memory = Path(memory_path).resolve()
+    if (
+        scene_map.name != "map.npz"
+        or scene.name.startswith(".")
+        or not scene_map.is_file()
+        or not (scene / "manifest.json").is_file()
+        or memory.name != "memory"
+        or not memory.parent.name.startswith("run-")
+        or memory.parent.parent != scene.parent / ".runtime"
+        or not memory.is_dir()
+    ):
+        return ""
+    try:
+        if (memory.parent / _RUNTIME_SCENE).read_text(encoding="utf-8") == scene.name:
+            return str(scene / TASK_EVENT_FILENAME)
+    except (OSError, UnicodeError):
+        pass
+    return ""
 
 
 def prepare_selected(root: Path = SCENE_ROOT) -> tuple[str, str] | None:
@@ -101,6 +133,7 @@ def prepare_selected(root: Path = SCENE_ROOT) -> tuple[str, str] | None:
     if not (scene / 'manifest.json').is_file() or not (scene / 'map.npz').is_file() or not (scene / 'memory' / 'visual_memory.pkl').is_file():
         raise RuntimeError('选中的场景不完整，拒绝启动')
     shutil.copytree(scene / 'memory', runtime / 'memory')
+    (runtime / _RUNTIME_SCENE).write_text(selected, encoding="utf-8")
     return str(scene / 'map.npz'), str(runtime / 'memory')
 
 

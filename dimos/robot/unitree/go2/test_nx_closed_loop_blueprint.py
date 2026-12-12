@@ -15,7 +15,13 @@
 """Static wiring checks; never build modules or connect to the robot."""
 
 import asyncio
+from inspect import getfile
+from pathlib import Path
 import pickle
+from runpy import run_path
+from types import SimpleNamespace
+
+import pytest
 
 from dimos.agents.agent import Agent
 from dimos.agents.skills.navigation import NavigationSkillContainer
@@ -23,6 +29,7 @@ from dimos.agents.skills.nx_closed_loop import NXClosedLoopNavigationSkillContai
 from dimos.agents.skills.nx_read_only import NavigationSnapshotSpec, NXReadOnlySkill
 from dimos.core.module import ModuleConfig
 from dimos.core.transport import LCMTransport
+from dimos.mapping.nx_scenes import prepare_selected, select_scene
 from dimos.mapping.odom_tf_relay import OdomTFRelay
 from dimos.msgs.nav_msgs import OccupancyGrid
 from dimos.msgs.sensor_msgs import Image, PointCloud2
@@ -34,6 +41,9 @@ from dimos.robot.unitree.go2.blueprints.agentic.unitree_go2_nx_closed_loop impor
 )
 from dimos.spec.utils import spec_structural_compliance
 from dimos.visualization.rerun.bridge import RerunBridgeModule
+from dimos.web.websocket_vis.agent_memory import ContextTurnAgentSpec
+
+_CONTEXT_TOOLS = {"recall_task_history", "remember_current_observation", "repeat_previous_patrol"}
 
 
 def test_closed_loop_composes_existing_stack_without_legacy_motion_skills() -> None:
@@ -47,19 +57,30 @@ def test_closed_loop_composes_existing_stack_without_legacy_motion_skills() -> N
     assert NXClosedLoopWebModule in atoms
     assert atoms[SpatialMemory].kwargs["new_memory"] is False
     assert atoms[SpatialMemory].kwargs["world_frame_id"] == "odom"
+    assert atoms[SpatialMemory].kwargs["task_event_path"] == ""
     assert atoms[OdomTFRelay].kwargs["world_frame_id"] == "odom"
     assert atoms[NXClosedLoopNavigationSkillContainer].kwargs["goal_frame_id"] == "odom"
     assert atoms[NXClosedLoopNavigationSkillContainer].kwargs["verifier_model"] == atoms[Agent].kwargs["model"]
+    for module in (Agent, NXClosedLoopNavigationSkillContainer, NXClosedLoopWebModule):
+        assert atoms[module].kwargs["context_memory_enabled"] is False
+    assert all(ref.spec is not ContextTurnAgentSpec for ref in atoms[NXClosedLoopWebModule].module_refs)
 
 
 def test_closed_loop_exposes_only_task_tools_and_prompt_describes_feedback() -> None:
     atoms = unitree_go2_nx_closed_loop._active_blueprints
-    skills = {
+    instances = [object.__new__(cls) for cls in (NXClosedLoopNavigationSkillContainer, NXReadOnlySkill)]
+    for instance in instances:
+        instance.config = ModuleConfig()
+        instance._tf = SimpleNamespace()
+    instances[0]._context_memory_enabled = False
+    skills = {skill.func_name for instance in instances for skill in instance.get_skills()}
+    static_names = {
         name
         for atom in atoms
         for name in dir(atom.module)
         if getattr(getattr(atom.module, name), "__skill__", False)
     }
+    assert static_names - _CONTEXT_TOOLS == skills
     assert skills == {
         "start_navigation_task",
         "start_patrol",
@@ -81,19 +102,64 @@ def test_closed_loop_exposes_only_task_tools_and_prompt_describes_feedback() -> 
         "list_saved_places",
         "tag_location",
     }
-    instances = [object.__new__(cls) for cls in (NXClosedLoopNavigationSkillContainer, NXReadOnlySkill)]
-    for instance in instances:
-        instance.config = ModuleConfig()
-    registered = {skill.func_name for instance in instances for skill in instance.get_skills()}
-    assert registered == skills
     prompt = next(atom for atom in atoms if atom.module is Agent).kwargs["system_prompt"]
     assert all(name in prompt for name in skills)
+    assert all(name not in prompt for name in _CONTEXT_TOOLS)
     assert "observation_id" in prompt and "asynchronous segment result" in prompt
     assert "latest fresh image" in prompt and "geometric arrival" in prompt
     assert "begin_exploration" not in skills and "end_exploration" not in skills
     assert "never silently restart" in prompt
     assert "do not call start_navigation_task separately" in prompt
     assert "starts the next point or finishes the patrol" in prompt
+
+
+def test_context_blueprint_enables_private_wiring_and_scene_journal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scene = tmp_path / "hall"
+    (scene / "memory").mkdir(parents=True)
+    (scene / "map.npz").touch()
+    (scene / "manifest.json").touch()
+    (scene / "memory" / "visual_memory.pkl").touch()
+    monkeypatch.delenv("DIMOS_NX_CORRECTED_NAV", raising=False)
+    select_scene("hall", tmp_path)
+    paths = prepare_selected(tmp_path)
+    assert paths is not None
+    monkeypatch.setenv("DIMOS_NX_SCENE_MAP", paths[0])
+    monkeypatch.setenv("DIMOS_NX_SCENE_MEMORY", paths[1])
+    monkeypatch.setenv("DIMOS_NX_AGENT_CONTEXT_MEMORY", "1")
+
+    loaded = run_path(getfile(NXClosedLoopWebModule))
+    blueprint = loaded["unitree_go2_nx_closed_loop"]
+    web_module = loaded["NXClosedLoopWebModule"]
+    atoms = {atom.module: atom for atom in blueprint._active_blueprints}
+    blueprint._verify_no_name_conflicts()
+    for module in (Agent, NXClosedLoopNavigationSkillContainer, web_module):
+        assert atoms[module].kwargs["context_memory_enabled"] is True
+    assert atoms[Agent].kwargs["reset_history_on_human_input"] is True
+    assert all(name in atoms[Agent].kwargs["system_prompt"] for name in _CONTEXT_TOOLS)
+    assert atoms[SpatialMemory].kwargs["task_event_path"] == str(scene / "task_events.json")
+
+    nav_skill = object.__new__(NXClosedLoopNavigationSkillContainer)
+    nav_skill.config = ModuleConfig()
+    nav_skill._tf = SimpleNamespace()
+    nav_skill._context_memory_enabled = True
+    assert _CONTEXT_TOOLS <= {skill.func_name for skill in nav_skill.get_skills()}
+
+    web_refs = {ref.name: ref.spec for ref in atoms[web_module].module_refs}
+    assert web_refs["_context_agent"] is ContextTurnAgentSpec
+    for ref, provider in (
+        ("_context_agent", Agent),
+        ("_private_navigation", NXClosedLoopNavigationSkillContainer),
+    ):
+        assert [module for module in atoms if spec_structural_compliance(module, web_refs[ref])] == [
+            provider
+        ]
+    web = object.__new__(web_module)
+    web._private_navigation = SimpleNamespace(
+        get_private_navigation_snapshot=lambda owner: {"owner": owner}
+    )
+    assert web.read_private_navigation_snapshot("a" * 64) == {"owner": "a" * 64}
 
 
 def test_all_typed_module_refs_resolve_to_one_active_implementation() -> None:

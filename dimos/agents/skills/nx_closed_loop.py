@@ -12,14 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections import OrderedDict
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 import hashlib
 import json
 import logging
 import math
 import os
-import re
 from pathlib import Path
+import re
 import threading
 import time
 from typing import Any, Protocol
@@ -31,7 +33,15 @@ from reactivex.disposable import Disposable
 from dimos.agents.agent import AgentSpec
 from dimos.agents.annotation import skill
 from dimos.agents.skills.navigation import NavigationSkillContainer
+from dimos.agents.skills.nx_context_commands import (
+    borrowed_patrol,
+    command,
+    context_action,
+    recall_facts,
+    requested_revisit_object,
+)
 from dimos.core.core import rpc
+from dimos.core.module import SkillInfo
 from dimos.core.stream import In
 from dimos.msgs.geometry_msgs import PoseStamped, Quaternion, Vector3
 from dimos.msgs.geometry_msgs.Vector3 import make_vector3
@@ -51,6 +61,9 @@ class SpatialMemorySpec(Spec, Protocol):
     def search_visualization(self, query: str) -> list[dict[str, Any]]: ...
     def query_tagged_location(self, query: str) -> RobotLocation | None: ...
     def tag_location_if_absent(self, robot_location: RobotLocation) -> bool: ...
+    def get_task_memory_scope(self) -> str: ...
+    def record_task_event(self, owner: str, event: dict[str, Any]) -> bool: ...
+    def recent_task_events(self, owner: str, limit: int = 12) -> list[dict[str, Any]]: ...
 
 
 class VisualGoalSpec(Spec, Protocol):
@@ -75,6 +88,9 @@ class NavigationSpec(Spec, Protocol):
     def get_state(self) -> NavigationState: ...
     def is_goal_reached(self) -> bool: ...
     def cancel_goal(self) -> bool: ...
+
+
+_tool_generation: ContextVar[int | None] = ContextVar("nx_tool_generation", default=None)
 
 
 @dataclass(frozen=True)
@@ -130,6 +146,12 @@ class _Task:
     scene_id: str = "session"
     session_id: str = ""
     input_generation: int = 0
+    context_owner: str = ""
+    context_scene: str = ""
+    context_action: str = ""
+    remembered_arrival: bool = False
+    observed_at: float | None = None
+    evidence: str = ""
     ledger_written: bool = False
     inspection: bool = False
     inspection_question: str = ""
@@ -139,6 +161,8 @@ class _Task:
     patrol_questions: list[str] = field(default_factory=list)
     patrol_reports: list[str] = field(default_factory=list)
     patrol_return_home: bool = False
+    patrol_template: tuple[list[str], list[str], str] | None = None
+    patrol_offset: int = 0
     pit_patrol: bool = False
     pit_recorded: bool = False
     moved_during_assessment: bool = False
@@ -207,6 +231,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
     _max_observations_per_task = 2
     _turn_grace_sec = 12.0
     _no_progress_sec = 8.0
+    _context_skills = {"recall_task_history", "remember_current_observation", "repeat_previous_patrol"}
 
     _spatial_memory: SpatialMemorySpec
     _navigation_spec: NavigationSpec
@@ -227,6 +252,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         pit_patrol_enabled: bool = False,
         pit_patrol_max_steps: int = 60,
         pit_patrol_timeout_sec: float = 3600.0,
+        context_memory_enabled: bool = False,
     ) -> None:
         if pit_patrol_max_steps <= 0 or not math.isfinite(pit_patrol_timeout_sec) or pit_patrol_timeout_sec <= 0:
             raise ValueError("pit patrol budgets must be positive and finite")
@@ -269,6 +295,43 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         self._last_human_input = ""
         self._last_started_input_count: int | None = None
         self._turn_fenced = False
+        self._context_memory_enabled = context_memory_enabled
+        self._context_owner = ""
+        self._context_scene = ""
+        self._context_action = "read"
+        self._context_target = ""
+        self._context_saved_pose: dict[str, Any] | None = None
+        self._context_stop_required = False
+        self._context_recent: OrderedDict[tuple[str, str], list[dict[str, Any]]] = OrderedDict()
+        self._rememberable_task: _Task | None = None
+
+    @rpc
+    def get_skills(self) -> list[SkillInfo]:
+        skills = super().get_skills()
+        if not getattr(self, "_context_memory_enabled", False):
+            return [skill for skill in skills if skill.func_name not in self._context_skills]
+        return skills
+
+    @rpc
+    def invoke_context_skill(
+        self, generation: int, name: str, args: list[Any], kwargs: dict[str, Any],
+    ) -> Any:
+        """Carry the originating turn across the RPC and reject stale tool invocations."""
+        method = getattr(self, name, None)
+        if not self._context_memory_enabled or not getattr(method, "__skill__", False):
+            return "Error: invalid NX context skill."
+        with self._task_lock:
+            if self._turn_fenced or generation != self._human_input_count:
+                return "Error: navigation turn was cancelled or superseded."
+        token = _tool_generation.set(generation)
+        try:
+            return method(*args, **kwargs)
+        finally:
+            _tool_generation.reset(token)
+
+    def _context_turn_current(self) -> bool:
+        generation = _tool_generation.get()
+        return not self._turn_fenced and (generation is None or generation == self._human_input_count)
 
     def _step_budget(self, task: _Task) -> int:
         return self._pit_patrol_max_steps if task.pit_patrol else self._max_steps
@@ -277,15 +340,18 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         with self._task_lock:
             task = self._task
             if (task is None or not task.active or time.monotonic() >= task.deadline
-                    or self._turn_fenced or task.input_generation != self._human_input_count):
+                    or not self._context_turn_current() or task.input_generation != self._human_input_count
+                    or (task.context_scene and task.context_scene != self._context_scene)):
                 return None
             return task
 
     def _new_task(self, query: str, *, pit_patrol: bool = False) -> _Task | None:
         with self._task_lock:
-            if self._turn_fenced or self._last_started_input_count == self._human_input_count:
+            if not self._context_turn_current() or self._last_started_input_count == self._human_input_count:
                 return None
             previous = self._task
+            if getattr(self, "_context_stop_required", False):
+                return None
             if previous is not None and previous.active:
                 try:
                     self._stop_navigation(strict=True, reason="replaced by new task")
@@ -303,6 +369,11 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 self._session_id = uuid.uuid4().hex
             task.session_id = self._session_id
             task.input_generation = self._human_input_count
+            if getattr(self, "_context_memory_enabled", False):
+                task.context_owner = self._context_owner
+                task.context_scene = self._context_scene
+                task.context_action = self._context_action
+                self._rememberable_task = None
             self._task = task
             self._candidates = {}
             threading.Thread(target=self._expire_task, args=(task,), daemon=True).start()
@@ -312,6 +383,10 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         """Append one terminal record scoped to the selected scene and process session."""
         if task.ledger_written:
             return
+        if task.context_scene:
+            # Sidecar and legacy navigation ledgers each get one terminal attempt.
+            task.ledger_written = True
+            self._record_context_event(task)
         root = os.getenv("DIMOS_NX_NAVIGATION_LOG_DIR")
         if root:
             directory = Path(root)
@@ -350,6 +425,170 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         except OSError:
             logging.getLogger(__name__).exception("Could not persist navigation task record")
 
+    def _record_context_event(self, task: _Task) -> None:
+        if not task.context_owner or task.context_scene != self._context_scene:
+            return
+        if task.input_generation != self._human_input_count:
+            return
+        if self._turn_fenced and task.phase == "completed":
+            return
+        result = task.last_result
+        observed = task.observed_at is not None
+        pose = task.observation_pose
+        saved = task.pit_recorded or result.get("saved") is True
+        event: dict[str, Any] = {
+            "task_id": task.task_id,
+            "phase": task.phase,
+            "kind": ("patrol" if task.patrol else "pit_patrol" if task.pit_patrol else
+                     "inspection" if task.inspection else task.goal_type),
+            "observed": observed,
+            "arrived": (
+                (task.remembered_arrival or task.pit_recorded or (
+                    result.get("status") == "arrived" and bool(result.get("full_candidate_reached"))
+                ))
+                and task.phase != "cancelled"
+            ),
+            "saved": saved,
+            "runtime_id": task.session_id,
+            "recorded_at": time.time(),
+        }
+        if task.goal_type == "object":
+            event["object"] = task.query[:256]
+        if task.pit_patrol and observed:
+            event["object"] = "基坑"
+        if task.goal_type == "place":
+            event["location"] = task.query[:256]
+        if task.observation_name and saved:
+            event["location"] = task.observation_name[:256]
+        if observed:
+            event["observed_at"] = task.observed_at
+            event["evidence"] = task.evidence[:1200]
+            if pose is not None and all(math.isfinite(pose[key]) for key in ("x", "y", "z", "yaw", "ts")):
+                event["observation_pose"] = dict(pose)
+        if reason := result.get("terminal_reason") or result.get("reason"):
+            event["result"] = str(reason)[:1200]
+        if task.patrol_template:
+            places, questions, home = task.patrol_template
+            event["patrol"] = {
+                "places": list(places),
+                "questions": list(questions),
+                "index": min(len(places), task.patrol_offset + task.patrol_index),
+                "return_home": home,
+                "reports": [report[:1200] for report in task.patrol_reports],
+            }
+        key = task.context_scene, task.context_owner
+        self._context_recent[key] = [event, *self._context_recent.get(key, [])][:12]
+        self._context_recent.move_to_end(key)
+        if len(self._context_recent) > 32:
+            self._context_recent.popitem(last=False)
+        try:
+            if not self._spatial_memory.record_task_event(task.context_owner, event):
+                logging.getLogger(__name__).warning("Scene task evidence was not confirmed persisted")
+        except Exception:
+            logging.getLogger(__name__).warning("Could not persist scene task evidence")
+
+    def _context_events(self) -> list[dict[str, Any]]:
+        if not self._context_owner:
+            return []
+        cached = self._context_recent.get((self._context_scene, self._context_owner), [])
+        try:
+            stored = self._spatial_memory.recent_task_events(self._context_owner)
+        except Exception:
+            stored = []
+        events = {event["task_id"]: event for event in [*stored, *cached]}
+        return sorted(events.values(), key=lambda event: event["recorded_at"], reverse=True)[:12]
+
+    @rpc
+    def begin_context_turn(self, text: str, generation: int, owner: str | None) -> dict[str, Any]:
+        """Install the raw request after stopping the preceding task and scope historical facts."""
+        with self._task_lock:
+            if not self._context_memory_enabled or generation <= self._human_input_count:
+                return {"ok": False, "facts": {}, "error": "Navigation context turn is disabled or stale."}
+            self._turn_fenced = True
+            try:
+                self._stop_navigation(
+                    strict=True, reason="superseded by a new user request",
+                    invalidate_callback=False,
+                )
+                scene = self._spatial_memory.get_task_memory_scope()
+                if not scene:
+                    raise ValueError("missing task memory scope")
+            except Exception:
+                return {"ok": False, "facts": {}, "error": (
+                    "无法确认前一轮运动已停止或场景可用，当前指令未执行。"
+                )}
+            owner = owner if owner and re.fullmatch(r"[0-9a-f]{64}", owner) else ""
+            if (scene, owner) != (self._context_scene, self._context_owner):
+                self._rememberable_task = None
+            if scene != self._context_scene:
+                self._session_tags.clear()
+            self._context_scene, self._context_owner = scene, owner
+            self._last_human_input = text
+            self._human_input_count = generation
+            self._context_action = context_action(text)
+            self._turn_fenced = False
+            events = self._context_events()
+            focus = self._object_focus(events)
+            saved = self._saved_observation_focus(events, focus)
+            self._context_saved_pose = saved.get("observation_pose") if saved else None
+            saved_name = saved["location"] if saved else ""
+            facts: dict[str, Any] = {"scene": scene}
+            named_object = requested_revisit_object(text) if self._context_action == "revisit" else ""
+            self._context_target = ""
+            if self._context_action == "approach" and focus != "基坑":
+                self._context_target = focus
+            if self._context_action == "revisit" and (not named_object or named_object == focus.casefold()):
+                self._context_target = saved_name
+            if self._context_action == "home":
+                try:
+                    rows = self._spatial_memory.get_visualization_snapshot().get("locations", [])
+                    self._context_target = self._unique_home_name(rows)
+                except Exception:
+                    logging.getLogger(__name__).warning("Could not read saved home aliases")
+            if self._context_action in ("approach", "revisit", "home", "remember", "patrol"):
+                facts["requested_action"] = self._context_action
+            if self._context_target:
+                facts["resolved_target"] = self._context_target
+            if events:
+                facts["last_task"] = recall_facts(events[0])
+            if focus:
+                facts["focus_object"] = focus
+            if saved_name:
+                facts["saved_observation_place"] = saved_name
+            return {"ok": True, "facts": facts}
+
+    @staticmethod
+    def _object_focus(events: list[dict[str, Any]]) -> str:
+        event = next((event for event in events if event.get("object")), {})
+        if event.get("observed") and (
+            event["phase"] == "completed" or event.get("evidence", "").startswith("visual_verifier:")
+        ):
+            return event["object"]
+        return ""
+
+    @staticmethod
+    def _saved_observation_focus(events: list[dict[str, Any]], focus: str) -> dict[str, Any] | None:
+        return next((event for event in events
+                     if focus and event.get("object") == focus and event.get("location") and event.get("saved")
+                     and event.get("kind") != "pit_patrol"
+                     and event.get("observed") and event.get("arrived") and event["phase"] == "completed"), None)
+
+    @skill
+    def recall_task_history(self, query: str = "") -> str:
+        """Recall historical evidence in this scene. Pass an exact object or place name, or leave blank."""
+        with self._task_lock:
+            if not getattr(self, "_context_memory_enabled", False) or not self._context_turn_current():
+                return "当前会话的任务记忆不可用。"
+            key = query.strip().casefold()
+            events = self._context_events()
+            matches = [
+                recall_facts(event, include_details=True) for event in events if not key or key in (
+                    event.get("object", "").casefold(), event.get("location", "").casefold(),
+                    *(place.casefold() for place in event.get("patrol", {}).get("places", [])),
+                )
+            ][:4]
+            return json.dumps(matches, ensure_ascii=False) if matches else "当前会话没有匹配的历史记录。"
+
     def _expire_task(self, task: _Task) -> None:
         time.sleep(max(0.0, task.deadline - time.monotonic()))
         with self._task_lock:
@@ -366,7 +605,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 task.cancel.set()
             if task.segment_active:
                 try:
-                    self._navigation_spec.cancel_goal()
+                    self._cancel_goal()
                 except Exception:
                     pass
                 task.segment_active = False
@@ -429,8 +668,17 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
     def get_navigation_snapshot(self) -> dict[str, Any]:
         """Return structured task state for the command center."""
         with self._task_lock:
+            owner = getattr(self, "_context_owner", "")
+            return self.get_private_navigation_snapshot(owner)
+
+    @rpc
+    def get_private_navigation_snapshot(self, owner: str) -> dict[str, Any]:
+        """Return the command center state for the authenticated task owner."""
+        with self._task_lock:
             task = self._task
-            if task is None:
+            if task is None or (getattr(self, "_context_memory_enabled", False) and (
+                not owner or task.context_owner != owner or task.context_scene != self._context_scene
+            )):
                 return {"task_id": None, "phase": "idle", "active": False}
             return {
                 "task_id": task.task_id,
@@ -453,6 +701,77 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 "observation_id": task.observation_id,
                 "attempts": list(task.attempts),
             }
+
+    def _context_goal_error(self, goal: str, goal_type: str, *, pit_patrol: bool = False) -> str | None:
+        if not getattr(self, "_context_memory_enabled", False):
+            return None
+        if not self._context_turn_current() or self._context_stop_required:
+            return "Error: navigation turn or planner stop is unconfirmed."
+        if self._context_action == "approach":
+            if self._context_target and goal_type == "object" and goal == self._context_target:
+                return None
+            return "请说明要靠近哪个目标。当前会话没有可用于这个请求的唯一目标。"
+        if self._context_action in ("revisit", "home"):
+            if self._context_target and goal_type == "place" and goal == self._context_target:
+                try:
+                    rows = self._spatial_memory.get_visualization_snapshot().get("locations", [])
+                    if self._exact_context_place_matches(self._context_action, goal, rows):
+                        return None
+                except Exception:
+                    logging.getLogger(__name__).warning("Could not recheck the saved place")
+            if self._context_action == "home":
+                return "请指定要返回的已保存地点。当前场景无法唯一确认家的地点。"
+            return "请说明要去哪个已保存的地点。"
+        if self._context_action != "direct":
+            return "当前指令没有明确授权这次移动，请说明要执行的动作和目标。"
+        if not pit_patrol and not _is_relative_request(self._last_human_input) and (
+            goal.casefold() not in self._last_human_input.casefold()
+        ):
+            return "请使用本轮明确指定的目标或地点原文。"
+        return None
+
+    @staticmethod
+    def _unique_home_name(locations: list[dict[str, Any]]) -> str:
+        names = [row.get("name") for row in locations if isinstance(row, dict)]
+        aliases = [name for name in names if isinstance(name, str) and name.casefold() in ("home", "家")]
+        return aliases[0] if len(aliases) == 1 else ""
+
+    def _exact_context_place_matches(self, action: str, name: str, locations: list[dict[str, Any]]) -> bool:
+        if action == "home":
+            return self._unique_home_name(locations) == name
+        if action == "revisit":
+            return self._remembered_place_matches(name, locations)
+        return True
+
+    def _home_candidate_is_current(self, task: _Task, candidate: _Candidate) -> bool:
+        if candidate.source != "saved_location":
+            return False
+        try:
+            rows = self._spatial_memory.get_visualization_snapshot().get("locations", [])
+            if not self._exact_context_place_matches("home", task.query, rows):
+                return False
+            row = next(row for row in rows if isinstance(row, dict) and row.get("name") == task.query)
+            metadata = self._exact_tag_metadata(task.query, row, prefer_session=False)
+            return metadata["coordinate_frame"] == candidate.frame_id and (
+                float(metadata["pos_x"]), float(metadata["pos_y"]),
+                float(metadata["pos_z"]), float(metadata["rot_z"]),
+            ) == (candidate.x, candidate.y, candidate.z, candidate.yaw)
+        except Exception:
+            return False
+
+    def _remembered_place_matches(self, name: str, locations: list[dict[str, Any]]) -> bool:
+        pose = self._context_saved_pose
+        matches = [row for row in locations if isinstance(row, dict) and row.get("name") == name]
+        if pose is None or len(matches) != 1:
+            return False
+        current = self._exact_tag_metadata(name, matches[0], prefer_session=False)
+        try:
+            return (
+                current["coordinate_frame"] == pose["frame_id"]
+                and math.hypot(float(current["pos_x"]) - pose["x"], float(current["pos_y"]) - pose["y"]) <= 0.1
+            )
+        except (TypeError, ValueError):
+            return False
 
     def _freeze_observation(self, task: _Task, image: Image) -> str:
         task.observation_id = uuid.uuid4().hex
@@ -502,6 +821,12 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         with self._task_lock:
             question = inspection_question.strip()
             text = self._last_human_input.casefold()
+            if context_error := self._context_goal_error(goal.strip(), goal_type, pit_patrol=pit_patrol):
+                return context_error
+            if getattr(self, "_context_memory_enabled", False) and (
+                self._context_action in ("approach", "revisit", "home") and (inspection or question)
+            ):
+                return "请明确说明要执行的巡检及其问题。"
             if _is_saved_places_request(text):
                 return "Error: use list_saved_places for this request."
             if not pit_patrol and _is_ordered_patrol_request(text):
@@ -547,6 +872,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             task.exploration_allowed = any(word in text for word in positive) and not any(
                 word in text for word in negative
             )
+            if task.context_action == "direct" and re.match(r"^(?:自主\s*)?找", command(self._last_human_input)):
+                task.exploration_allowed = True
         image = self._wait_for_post_result_image(task.started, threading.Event())
         with self._task_lock:
             if self._valid_task() is not task:
@@ -572,6 +899,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         with self._task_lock:
             text = self._last_human_input.strip()
             generation = self._human_input_count
+            if context_error := self._context_goal_error("", "place", pit_patrol=True):
+                return context_error
         named = re.fullmatch(r"绕「([^「」\r\n]{1,100})」外围走一圈", text)
         if not named and text.casefold() not in (
             "基坑周边绕行一圈", "围绕基坑巡检一圈", "绕基坑外围走一圈", "inspect one lap around the pit",
@@ -713,6 +1042,9 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 return None
             task.active = False
             task.phase = "completed" if status == "confirmed" else "failed"
+            if task.context_scene and status == "confirmed":
+                task.observed_at = image.ts
+                task.evidence = "visual_verifier: " + evidence
             text = (f"Pit visible from the starting position: {evidence}. Stopped without moving or saving a location."
                     if status == "confirmed" else f"Pit patrol stopped: {evidence}.")
             task.last_result = {"status": task.phase, "reason": text}
@@ -728,9 +1060,40 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             questions: Questions aligned with places; empty entries request the standard report.
             return_home: Exact saved home name only when the user explicitly asks to return there.
         """
+        return self._start_patrol(places, questions, return_home)
+
+    @skill
+    def repeat_previous_patrol(self) -> Any:
+        """Repeat, edit, or resume one exact prior patrol only when this turn explicitly requests it."""
+        with self._task_lock:
+            if (not getattr(self, "_context_memory_enabled", False)
+                    or self._context_action != "patrol" or not self._context_turn_current()):
+                return "请明确请求按上次巡检重做、修改一个站点或继续巡检。"
+            previous = next((event["patrol"] for event in self._context_events() if event.get("patrol")), None)
+            route = borrowed_patrol(self._last_human_input, previous) if previous else None
+            if route is None:
+                return "当前会话没有可确认的巡检路线或待巡检站点，请指定地点和巡检内容。"
+            places, questions, home, offset = route
+            generation = self._human_input_count
+            reports = previous.get("reports", [])[:offset]
+        return self._start_patrol(
+            places[offset:], questions[offset:], home,
+            reference=(generation, places, questions, offset, reports),
+        )
+
+    def _start_patrol(
+        self, places: list[str], questions: list[str] | None, return_home: str,
+        *, reference: tuple[int, list[str], list[str], int, list[str]] | None = None,
+    ) -> Any:
         with self._task_lock:
             text = self._last_human_input.casefold()
             input_generation = self._human_input_count
+            if getattr(self, "_context_memory_enabled", False) and (
+                not self._context_turn_current() or self._context_stop_required
+                or self._context_action != ("patrol" if reference else "direct")
+                or (reference is not None and reference[0] != input_generation)
+            ):
+                return "当前指令未授权这个巡检，请明确指定路线或按上次巡检。"
         if _is_relative_request(text):
             return "Error: relative movement cannot be combined with a patrol."
         names = [name.strip() for name in places]
@@ -738,10 +1101,11 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         questions = questions or [""] * len(names)
         if (len(questions) != len(names) or any(not isinstance(q, str) for q in questions)):
             return "Error: questions must align with places."
-        if any(q and q.casefold() not in text for q in questions):
+        if reference is None and any(q and q.casefold() not in text for q in questions):
             return ("Error: use an empty question for a general inspection, or the user's exact question. "
                     "Retry start_patrol with the same ordered places.")
-        if (not names or any(not name or name.casefold() not in text for name in names)
+        if reference is None and (
+                not names or any(not name or name.casefold() not in text for name in names)
                 or (any(questions) and re.search(r"(?:不要|不用|无需|禁止|别).{0,6}(?:看|确认|查看|观察|判断|检查)|(?:do not|don't|never|no|without)\s+(?:look|check|confirm|observe)", text))
                 or (not re.search(r"巡检|巡视|检查|inspect", text)
                     and (not all(questions) or not re.search(
@@ -754,38 +1118,41 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             r"(?:do not|don't|never|no)\s+(?:go\s+back|return)", text
         ):
             return "Error: return home was negated; no motion sent."
-        offset = 0
-        for name in names:
-            position = text.find(name.casefold(), offset)
-            if position < 0:
-                return "Error: places must follow the order in the user request."
-            offset = position + len(name)
-        if home and not re.search(
-            r"(?:返回|回到|回|return(?:\s+to)?|go\s+back(?:\s+to)?)\s*"
-            + re.escape(home.casefold()), text[offset:]
-        ):
-            return "Error: explicitly request return to the named place after the patrol places."
-        question_offset = 0
-        for question in questions:
-            if question:
-                position = text.find(question.casefold(), question_offset)
+        if reference is None:
+            offset = 0
+            for name in names:
+                position = text.find(name.casefold(), offset)
                 if position < 0:
-                    return "Error: inspection questions must follow the order in the user request."
-                question_offset = position + len(question)
+                    return "Error: places must follow the order in the user request."
+                offset = position + len(name)
+            if home and not re.search(
+                r"(?:返回|回到|回|return(?:\s+to)?|go\s+back(?:\s+to)?)\s*"
+                + re.escape(home.casefold()), text[offset:]
+            ):
+                return "Error: explicitly request return to the named place after the patrol places."
+            question_offset = 0
+            for question in questions:
+                if question:
+                    position = text.find(question.casefold(), question_offset)
+                    if position < 0:
+                        return "Error: inspection questions must follow the order in the user request."
+                    question_offset = position + len(question)
         if len(names) + bool(home) > self._max_steps:
             return "Error: route exceeds the task segment budget."
+        route = names + ([home] if home else [])
+        original_route = reference[1] + ([home] if home else []) if reference else route
         if not os.getenv("DIMOS_NX_SCENE_MEMORY") and any(
-            name not in getattr(self, "_session_tags", {}) for name in names + ([home] if home else [])
+            name not in getattr(self, "_session_tags", {}) for name in original_route
         ):
             return "Error: no selected scene memory for the entire route."
         try:
             rows = self._spatial_memory.get_visualization_snapshot().get("locations", [])
-            metadata = []
-            for name in names + ([home] if home else []):
+            metadata_by_name = {}
+            for name in original_route:
                 matches = [row for row in rows if isinstance(row, dict) and row.get("name") == name]
                 if len(matches) != 1:
                     return f"Error: saved place {name} is missing or ambiguous; no motion sent."
-                metadata.append(self._exact_tag_metadata(name, matches[0]))
+                metadata_by_name[name] = self._exact_tag_metadata(name, matches[0])
         except Exception:
             return "Error: could not validate the complete route; no motion sent."
         if not self._skill_started:
@@ -802,15 +1169,23 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             task.goal_type = "place"
             task.inspection = True
             task.inspection_question = questions[0]
-            candidates = [self._add_candidate(task, "saved_location", 1.0, item) for item in metadata]
+            candidates = [
+                self._add_candidate(task, "saved_location", 1.0, metadata_by_name[name]) for name in route
+            ]
             if any(candidate is None for candidate in candidates):
                 return self._close_without_motion(task, "Error: route has invalid geometry; no motion sent.")
             task.patrol = list(zip(
-                names + ([home] if home else []),
+                route,
                 [candidate.candidate_id for candidate in candidates],
             ))
             task.patrol_questions = questions
             task.patrol_return_home = bool(home)
+            if reference:
+                _, full_places, full_questions, task.patrol_offset, previous_reports = reference
+                task.patrol_template = (full_places, full_questions, home)
+                task.patrol_reports = list(previous_reports)
+            else:
+                task.patrol_template = (names, list(questions), home)
             result = self._navigate_to_candidate(task.patrol[0][1])
             if isinstance(result, dict) and result.get("__dimos_yield_segment__"):
                 result["message"] = f"Validated patrol; first place: {task.query}. " + result["message"]
@@ -821,7 +1196,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 task.last_result = {"status": "failed", "reason": str(result)}
                 self._record_terminal(task)
             self._invalidate_callback(task.task_id)
-            return {"dimos_terminal": True, "message": f"{task.query}: {result}"}
+            return self._terminal_payload(f"{task.query}: {result}", task.phase)
 
     @skill
     def navigate_to_visual_point(self, observation_id: str, point: list[float]) -> str | dict[str, Any]:
@@ -838,6 +1213,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             return "Error: no active navigation task."
         if task.inspection:
             return "Error: inspection requires an exact saved location."
+        if task.context_action in ("revisit", "home"):
+            return "Error: this request requires an exact saved place. Use search_memory."
         if task.pit_patrol:
             return "Error: pit patrol uses frontier viewpoints only."
         if task.segment_active or observation_id != task.observation_id:
@@ -916,6 +1293,18 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         """
         if _requested_observation_name(self._last_human_input):
             return "Error: a named observation must be saved through finish_navigation_task after verification."
+        if getattr(self, "_context_memory_enabled", False):
+            with self._task_lock:
+                if self._context_action == "remember":
+                    return "请用 remember_current_observation 核验当前观察点。"
+                if (not self._context_turn_current() or self._context_stop_required or self._context_action != "tag"
+                        or not location_name.strip()
+                        or location_name.strip().casefold() not in self._last_human_input.casefold()):
+                    return "请在当前指令中明确指定要保存的地点名称。"
+                return self._tag_current_location(location_name)
+        return self._tag_current_location(location_name)
+
+    def _tag_current_location(self, location_name: str) -> str:
         result = super().tag_location(location_name)
         odom = self._latest_odom
         if result.startswith("Tagged '") and odom is not None:
@@ -950,7 +1339,12 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         odom_error = self._odom_error()
         if odom_error:
             return odom_error
-        task = self._new_task(query.strip())
+        with self._task_lock:
+            if getattr(self, "_context_memory_enabled", False) and self._context_action == "approach":
+                return "请用 start_navigation_task 获取新画面后再接近目标。"
+            if context_error := self._context_goal_error(query.strip(), "place"):
+                return context_error
+            task = self._new_task(query.strip())
         if task is None:
             return "Error: a navigation task has already started for the current user request. Continue that task or wait for new user input."
         if not os.getenv("DIMOS_NX_SCENE_MEMORY") and task.query not in getattr(
@@ -968,10 +1362,12 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             row for row in locations if isinstance(row, dict) and row.get("name") == task.query
         ]
         candidates: list[_Candidate] = []
+        if not self._exact_context_place_matches(task.context_action, task.query, locations):
+            return self._close_without_motion(task, "当前场景已无法唯一确认目标，请指定已保存地点。")
         if exact:
             task.goal_type = "place"
         for row in exact:
-            metadata = self._exact_tag_metadata(task.query, row)
+            metadata = self._exact_tag_metadata(task.query, row, prefer_session=task.context_action not in ("revisit", "home"))
             candidate = self._add_candidate(task, "saved_location", 1.0, metadata)
             if candidate:
                 candidates.append(candidate)
@@ -1013,6 +1409,10 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             return "Error: query must not be empty."
         if task.inspection and query.strip() != task.query:
             return "Error: inspection requires the exact requested saved place name."
+        if task.context_action == "approach":
+            return "靠近所指目标需要当前画面中的目标和新鲜深度信息。"
+        if task.context_action in ("revisit", "home") and query.strip() != task.query:
+            return "请使用已经确认的已保存地点名称。"
         # Scene-scoped persistent memory must be explicitly selected by the launcher.
         if not os.getenv("DIMOS_NX_SCENE_MEMORY") and query.strip() not in getattr(
             self, "_session_tags", {}
@@ -1026,6 +1426,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 for row in locations
                 if isinstance(row, dict) and row.get("name") == query.strip()
             ]
+            if not self._exact_context_place_matches(task.context_action, task.query, locations):
+                return self._close_without_motion(task, "当前场景已无法唯一确认目标，请指定已保存地点。")
             if task.inspection and not exact:
                 return "Error: requested saved place not found; no motion was sent."
             rows = [] if exact else self._spatial_memory.query_by_text(query.strip(), limit=5)
@@ -1040,7 +1442,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             candidates = []
             candidate_images = []
             for row in exact:
-                metadata = self._exact_tag_metadata(query.strip(), row)
+                metadata = self._exact_tag_metadata(query.strip(), row, prefer_session=task.context_action not in ("revisit", "home"))
                 candidate = self._add_candidate(task, "saved_location", 1.0, metadata)
                 if candidate:
                     candidates.append(candidate)
@@ -1077,8 +1479,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             return {"__dimos_tool_image__": True, "text": summary, "image": candidate_images}
         return summary
 
-    def _exact_tag_metadata(self, name: str, row: dict[str, Any]) -> dict[str, Any]:
-        if name in getattr(self, "_session_tags", {}):
+    def _exact_tag_metadata(self, name: str, row: dict[str, Any], *, prefer_session: bool = True) -> dict[str, Any]:
+        if prefer_session and name in getattr(self, "_session_tags", {}):
             return dict(self._session_tags[name])
         position = row.get("position", {})
         metadata: dict[str, Any] = {
@@ -1113,7 +1515,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         if _is_relative_request(self._last_human_input):
             return "Error: use move_relative for this request; other navigation is unavailable."
         def terminal(message: str) -> dict[str, Any]:
-            return {"dimos_terminal": True, "message": message}
+            return self._terminal_payload(message, "failed")
 
         task = self._valid_task()
         if task is None:
@@ -1268,6 +1670,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 return "Error: navigation cancelled or user request changed."
             if task.phase == "assessing":
                 return "Error: wait for visual verification before moving."
+            if getattr(self, "_context_stop_required", False) and not task.segment_active:
+                return "Error: planner stop has not been confirmed; no motion sent."
             if task.relative_request and not relative:
                 return "Error: other navigation is unavailable during a relative sequence."
             if task.patrol and candidate_id != task.patrol[task.patrol_index][1]:
@@ -1283,8 +1687,14 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 return "Error: perimeter must follow its surveyed route."
             if task.inspection and candidate.source != "saved_location":
                 return "Error: inspection requires an exact saved location."
+            if task.context_action == "revisit" and candidate.source != "saved_location":
+                return "Error: revisit requires the exact saved observation place."
+            if task.context_action == "approach" and candidate.source != "visual":
+                return "Error: approach requires new visual localization."
             if task.segment_active:
                 return "Error: a navigation segment is already active."
+            if task.context_action == "home" and not self._home_candidate_is_current(task, candidate):
+                return self._close_without_motion(task, "家的已保存地点有变化，请重新指定地点。")
             if task.steps >= self._step_budget(task):
                 if task.last_result.get("full_candidate_reached") and not task.pit_patrol:
                     return "Motion budget reached. Check the latest arrival image and finish the current task."
@@ -1354,6 +1764,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             task.candidate_id = candidate_id
             task.steps += 1
             step = task.steps
+            if task.context_scene:
+                self._context_stop_required = True
             try:
                 accepted = (self._navigation_spec.set_direct_goal(goal) if candidate.source == "relative"
                             else self._navigation_spec.set_goal(goal, known_free_only=True, forbidden_boundary=task.perimeter_forbidden) if task.perimeter_route
@@ -1380,7 +1792,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             remaining = min(self._segment_timeout_sec, task.deadline - segment_started)
             if remaining <= 0:
                 try:
-                    self._navigation_spec.cancel_goal()
+                    self._cancel_goal()
                 except Exception:
                     pass
                 cancel.set()
@@ -1536,7 +1948,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             if result != "arrived":
                 result_time = time.monotonic()
                 try:
-                    self._navigation_spec.cancel_goal()
+                    self._cancel_goal()
                 except Exception:
                     pass
                 if result != "partial":
@@ -1551,6 +1963,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                         task.phase = "recovering"
                     else:
                         terminal_failure = True
+            elif task.context_scene:
+                self._context_stop_required = False
             if task.phase != "recovering":
                 task.phase = "failed" if terminal_failure else "observing"
             current = self._latest_odom
@@ -1719,6 +2133,9 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             if status == "uncertain":
                 self._pit_finish(task, "failed", "visual evidence is uncertain: " + evidence)
                 return
+            if task.context_scene and status == "confirmed":
+                task.observed_at = image.ts
+                task.evidence = "visual_verifier: " + evidence
             if status == "confirmed" and result.get("full_candidate_reached"):
                 name = f"foundation pit observation {task.task_id[:8]}"
                 location = RobotLocation(name=name, position=(pose["x"], pose["y"], pose["z"]),
@@ -1732,6 +2149,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                     self._pit_finish(task, "failed", "could not save observation point")
                     return
                 task.pit_recorded = True
+                if task.context_scene:
+                    task.observation_name = name
                 self._pit_finish(task, "completed", f"saved robot observation point {name}; evidence: {evidence}")
                 return
             if status == "confirmed":
@@ -1881,7 +2300,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             if image is not None:
                 content.extend(image.agent_encode())
             task = self._task
-            if task is None:
+            if task is None or (task.context_scene and self._turn_fenced):
                 return
             self._agent_spec.add_message(
                 HumanMessage(
@@ -1891,12 +2310,20 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                         "dimos_navigation_segment_id": task.pit_mission_segment or task.segment_id,
                         "dimos_navigation_generation": task.input_generation,
                         "dimos_navigation_terminal": text if not task.active else None,
+                        "dimos_navigation_status": task.phase if not task.active else None,
+                        "dimos_navigation_scene": task.context_scene or None,
                     },
                 )
             )
         except Exception:
             # Keep asynchronous worker failures isolated from the navigation thread.
             return
+
+    def _terminal_payload(self, message: str, status: str) -> dict[str, Any]:
+        payload = {"dimos_terminal": True, "message": message}
+        if getattr(self, "_context_memory_enabled", False):
+            payload["status"] = status
+        return payload
 
     @skill
     def observe(self) -> Any:
@@ -1976,7 +2403,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 task.last_result = {**task.last_result, "terminal_reason": report}
                 self._record_terminal(task)
                 self._invalidate_callback(task.task_id)
-                return {"dimos_terminal": True, "message": report}
+                return self._terminal_payload(report, task.phase)
             task.inspection_attempted = True
             cancel = threading.Event()
             task.cancel = cancel
@@ -1996,9 +2423,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                     task.last_result = {**task.last_result, "terminal_reason": error}
                     self._record_terminal(task)
                     self._invalidate_callback(task.task_id)
-                    return {"dimos_terminal": True, "message": "\n".join(
-                        task.patrol_reports + [f"{task.query}: {error}"]
-                    )}
+                    return self._terminal_payload("\n".join(task.patrol_reports + [f"{task.query}: {error}"]), task.phase)
                 return error
         succeeded = False
         try:
@@ -2016,6 +2441,10 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             if (self._valid_task() is not task or self._turn_fenced
                     or task.input_generation != self._human_input_count):
                 return "Error: inspection result discarded because task was cancelled or replaced."
+            if succeeded and task.context_scene:
+                task.observed_at = image.ts
+                task.evidence = "site_inspection: " + report
+                self._freeze_observation(task, image)
             if task.patrol and succeeded:
                 task.patrol_reports.append(f"{task.query}: {report}")
                 task.patrol_index += 1
@@ -2024,6 +2453,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                     task.inspection_question = (task.patrol_questions[task.patrol_index]
                                                 if task.patrol_index < len(task.patrol_questions) else "")
                     task.inspection_attempted = False
+                    task.observed_at = None
+                    task.evidence = ""
                     task.last_result = {}
                     task.phase = "observing"
                     next_result = self._navigate_to_candidate(candidate_id)
@@ -2040,9 +2471,9 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                         task.last_result = {"status": "failed", "reason": str(next_result)}
                         self._record_terminal(task)
                     self._invalidate_callback(task.task_id)
-                    return {"dimos_terminal": True, "message": (
-                        "\n".join(task.patrol_reports) + f"\n{task.query}: {next_result}"
-                    )}
+                    return self._terminal_payload(
+                        "\n".join(task.patrol_reports) + f"\n{task.query}: {next_result}", task.phase
+                    )
                 report = "\n".join(task.patrol_reports)
             if task.patrol and not succeeded:
                 report = "\n".join(task.patrol_reports + [f"{task.query}: {report}"])
@@ -2052,10 +2483,10 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             task.last_result = {**task.last_result, "terminal_reason": report}
             self._record_terminal(task)
             self._invalidate_callback(task.task_id)
-            return {"dimos_terminal": True, "message": report}
+            return self._terminal_payload(report, task.phase)
 
     @skill
-    def finish_navigation_task(self, reason: str = "", success: bool = False) -> str:
+    def finish_navigation_task(self, reason: str = "", success: bool = False) -> Any:
         """Finish an object task based on its latest fresh observation.
 
         Args:
@@ -2066,9 +2497,17 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             task = self._valid_task()
             if task is None:
                 return "Error: no active navigation task."
-            if not (success and task.observation_name and task.goal_type == "object"):
-                return self._finish_navigation_task(task, reason, success)
-        return self._finish_named_observation(task)
+            named = success and task.observation_name and task.goal_type == "object"
+            if not named:
+                result = self._finish_navigation_task(task, reason, success)
+                return self._finished_result(task, result)
+        result = self._finish_named_observation(task)
+        return self._finished_result(task, result)
+
+    def _finished_result(self, task: _Task, result: str) -> Any:
+        if task.context_scene and not task.active and not result.startswith("Error:"):
+            return self._terminal_payload(result, task.phase)
+        return result
 
     def _finish_navigation_task(self, task: _Task, reason: str, success: bool) -> str:
         with self._task_lock:
@@ -2078,7 +2517,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 return "Error: cannot finish while a navigation segment is active."
             if not success:
                 try:
-                    self._navigation_spec.cancel_goal()
+                    self._cancel_goal()
                 except Exception:
                     return "Error: could not stop navigation."
                 task.active = False
@@ -2093,7 +2532,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             if task.relative_request:
                 if not task.relative_steps or task.relative_index != len(task.relative_steps):
                     return "Error: relative sequence has not completed."
-                self._navigation_spec.cancel_goal()
+                self._cancel_goal()
                 task.active = False
                 task.phase = "completed"
                 task.verification = "geometric_confirmed"
@@ -2104,7 +2543,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 if not reason.strip():
                     return "Error: exploration completion requires a coverage or limit reason."
                 try:
-                    self._navigation_spec.cancel_goal()
+                    self._cancel_goal()
                 except Exception:
                     return "Error: could not stop navigation."
                 task.active = False
@@ -2120,7 +2559,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 if error:
                     return error
                 try:
-                    self._navigation_spec.cancel_goal()
+                    self._cancel_goal()
                 except Exception:
                     return "Error: could not stop navigation."
                 task.verification = "geometric_confirmed"
@@ -2131,6 +2570,13 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 return f"Task {task.task_id} completed; verification={task.verification}."
             if not reason.strip():
                 return "Error: object completion requires a reason based on the latest image."
+            full_visual_arrival = (
+                task.last_result.get("status") == "arrived"
+                and task.last_result.get("full_candidate_reached")
+                and task.last_result.get("planner_confirmed_arrival")
+            )
+            if task.context_action == "approach" and (task.source != "visual" or not full_visual_arrival):
+                return "Error: the visual approach has not reached its full candidate. Continue safely or report failure."
             if (
                 task.observation is None
                 or not task.observation_id
@@ -2142,16 +2588,67 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             ):
                 return "Error: success requires a fresh observation."
             try:
-                self._navigation_spec.cancel_goal()
+                cancelled = self._cancel_goal()
             except Exception:
                 return "Error: could not stop navigation."
+            if task.context_scene and cancelled is not True:
+                return "Error: navigation cancellation was not confirmed."
             task.verification = "agent_confirmed"
             task.active = False
             task.phase = "completed"
+            task.observed_at = task.observation.ts
+            task.evidence = "agent_confirmed_from_fresh_image: " + reason
+            if (
+                task.context_owner and full_visual_arrival
+                and task.last_result.get("observation_id") == task.observation_id
+                and self._observation_pose_is_current(task.observation_pose)
+            ):
+                self._rememberable_task = task
             task.last_result = {**task.last_result, "terminal_reason": reason}
             self._record_terminal(task)
             self._invalidate_callback(task.task_id)
             return f"Task {task.task_id} completed; verification={task.verification}."
+
+    @skill
+    def remember_current_observation(self) -> Any:
+        """Reverify and save the current viewpoint after a preceding full arrival, without motion."""
+        with self._task_lock:
+            previous = getattr(self, "_rememberable_task", None)
+            if (not getattr(self, "_context_memory_enabled", False) or not self._context_turn_current()
+                    or self._context_action != "remember" or not self._context_owner
+                    or previous is None or previous.context_owner != self._context_owner
+                    or previous.context_scene != self._context_scene
+                    or previous.session_id != self._session_id
+                    or not self._observation_pose_is_current(previous.observation_pose)):
+                return "当前没有仍在原观察位姿的完整到达证据，无法保存。"
+            if self._navigation_spec.get_state() not in (NavigationState.IDLE, NavigationState.IDLE.value):
+                return "机器人尚未确认静止，无法保存观察点。"
+            named = re.search(r"为「([^「」\r\n]{1,100})」", self._last_human_input)
+            name = named.group(1).strip() if named else f"{previous.query}观察点"
+            if not name:
+                return "请提供非空的观察点名称。"
+            task = self._new_task(previous.query)
+            if task is None:
+                return "当前任务已启动、取消或未确认停止。"
+            task.observation_name = name
+            task.remembered_arrival = True
+            task.observation_pose = previous.observation_pose
+            task.phase = "assessing"
+            cancel = threading.Event()
+            task.cancel = cancel
+        image = self._wait_for_post_result_image(task.started, cancel)
+        with self._task_lock:
+            if self._valid_task() is not task or cancel.is_set():
+                return "Error: observation save request cancelled or replaced."
+            task.phase = "observing"
+            if (
+                image is None or task.moved_during_assessment
+                or not self._observation_pose_is_current(previous.observation_pose)
+            ):
+                result = self._finish_navigation_task(task, "没有新的同位姿画面，未保存观察点。", False)
+                return self._finished_result(task, result)
+            self._freeze_observation(task, image)
+        return self._finished_result(task, self._finish_named_observation(task))
 
     def _finish_named_observation(self, task: _Task) -> str:
         from dimos.agents.skills.site_inspection import classify_object
@@ -2167,9 +2664,11 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             image, pose = task.observation, task.observation_pose
             received = task.last_observed_image_received_monotonic
             if (not observation_id or image is None or not pose
-                    or task.last_result.get("observation_id") != observation_id
-                    or not task.last_result.get("full_candidate_reached")
-                    or not task.last_result.get("planner_confirmed_arrival")
+                    or (not task.remembered_arrival and (
+                        task.last_result.get("observation_id") != observation_id
+                        or not task.last_result.get("full_candidate_reached")
+                        or not task.last_result.get("planner_confirmed_arrival")
+                    ))
                     or pose.get("ts") != image.ts or received is None
                     or not 0 <= time.monotonic() - received <= 15.0
                     or not -0.1 <= time.time() - image.ts <= 15.0
@@ -2209,6 +2708,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             task.active = False
             task.phase = "completed" if saved is True else "failed"
             task.verification = "visual_confirmed"
+            task.observed_at = image.ts
+            task.evidence = "visual_verifier: " + evidence
             if saved is True:
                 if not hasattr(self, "_session_tags"):
                     self._session_tags = {}
@@ -2231,21 +2732,37 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
 
     @rpc
     def cancel_agent_navigation(self) -> None:
-        self._stop_navigation(strict=True)
+        self._stop_navigation(
+            strict=True, invalidate_callback=not getattr(self, "_context_memory_enabled", False)
+        )
 
     @rpc
     def prepare_agent_turn(self) -> None:
         with self._task_lock:
-            self._turn_fenced = False
+            if not getattr(self, "_context_memory_enabled", False):
+                self._turn_fenced = False
+
+    def _cancel_goal(self) -> bool:
+        try:
+            cancelled = self._navigation_spec.cancel_goal()
+        except Exception:
+            if getattr(self, "_context_memory_enabled", False):
+                self._context_stop_required = True
+            raise
+        if getattr(self, "_context_memory_enabled", False):
+            self._context_stop_required = cancelled is not True
+        return cancelled
 
     def _stop_navigation(
         self, *, strict: bool = False, reason: str = "user cancelled", stop_planner: bool = False,
+        invalidate_callback: bool = True,
     ) -> str:
         with self._task_lock:
             task = self._task
-            if stop_planner or (task is not None and task.active and task.segment_active):
+            if (stop_planner or getattr(self, "_context_stop_required", False)
+                    or (task is not None and task.active and task.segment_active)):
                 try:
-                    cancelled = self._navigation_spec.cancel_goal()
+                    cancelled = self._cancel_goal()
                     if cancelled is not True:
                         raise RuntimeError("navigation cancellation was not confirmed")
                 except Exception:
@@ -2261,14 +2778,18 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 task.phase = "cancelled"
                 task.last_result = {**task.last_result, "terminal_reason": reason}
                 self._record_terminal(task)
-                self._invalidate_callback(task.task_id)
+                if invalidate_callback:
+                    self._invalidate_callback(task.task_id)
                 return "Stopped navigation and cancelled the active task."
         return "Stopped navigation."
 
     @skill
     def stop_navigation(self) -> str:
         """Stop the planner, including map-click goals, and cancel the active task."""
-        return self._stop_navigation(stop_planner=True)
+        with self._task_lock:
+            if _tool_generation.get() is not None and not self._context_turn_current():
+                return "Error: navigation turn was cancelled or superseded."
+            return self._stop_navigation(stop_planner=True)
 
     @skill
     def get_navigation_state(self) -> str:
@@ -2276,7 +2797,10 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         base = super().get_navigation_state()
         with self._task_lock:
             task = self._task
-            if task is None or not task.active:
+            if task is None or not task.active or (task.context_scene and (
+                not self._context_owner or task.context_owner != self._context_owner
+                or task.context_scene != self._context_scene
+            )):
                 return base
             return f"{base}; task_id={task.task_id}, steps={task.steps}/{self._step_budget(task)}, deadline_in={max(0.0, task.deadline - time.monotonic()):.1f}s, segment_active={task.segment_active}"
 
@@ -2304,6 +2828,9 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 )
                 task.last_motion_xy, task.last_motion_ts = xy, odom.ts
             super()._on_odom(odom)
+            previous = getattr(self, "_rememberable_task", None)
+            if previous is not None and not self._observation_pose_is_current(previous.observation_pose):
+                self._rememberable_task = None
 
     def _on_color_image(self, image: Image) -> None:
         self._latest_image = image
@@ -2314,7 +2841,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         self._latest_image_received_monotonic: float | None = None
         super().start()
         self.tf.start()
-        self._disposables.add(Disposable(self.human_input.subscribe(self._on_human_input)))
+        if not self._context_memory_enabled:
+            self._disposables.add(Disposable(self.human_input.subscribe(self._on_human_input)))
 
     @rpc
     def stop(self) -> None:

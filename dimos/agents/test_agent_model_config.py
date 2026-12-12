@@ -38,6 +38,7 @@ def test_navigation_terminal_callback_publishes_without_running_agent() -> None:
     agent._input_generation += 1
     agent._process_message(None, message)
     assert len(reports) == 1
+    agent.stop()
 
 
 def _capture_model(monkeypatch: pytest.MonkeyPatch, agent: Agent) -> list[Any]:
