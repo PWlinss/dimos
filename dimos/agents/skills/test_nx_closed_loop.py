@@ -412,6 +412,120 @@ def test_context_patrol_revises_questions_and_resumes_only_remaining_stations(mo
     assert "请明确" in skill.repeat_previous_patrol()
 
 
+@pytest.mark.parametrize("text", ["找扫把，仅搜索记忆", "找扫把，只查记忆", "find broom, search memory only"])
+def test_context_memory_only_queries_cannot_start_a_search(text: str) -> None:
+    skill = _context_skill()
+    owner = "a" * 64
+    assert skill.begin_context_turn(text, 1, owner)["ok"]
+    goal = "扫把" if "扫把" in text else "broom"
+    assert "没有明确授权" in skill.start_navigation_task(goal)
+    assert "没有明确授权" in skill.navigate_with_text(goal)
+    assert not skill._navigation_spec.goals and skill._task is None
+
+
+@pytest.mark.parametrize("action", ["approach", "revisit", "home"])
+def test_context_partial_feedback_requires_full_arrival(action: str) -> None:
+    skill = _context_skill()
+    assert skill.begin_context_turn("找扫把", 1, "a" * 64)["ok"]
+    task = skill._new_task("扫把")
+    task.context_action = action
+    task.goal_type = "object" if action == "approach" else "place"
+    task.source = "visual" if action == "approach" else "saved_location"
+    task.candidate_id = "current"
+    task.steps = 1
+    task.last_result = {"status": "partial", "full_candidate_reached": False}
+    feedback = skill._result_text(task, 1, "partial", "pose", False)
+    assert "success=True" not in feedback
+    assert "candidate_id=current" in feedback and "success=False" in feedback
+    assert "search_memory" not in feedback and "navigate_to_visual_point" not in feedback
+    assert "Error:" in skill.finish_navigation_task("看到了", True)
+    assert task.active and not skill._navigation_spec.goals
+
+
+def test_context_patrol_rechecks_next_station_after_first_report(monkeypatch: Any) -> None:
+    skill = _context_skill(locations=[
+        {"name": name, "position": {"x": index, "y": 0}, "coordinate_frame": "odom"}
+        for index, name in enumerate(("甲", "乙"))
+    ])
+    monkeypatch.setattr("dimos.agents.skills.site_inspection.inspect_site", lambda *_: "正常")
+    assert skill.begin_context_turn("依次巡检甲和乙", 1, "a" * 64)["ok"]
+    assert skill.start_patrol(["甲", "乙"])["__dimos_yield_segment__"]
+    assert skill._agent_spec.event.wait(1)
+    skill._spatial_memory.locations.pop()
+    assert skill.inspect_arrival()["status"] == "failed"
+    assert skill._task.patrol_reports == ["甲: 正常"]
+    assert len(skill._navigation_spec.goals) == 1
+
+
+def test_context_resume_interrupted_return_only_once(monkeypatch: Any) -> None:
+    owner = "a" * 64
+    skill = _context_skill(locations=[
+        {"name": name, "position": {"x": index, "y": 0}, "coordinate_frame": "odom"}
+        for index, name in enumerate(("甲", "家"))
+    ])
+    monkeypatch.setattr("dimos.agents.skills.site_inspection.inspect_site", lambda *_: "正常")
+    agent = skill._agent_spec
+    assert skill.begin_context_turn("巡检甲，最后返回家", 1, owner)["ok"]
+    assert skill.start_patrol(["甲"], return_home="家")["__dimos_yield_segment__"]
+    assert agent.event.wait(1)
+    agent.event.clear()
+    skill._navigation_spec.reached = False
+    skill._segment_timeout_sec = 5
+    assert skill.inspect_arrival()["__dimos_yield_segment__"]
+    assert skill._task.query == "家"
+    assert "cancelled" in skill.stop_navigation()
+    skill._navigation_spec.reached = True
+    assert skill.begin_context_turn("继续巡检", 2, owner)["ok"]
+    resumed = skill.repeat_previous_patrol()
+    assert isinstance(resumed, dict) and resumed["__dimos_yield_segment__"]
+    assert agent.event.wait(1)
+    assert skill._task.query == "家"
+    assert skill._task.patrol_reports == ["甲: 正常"]
+    assert skill.inspect_arrival()["status"] == "completed"
+    assert skill.begin_context_turn("继续巡检", 3, owner)["ok"]
+    assert "没有可确认" in skill.repeat_previous_patrol()
+    assert [goal.position.x for goal in skill._navigation_spec.goals] == [0, 1, 1]
+
+
+def test_context_revisit_rechecks_saved_geometry_before_motion() -> None:
+    owner = "a" * 64
+    point = {"name": "扫把观察点", "position": {"x": 1, "y": 0}, "coordinate_frame": "odom"}
+    skill = _context_skill(locations=[point])
+    skill._spatial_memory.record_task_event(owner, {
+        "task_id": "saved", "object": "扫把", "phase": "completed", "kind": "object",
+        "observed": True, "arrived": True, "saved": True, "location": point["name"],
+        "observation_pose": {"frame_id": "odom", "x": 1, "y": 0, "z": 0, "yaw": 0, "ts": 1},
+        "recorded_at": 1,
+    })
+    assert skill.begin_context_turn("回到刚才那里", 1, owner)["facts"]["resolved_target"] == point["name"]
+    assert skill.start_navigation_task(point["name"], "place")["__dimos_tool_image__"]
+    candidate = _candidate_id(skill.search_memory(point["name"]))
+    point["position"]["x"] = 2
+    assert "地点有变化" in skill.navigate_to_candidate(candidate)
+    assert not skill._navigation_spec.goals
+
+
+def test_context_unsaved_new_sighting_does_not_borrow_old_viewpoint() -> None:
+    owner = "a" * 64
+    skill = _context_skill()
+    memory = skill._spatial_memory
+    memory.record_task_event(owner, {
+        "task_id": "saved", "object": "扫把", "phase": "completed", "kind": "object",
+        "observed": True, "arrived": True, "saved": True, "location": "旧扫把观察点",
+        "observation_pose": {"frame_id": "odom", "x": 1, "y": 0, "z": 0, "yaw": 0, "ts": 1},
+        "recorded_at": 1,
+    })
+    for index, name in enumerate(("冰箱", "扫把"), 2):
+        memory.record_task_event(owner, {
+            "task_id": str(index), "object": name, "phase": "completed", "kind": "object",
+            "observed": True, "arrived": False, "saved": False, "recorded_at": index,
+        })
+        facts = skill.begin_context_turn("再去刚才找到扫把的地方", index, owner)["facts"]
+        assert facts["focus_object"] == name
+        assert "resolved_target" not in facts
+        assert "旧扫把观察点" in skill.recall_task_history("扫把")
+
+
 def test_context_turn_keeps_previous_scope_and_rejects_late_segment_until_stop_confirmed():
     previous_owner, next_owner = "a" * 64, "b" * 64
     nav = FakeNavigation(reached=False)

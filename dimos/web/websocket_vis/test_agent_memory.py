@@ -537,3 +537,42 @@ def test_scoped_socket_connect_reconnect_routes_chat_and_snapshot(monkeypatch) -
         _run(exercise())
     finally:
         web.stop()
+
+
+def test_context_progress_is_private_and_does_not_replace_the_active_turn() -> None:
+    web = NXAgentMemoryWebModule(context_memory_enabled=True)
+    web.agent = SimpleNamespace(transport=object())
+    web._agent_idle = True
+    web._create_server()
+    submitted = []
+    web._context_agent = SimpleNamespace(
+        submit_context_turn=lambda *args: submitted.append(args) or True,
+    )
+    owner, other = "a" * 64, "b" * 64
+    web._socket_owners.update(first=owner, second=other)
+    task = {"active": True, "goal": "乙", "phase": "navigating", "steps": 2,
+            "max_steps": 6, "patrol_places": ["甲", "乙", "家"], "patrol_index": 1}
+    web.read_private_navigation_snapshot = lambda key: task if key == owner else {"phase": "idle"}
+    web._emit_context_message = lambda *args: None
+
+    async def exercise() -> None:
+        send = web.sio.handlers["/"]["agent_send"]
+        for question in ("现在找到哪里了？", "请查询当前任务进度", "巡检到哪了", "现在到哪一步了？"):
+            assert (await send("first", {"text": question}))["ok"]
+            assert not submitted and web._agent_idle is True
+            messages = web._chat_by_owner[owner]
+            assert messages[-2]["content"] == question
+            assert "乙" in messages[-1]["content"] and "导航中" in messages[-1]["content"]
+        assert (await send("second", {"text": "任务进度", "owner": owner}))["ok"]
+        assert "乙" not in repr(web._chat_by_owner[other])
+        web.read_private_navigation_snapshot = lambda key: None
+        assert (await send("first", {"text": "查询进度"}))["ok"]
+        assert "无法" in web._chat_by_owner[owner][-1]["content"]
+        assert not submitted
+        assert (await send("first", {"text": "先停下，再汇报进度"}))["ok"]
+        assert submitted == [("先停下，再汇报进度", owner, "first")]
+
+    try:
+        _run(exercise())
+    finally:
+        web.stop()

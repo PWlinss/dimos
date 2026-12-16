@@ -47,6 +47,10 @@ _READ_QUESTION = re.compile(
     r"|(?:结果|状况|情况|进度)(?:是什么|怎么样|如何|怎样|呢)"
 )
 _QUOTED = r"「([^「」\r\n]{1,100})」"
+_MEMORY_ONLY = re.compile(
+    r"(?:仅|只)(?:在|从)?(?:搜索|查找|检索|查询|查看|查)?(?:历史|任务|空间)?记忆"
+    r"|\b(?:search memory only|only search memory)\b"
+)
 _REVISIT_OBJECT = re.compile(
     r"(?:再)?(?:去|前往|回到|返回)刚才(?:找到|看到)([^，,。？?！!；;「」\r\n]{1,100})的地方"
 )
@@ -56,11 +60,25 @@ def command(text: str) -> str:
     return re.sub(r"^" + _POLITE, "", text.casefold().strip()).strip().rstrip("。！! ").strip()
 
 
+def is_progress_query(text: str) -> bool:
+    """Only standalone status questions may bypass normal turn and stop handling."""
+    return re.fullmatch(
+        r"(?:问一下|查询|查一下|查看|汇报|报告|告诉我|看一下|看看)?(?:一下)?"
+        r"(?:(?:当前|现在|目前)的?)?"
+        r"(?:(?:巡检|导航|寻找|搜索|探索)?(?:任务)?的?(?:进度|状态)(?:怎么样|如何|是什么|呢)?"
+        r"|(?:任务|巡检|导航|搜索|寻找|找|走|探索)?(?:执行|进行|做)?到(?:哪|哪里|哪儿|哪一步|哪一站|哪个点|第几站)了?)"
+        r"[?？]*",
+        command(text),
+    ) is not None
+
+
 def context_action(text: str) -> str:
     """Select a supported current action. Historical language alone never authorizes one."""
     request = command(text)
     if _STOP.search(request) or _NEGATE.search(request):
         return "blocked"
+    if _MEMORY_ONLY.search(request) or is_progress_query(text):
+        return "read"
     if re.fullmatch(
         r"(?:(?:现在|先)?\s*(?:回家(?:去)?|回到家(?:里)?|返回(?:到)?家)(?:吧)?"
         r"|go\s+(?:back\s+)?home|return\s+(?:to\s+)?home)",
@@ -110,7 +128,7 @@ def requested_revisit_object(text: str) -> str:
 
 
 def borrowed_patrol(
-    text: str, patrol: dict[str, Any]
+    text: str, patrol: dict[str, Any], *, pending_return: bool = False
 ) -> tuple[list[str], list[str], str, int] | None:
     """Replay one validated ordered route, optionally replacing one exact station or question."""
     places, questions = list(patrol["places"]), list(patrol["questions"])
@@ -128,7 +146,7 @@ def borrowed_patrol(
             places[places.index(old)] = new.strip()
         else:
             questions[places.index(old)] = new.strip()
-    if not 0 <= offset < len(places):
+    if not 0 <= offset < len(places) and not (offset == len(places) and pending_return and home):
         return None
     return places, questions, home, offset
 

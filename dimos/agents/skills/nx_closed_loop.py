@@ -568,10 +568,13 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
 
     @staticmethod
     def _saved_observation_focus(events: list[dict[str, Any]], focus: str) -> dict[str, Any] | None:
-        return next((event for event in events
-                     if focus and event.get("object") == focus and event.get("location") and event.get("saved")
-                     and event.get("kind") != "pit_patrol"
-                     and event.get("observed") and event.get("arrived") and event["phase"] == "completed"), None)
+        # A new sighting can be at a different location, even for the same object name.
+        event = next((e for e in events if e.get("object")), None)
+        if (focus and event and event["object"] == focus and event.get("location")
+                and event.get("saved") and event.get("kind") != "pit_patrol"
+                and event.get("observed") and event.get("arrived") and event["phase"] == "completed"):
+            return event
+        return None
 
     @skill
     def recall_task_history(self, query: str = "") -> str:
@@ -743,15 +746,15 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             return self._remembered_place_matches(name, locations)
         return True
 
-    def _home_candidate_is_current(self, task: _Task, candidate: _Candidate) -> bool:
+    def _saved_candidate_is_current(self, task: _Task, candidate: _Candidate) -> bool:
         if candidate.source != "saved_location":
             return False
         try:
             rows = self._spatial_memory.get_visualization_snapshot().get("locations", [])
-            if not self._exact_context_place_matches("home", task.query, rows):
+            matches = [row for row in rows if isinstance(row, dict) and row.get("name") == task.query]
+            if len(matches) != 1 or not self._exact_context_place_matches(task.context_action, task.query, rows):
                 return False
-            row = next(row for row in rows if isinstance(row, dict) and row.get("name") == task.query)
-            metadata = self._exact_tag_metadata(task.query, row, prefer_session=False)
+            metadata = self._exact_tag_metadata(task.query, matches[0], prefer_session=False)
             return metadata["coordinate_frame"] == candidate.frame_id and (
                 float(metadata["pos_x"]), float(metadata["pos_y"]),
                 float(metadata["pos_z"]), float(metadata["rot_z"]),
@@ -869,11 +872,12 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             negative = ("不要探索", "不探索", "禁止探索", "不要搜索", "不要寻找", "不要找",
                         "别找", "不要去没去过", "不去没去过", "仅搜索记忆", "search memory only",
                         "do not explore", "do not search", "don't explore", "don't search")
-            task.exploration_allowed = any(word in text for word in positive) and not any(
-                word in text for word in negative
+            direct_search = task.context_action == "direct" and re.match(
+                r"^(?:自主\s*)?找", command(self._last_human_input)
             )
-            if task.context_action == "direct" and re.match(r"^(?:自主\s*)?找", command(self._last_human_input)):
-                task.exploration_allowed = True
+            task.exploration_allowed = (
+                bool(direct_search) or any(word in text for word in positive)
+            ) and not any(word in text for word in negative)
         image = self._wait_for_post_result_image(task.started, threading.Event())
         with self._task_lock:
             if self._valid_task() is not task:
@@ -1069,8 +1073,18 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             if (not getattr(self, "_context_memory_enabled", False)
                     or self._context_action != "patrol" or not self._context_turn_current()):
                 return "请明确请求按上次巡检重做、修改一个站点或继续巡检。"
-            previous = next((event["patrol"] for event in self._context_events() if event.get("patrol")), None)
-            route = borrowed_patrol(self._last_human_input, previous) if previous else None
+            event = next((e for e in self._context_events() if e.get("patrol")), None)
+            if not event:
+                return "当前会话没有可确认的巡检路线，请指定地点和巡检内容。"
+            previous = event["patrol"]
+            # A return leg is not an inspection station. Resume it only if the interrupted
+            # route explicitly requested it and recorded every preceding station.
+            pending_return = (
+                event.get("phase") in ("cancelled", "failed")
+                and event.get("location") == previous.get("return_home")
+                and len(previous.get("reports", [])) == len(previous["places"])
+            )
+            route = borrowed_patrol(self._last_human_input, previous, pending_return=pending_return)
             if route is None:
                 return "当前会话没有可确认的巡检路线或待巡检站点，请指定地点和巡检内容。"
             places, questions, home, offset = route
@@ -1140,6 +1154,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         if len(names) + bool(home) > self._max_steps:
             return "Error: route exceeds the task segment budget."
         route = names + ([home] if home else [])
+        if not route:
+            return "Error: no remaining patrol destination."
         original_route = reference[1] + ([home] if home else []) if reference else route
         if not os.getenv("DIMOS_NX_SCENE_MEMORY") and any(
             name not in getattr(self, "_session_tags", {}) for name in original_route
@@ -1152,7 +1168,9 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 matches = [row for row in rows if isinstance(row, dict) and row.get("name") == name]
                 if len(matches) != 1:
                     return f"Error: saved place {name} is missing or ambiguous; no motion sent."
-                metadata_by_name[name] = self._exact_tag_metadata(name, matches[0])
+                metadata_by_name[name] = self._exact_tag_metadata(
+                    name, matches[0], prefer_session=not getattr(self, "_context_memory_enabled", False)
+                )
         except Exception:
             return "Error: could not validate the complete route; no motion sent."
         if not self._skill_started:
@@ -1163,12 +1181,12 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         with self._task_lock:
             if self._turn_fenced or self._human_input_count != input_generation:
                 return "Error: patrol request changed or was cancelled; no motion sent."
-            task = self._new_task(names[0])
+            task = self._new_task(route[0])
             if task is None:
                 return "Error: a navigation task has already started for the current user request."
             task.goal_type = "place"
             task.inspection = True
-            task.inspection_question = questions[0]
+            task.inspection_question = questions[0] if questions else ""
             candidates = [
                 self._add_candidate(task, "saved_location", 1.0, metadata_by_name[name]) for name in route
             ]
@@ -1693,8 +1711,9 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 return "Error: approach requires new visual localization."
             if task.segment_active:
                 return "Error: a navigation segment is already active."
-            if task.context_action == "home" and not self._home_candidate_is_current(task, candidate):
-                return self._close_without_motion(task, "家的已保存地点有变化，请重新指定地点。")
+            if task.context_action in ("home", "revisit") or (task.context_scene and task.patrol):
+                if not self._saved_candidate_is_current(task, candidate):
+                    return self._close_without_motion(task, "已保存地点有变化，请重新指定地点。")
             if task.steps >= self._step_budget(task):
                 if task.last_result.get("full_candidate_reached") and not task.pit_patrol:
                     return "Motion budget reached. Check the latest arrival image and finish the current task."
@@ -2266,6 +2285,18 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             next_action = "Inspect the image and call finish_navigation_task with your decision and reason."
         elif can_continue and task.phase == "recovering":
             next_action = "Use this new image to choose a different target, or finish unsuccessfully; do not repeat the failed target."
+        elif can_continue and result == "partial" and task.context_action in (
+            "approach", "revisit", "home"
+        ):
+            condition = (
+                "the target is still visible in the new image and the route is safe"
+                if task.context_action == "approach"
+                else "the route to the saved place is still safe"
+            )
+            next_action = (
+                f"Full arrival is still required. If {condition}, call navigate_to_candidate "
+                f"with candidate_id={task.candidate_id}. Otherwise call finish_navigation_task(success=False)."
+            )
         elif can_continue and result == "partial" and task.observation_name:
             next_action = self._continue_observation_after_partial(task)
         elif can_continue and not full:

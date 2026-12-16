@@ -28,10 +28,12 @@ import time
 from typing import Any, Literal, Protocol, TypedDict
 import uuid
 
+from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.messages.base import BaseMessage
 from reactivex.disposable import Disposable
 from typing_extensions import NotRequired
 
+from dimos.agents.skills.nx_context_commands import is_progress_query
 from dimos.core.core import rpc
 from dimos.core.module import ModuleConfig
 from dimos.core.stream import In, Out
@@ -101,6 +103,25 @@ def _context_owner(sid: str, auth: Any) -> str:
 
 def _chat_room(owner: str) -> str:
     return f"agent-context:{owner}"
+
+
+def _progress_text(snapshot: dict[str, Any] | None) -> str:
+    if not snapshot or not snapshot.get("phase"):
+        return "暂时无法读取导航进度，请查看导航任务面板。"
+    phase = snapshot["phase"]
+    if phase == "idle":
+        return "当前会话没有导航任务。"
+    label = {
+        "navigating": "导航中", "observing": "观察中", "assessing": "核验中",
+        "recovering": "重新规划中", "completed": "已完成", "failed": "失败", "cancelled": "已取消",
+    }.get(phase, "状态待确认")
+    parts = [f"目标「{snapshot.get('goal') or '未指定'}」，{label}。"]
+    if places := snapshot.get("patrol_places"):
+        completed = len(places) if phase == "completed" else snapshot.get("patrol_index", 0)
+        parts.append(f"本轮已完成 {completed}/{len(places)} 个路点。")
+    if snapshot.get("max_steps") and "steps" in snapshot:
+        parts.append(f"已用导航段数 {snapshot['steps']}/{snapshot['max_steps']}。")
+    return "".join(parts)
 
 
 class ChatMessage(TypedDict):
@@ -254,7 +275,7 @@ class NXAgentMemoryWebModule(WebsocketVisModule):
 
         self.sio.handlers["/"]["connect"] = connect
         self.sio.on("disconnect", disconnect)
-        self.sio.on("agent_send", self._on_agent_send)
+        self.sio.on("agent_send", self._dispatch_agent_send)
         self.sio.on("navigation_snapshot", self._on_navigation_snapshot)
         self.sio.on("memory_snapshot", self._on_memory_snapshot)
         self.sio.on("memory_search", self._on_memory_search)
@@ -280,6 +301,24 @@ class NXAgentMemoryWebModule(WebsocketVisModule):
         if _context_enabled(self):
             return self.agent.transport is not None and getattr(self, "_context_agent", None) is not None
         return self.agent.transport is not None and self.human_input.transport is not None
+
+    async def _dispatch_agent_send(self, sid: str, payload: Any) -> dict[str, Any]:
+        # Read the same owner-scoped snapshot as the panel, outside the cancellation
+        # lock. A progress question must never advance the Agent's input generation.
+        text = payload.get("text") if isinstance(payload, dict) else None
+        if not (_context_enabled(self) and isinstance(text, str)
+                and len(text) <= 4000 and is_progress_query(text)):
+            return await self._on_agent_send(sid, payload)
+        owner = self._owner_for_sid(sid)
+        if not owner:
+            return {"ok": False, "error": "agent session is not connected"}
+        snapshot = await self._on_navigation_snapshot(sid)
+        if self._owner_for_sid(sid) != owner:
+            return {"ok": False, "error": "agent session changed"}
+        route = {"dimos_context_owner": owner, "dimos_context_sid": sid}
+        self._on_agent_message(HumanMessage(content=text, additional_kwargs=route))
+        self._on_agent_message(AIMessage(content=_progress_text(snapshot["data"]), additional_kwargs=route))
+        return {"ok": True}
 
     async def _on_agent_send(self, _sid: str, payload: Any) -> dict[str, Any]:
         text = payload.get("text") if isinstance(payload, dict) else None
