@@ -151,6 +151,23 @@ class ReplyGraph:
             yield {"node": {"messages": [msg]}}
 
 
+def test_search_promises_are_not_published_or_remembered(scoped_agent) -> None:
+    instance, published = scoped_agent
+    instance._begin_context_turn = lambda *_: {
+        "ok": True, "require_search": True,
+        "facts": {"scene": "west", "last_task": {"evidence": "旧画面中有橙色扫把"}},
+    }
+    owner = "a" * 64
+    assert instance.submit_context_turn("重新寻找扫把", owner, "sid")
+    graph = ReplyGraph([AIMessage(content="根据历史已完成，开始搜索...")])
+    instance._process_message(graph, instance._message_queue.get_nowait())
+    assert instance._context_turn.corrections == 1
+    assert "旧画面" not in str(graph.messages)
+    assert not any("根据历史" in str(m.content) for m in published)
+    assert "未" in published[-1].content
+    assert instance._conversations[instance._context_turn.scope].recent[-1]["status"] == "failed"
+
+
 def test_terminal_tool_and_async_navigation_record_once_and_reject_late_callbacks(
     scoped_agent,
 ) -> None:

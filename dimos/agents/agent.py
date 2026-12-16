@@ -111,6 +111,8 @@ class _ContextTurn:
     final: bool = False
     segments: set[tuple[str, str]] = field(default_factory=set)
     started: float = field(default_factory=time.monotonic)
+    require_search: bool = False
+    corrections: int = 0
 
     @property
     def scope(self) -> tuple[str, str]:
@@ -145,6 +147,7 @@ class Agent(Module[AgentConfig]):
         self._cancelled_navigation_task: str | None = None
         self._history = []
         self._begin_context_turn: Callable[[str, int, str], dict[str, Any]] | None = None
+        self._fail_search: Callable[[int], bool] | None = None
         self._context_turn: _ContextTurn | None = None
         self._conversations: OrderedDict[tuple[str, str], _Conversation] = OrderedDict()
         self._thread = Thread(
@@ -206,6 +209,8 @@ class Agent(Module[AgentConfig]):
             if context_skill is None:
                 raise ValueError("Context memory requires a begin_context_turn RPC")
             self._begin_context_turn = context_skill.begin_context_turn
+            if "fail_unfinished_search" in context_skill.rpcs:
+                self._fail_search = context_skill.fail_unfinished_search
 
         if self.config.model_fixture is not None:
             from dimos.agents.testing import MockModel
@@ -352,11 +357,14 @@ class Agent(Module[AgentConfig]):
                 facts = {}
             scene = facts.get("scene")
             turn.scene = scene if isinstance(scene, str) else ""
+            turn.require_search = prepared.get("require_search") is True
             trace("context", turn.owner, generation, scene=turn.scene,
                   focus=facts.get("focus_object"), target=facts.get("resolved_target"))
             conversation = self._conversations.get(turn.scope)
             context: dict[str, Any] = {}
-            if conversation is not None:
+            if turn.require_search:
+                facts = {"scene": turn.scene, "requested_action": "fresh_search"}
+            elif conversation is not None:
                 context["older_dialogue_summary"] = list(conversation.summary)
                 context["recent_dialogue"] = list(conversation.recent)
             if facts:
@@ -484,8 +492,11 @@ class Agent(Module[AgentConfig]):
         terminal = False
         yield_segment = False
         final_reply = ""
+        search = use_context and turn is not None and turn.require_search
+        needs_correction = False
+
         async def run_turn():
-            nonlocal terminal, yield_segment, final_reply
+            nonlocal terminal, yield_segment, final_reply, needs_correction
             graph_messages = self._history
             if use_context:
                 prefix = [turn.prefix] if turn is not None and turn.prefix is not None else []
@@ -515,6 +526,13 @@ class Agent(Module[AgentConfig]):
                             return
                         for node_output in update.values():
                             for msg in node_output.get("messages", []):
+                                if search and isinstance(msg, AIMessage):
+                                    # Only the navigation tools can attest to search completion.
+                                    # Do not stream unverified claims alongside proposed calls.
+                                    if not msg.tool_calls:
+                                        needs_correction = True
+                                        continue
+                                    msg = msg.model_copy(update={"content": ""})
                                 self._history.append(msg)
                                 self._emit_message(msg)
                                 if use_context and isinstance(msg, AIMessage) and not msg.tool_calls:
@@ -547,6 +565,32 @@ class Agent(Module[AgentConfig]):
                     self._turn_task.cancel()
             try:
                 await run_turn()
+                if search and turn is not None and not (terminal or yield_segment):
+                    with self._cancel_lock:
+                        if self._turn_cancel.is_set() or turn.generation != self._input_generation:
+                            return
+                        retry = needs_correction and not turn.corrections
+                        if retry:
+                            turn.corrections += 1
+                            trace("search_correction", turn.owner, turn.generation)
+                            self._history.append(HumanMessage(content=(
+                                "Your previous text was withheld. The original search requires fresh tools. "
+                                "If no task exists call start_navigation_task with the exact object. "
+                                "Otherwise continue the same task using its latest observation or report "
+                                "failure with finish_navigation_task(success=False). Never replay a move, "
+                                "override a denial or treat historical evidence as current."
+                            )))
+                    if retry:
+                        await run_turn()
+                    if not (terminal or yield_segment) and not self._turn_cancel.is_set():
+                        if self._fail_search is not None:
+                            await asyncio.to_thread(self._fail_search, turn.generation)
+                        with self._cancel_lock:
+                            if self._turn_cancel.is_set() or turn.generation != self._input_generation:
+                                return
+                            reply = "本轮未取得搜索执行结果，无法确认已找到目标。请检查导航状态和工具日志。"
+                            self._finish_context_locked(reply, "failed")
+                            self._emit_message(AIMessage(content=reply))
             finally:
                 if self._tool_tasks:
                     await asyncio.gather(*self._tool_tasks, return_exceptions=True)

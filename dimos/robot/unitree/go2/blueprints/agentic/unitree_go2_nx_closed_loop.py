@@ -304,6 +304,10 @@ State queries call get_navigation_state; standalone tag requests use tag_locatio
 
 _CONTEXT_TOOLS_PROMPT = """\
 This blueprint also provides recall_task_history, remember_current_observation, and repeat_previous_patrol.
+For requested_action=fresh_search, start a new start_navigation_task with the explicit object.
+Never answer from history or with a promise. Use this task's new image. When arrival is requested,
+partial travel or initial visibility does not suffice. Use a reachable viewpoint, verify after
+arrival and call finish_navigation_task. Stop on denial. Never ask for a bare "开始移动".
 Use recall_task_history for past sights, places, and inspection results. Report when the evidence is
 historical, and distinguish observed, arrived, and saved. A historical viewpoint is the robot's
 observation pose. Use inspect_current_view for current questions such as whether the object is still

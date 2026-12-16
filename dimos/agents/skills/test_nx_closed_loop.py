@@ -211,6 +211,70 @@ def _context_skill(*, locations=None, nav=None):
     return skill
 
 
+@pytest.mark.parametrize("text", [
+    "找黑色扶手椅，到达能够清晰观察它的位置后停下，并告诉我识别依据。",
+    "重新寻找扫把，必须通过本次实时相机画面确认目标，到达能够清晰观察的位置后停下，禁止直接使用历史任务的成功结果。",
+    "找扫把，到达后告诉我结果。",
+])
+def test_explicit_search_with_qualifiers(text: str) -> None:
+    skill = _context_skill()
+    prepared = skill.begin_context_turn(text, 1, "a" * 64)
+    assert prepared["require_search"]
+    goal = "扫把" if "扫把" in text else "黑色扶手椅"
+    assert skill.start_navigation_task(goal)["__dimos_tool_image__"]
+    assert "Error:" in skill.finish_navigation_task("看见了", True)
+    assert skill._task.active and not skill._navigation_spec.goals
+    assert skill.fail_unfinished_search(0) is False
+    assert skill._task.active
+    assert skill.fail_unfinished_search(1)
+    assert skill._task.phase == "failed"
+
+
+@pytest.mark.parametrize("text", [
+    "找扫把，保持原地不动", "找扫把，不移动",
+    "找它", "找扫把的结果", "找扫把有结果吗？", "找扫把，别移动", "找扫把，只查记忆",
+    "找它，到达能够清晰观察它的位置后停下", "开始移动", "找扫把，停下", "找扫把，先不要移动",
+])
+def test_search_does_not_infer_motion(text: str) -> None:
+    skill = _context_skill()
+    assert not skill.begin_context_turn(text, 1, "a" * 64).get("require_search")
+    assert isinstance(skill.start_navigation_task("扫把"), str)
+    assert not skill._navigation_spec.goals and skill._task is None
+
+
+def test_repeat_search_clears_old_status_and_offers_depth_recovery() -> None:
+    owner = "b" * 64
+    skill = _context_skill()
+    skill.begin_context_turn("找扫把", 1, owner)
+    skill.start_navigation_task("扫把")
+    assert skill.finish_navigation_task("看到扫把", True)["status"] == "completed"
+    assert skill.get_private_navigation_snapshot(owner)["phase"] == "completed"
+    skill.begin_context_turn("重新寻找扫把，用本次相机画面确认，到达后停下。", 2, owner)
+    assert skill.get_private_navigation_snapshot(owner)["phase"] == "idle"
+    skill.start_navigation_task("扫把")
+    skill._visual_goal = SimpleNamespace(
+        locate_visual_goal=lambda *_: {"ok": False, "reason": "no_target_surface"},
+        frontier_candidates=lambda *_: {"ok": True, "candidates": [{"x": 1.0, "y": 0.0, "yaw": 0.0}]},
+    )
+    obs = skill._task.observation_id
+    assert "no_target_surface" in skill.navigate_to_visual_point(obs, [0.5, 0.45])
+    result = skill.navigate_to_visual_point(obs, [0.5, 0.6])
+    assert "(1.00, 0.00)" in result and "no_target_surface" in result
+    assert "no_target_surface" in skill.finish_navigation_task("已到达", True)
+    assert not skill._navigation_spec.goals
+    assert skill._task.active
+
+
+def test_denied_navigation_is_terminal_and_bare_confirmation_cannot_move() -> None:
+    skill = _context_skill()
+    owner = "a" * 64
+    skill.begin_context_turn("找扫把，仅搜索记忆", 1, owner)
+    reply = skill.invoke_context_skill(1, "start_navigation_task", ["扫把"], {})
+    assert reply["dimos_terminal"] and reply["status"] == "failed"
+    assert not skill.begin_context_turn("开始移动", 2, owner)["ok"]
+    assert not skill._navigation_spec.goals
+
+
 def test_context_broom_lifecycle_uses_fresh_goals_and_scoped_historical_evidence(monkeypatch):
     owner = "a" * 64
     skill = _context_skill(locations=[

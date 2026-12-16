@@ -44,6 +44,13 @@ def test_surface_standoff_and_background():
         solve(points, reachable=lambda x, y: False)
 
 
+def test_widen_sparse_surface_only_at_original_depth():
+    sparse = [[2, 0, 0], [2, 0.01, 0], [4, 0, 0]]
+    assert solve(sparse + [[2, 0.12, 0]]).target_distance == pytest.approx(2, abs=0.01)
+    with pytest.raises(VisualGoalError, match="no_target_surface"):
+        solve(sparse + [[4, 0.24, 0]] * 12)
+
+
 def test_invalid_or_missing_inputs():
     with pytest.raises(VisualGoalError, match="no_point_cloud"):
         solve([])

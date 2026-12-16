@@ -144,6 +144,7 @@ def test_agent_broom_conversation_with_real_tools_and_scene_journal(monkeypatch,
         tool("navigate_to_candidate", candidate_id="")
         finish()
 
+    responses.append(AIMessage(content="根据历史任务，已找到扫把。"))
     tool("start_navigation_task", goal="扫把")
     finish("看到红色扫把")
     tool("recall_task_history", query="扫把")
@@ -233,6 +234,7 @@ def test_agent_broom_conversation_with_real_tools_and_scene_journal(monkeypatch,
         )
 
         send("找扫把", expected_goals=[])
+        assert not any("根据历史任务" in str(msg.content) for msg in published)
         events = spatial.recent_task_events(owner)
         assert events, [(m.type, m.content) for m in published]
         first = events[0]

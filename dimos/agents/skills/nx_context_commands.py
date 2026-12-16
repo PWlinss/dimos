@@ -27,6 +27,7 @@ _STOP = re.compile(
     r"(?:stop|cancel)\b)"
 )
 _NEGATE = re.compile(
+    r"原地不动|不移动|保持原地|禁止运动|"
     r"(?:不(?:要|用|必|再|去|靠近|移动|保存|巡检|继续)|无需|禁止|别)"
     r".{0,8}(?:动|走|前进|转|找|搜|探索|去|回|靠近|接近|记住|保存|巡检|检查|继续)|"
     r"(?:不要|别|禁止)(?:动|走|去|回|找|靠近|保存|巡检)|"
@@ -72,6 +73,30 @@ def is_progress_query(text: str) -> bool:
     ) is not None
 
 
+_SEARCH = re.compile(r"^(?:(?:自主|自动|现在|再|重新|先)\s*){0,2}(?:寻找|搜寻|搜索|查找|找|(?:find|search|seek)\b)")
+
+
+def is_search_request(text: str) -> bool:
+    """Detect an explicit search verb only after normal authorization checks."""
+    return bool(_SEARCH.match(command(text)))
+
+
+def _search_intent(request: str) -> str:
+    # Remove only known modifiers. The subject and every other clause must still
+    # pass the normal negation, question and unresolved-reference checks.
+    match = _SEARCH.match(request)
+    if not match:
+        return request
+    subject = re.split(r"[，,。；;]", request[match.end():], maxsplit=1)[0].strip()
+    if not subject or _UNRESOLVED.search(subject):
+        return request
+    request = re.sub(r"([，,]到达能够清晰观察)它(的位置后停下)", r"\1\2", request)
+    return re.sub(
+        r"[，,](?:禁止直接使用历史任务的成功结果|(?:到达后|并)?(?:告诉我|汇报)(?:搜索|寻找)?结果)$",
+        "", request,
+    )
+
+
 def context_action(text: str) -> str:
     """Select a supported current action. Historical language alone never authorizes one."""
     request = command(text)
@@ -79,6 +104,7 @@ def context_action(text: str) -> str:
         return "blocked"
     if _MEMORY_ONLY.search(request) or is_progress_query(text):
         return "read"
+    request = _search_intent(request)
     if re.fullmatch(
         r"(?:(?:现在|先)?\s*(?:回家(?:去)?|回到家(?:里)?|返回(?:到)?家)(?:吧)?"
         r"|go\s+(?:back\s+)?home|return\s+(?:to\s+)?home)",

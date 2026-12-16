@@ -38,6 +38,7 @@ from dimos.agents.skills.nx_context_commands import (
     borrowed_patrol,
     command,
     context_action,
+    is_search_request,
     recall_facts,
     requested_revisit_object,
 )
@@ -326,7 +327,13 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 return "Error: navigation turn was cancelled or superseded."
         token = _tool_generation.set(generation)
         try:
-            return method(*args, **kwargs)
+            result = method(*args, **kwargs)
+            if isinstance(result, str) and result.startswith((
+                "当前指令没有明确授权", "当前指令未授权", "请说明要去哪个已保存的地点",
+                "请指定要返回的已保存地点", "请说明要靠近哪个目标",
+            )):
+                return self._terminal_payload(result, "failed")
+            return result
         finally:
             _tool_generation.reset(token)
 
@@ -541,6 +548,16 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             self._human_input_count = generation
             self._context_action = context_action(text)
             self._turn_fenced = False
+            self._context_target = ""
+            self._context_saved_pose = None
+            if command(text) == "开始移动":
+                return {"ok": False, "error": "未启动导航。请在同一条指令中写明动作和目标，例如「重新寻找扫把」。"}
+            if self._context_action == "direct" and is_search_request(text):
+                # The previous result remains in the ledger, not on the new task panel.
+                if self._task is not None and not self._task.active:
+                    self._task = None
+                return {"ok": True, "require_search": True,
+                        "facts": {"scene": scene, "requested_action": "fresh_search"}}
             events = self._context_events()
             focus = self._object_focus(events)
             saved = self._saved_observation_focus(events, focus)
@@ -570,6 +587,18 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             if saved_name:
                 facts["saved_observation_place"] = saved_name
             return {"ok": True, "facts": facts}
+
+    @rpc
+    def fail_unfinished_search(self, generation: int) -> bool:
+        """Release only this turn's abandoned, stationary search. Never stop a newer task."""
+        with self._task_lock:
+            task = self._valid_task()
+            if (task is None or not task.context_scene or task.input_generation != generation
+                    or task.segment_active or task.phase == "assessing"
+                    or task.context_action != "direct" or not is_search_request(self._last_human_input)):
+                return False
+            self._close_without_motion(task, "Agent 未完成本轮搜索，缺少执行结果。")
+            return True
 
     @staticmethod
     def _object_focus(events: list[dict[str, Any]]) -> str:
@@ -741,6 +770,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             return "请说明要去哪个已保存的地点。"
         if self._context_action != "direct":
             return "当前指令没有明确授权这次移动，请说明要执行的动作和目标。"
+        if not pit_patrol and is_search_request(self._last_human_input) and goal_type != "object":
+            return "Error: use start_navigation_task with the named object and goal_type=object for this search."
         if not pit_patrol and not _is_relative_request(self._last_human_input) and (
             goal.casefold() not in self._last_human_input.casefold()
         ):
@@ -1254,6 +1285,12 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         if len(point) != 2 or not all(type(v) in (int, float) and 0 <= v <= 1 for v in point):
             return "Error: point must contain two normalized coordinates."
         sample = (point[0], point[1])
+        recover_depth = bool(
+            task.context_scene and task.context_action == "direct" and task.exploration_allowed
+            and task.goal_type == "object" and is_search_request(self._last_human_input)
+        )
+        if recover_depth and len(task.unsupported_image_points) >= 2:
+            return "Error: no_target_surface. Use a safe frontier candidate or finish unsuccessfully."
         if sample in task.unsupported_image_points:
             return "Error: this point has no depth support in the current frame. Choose a different safe viewpoint."
         image, pose = task.observation, task.observation_pose
@@ -1280,9 +1317,18 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                     return self._close_without_motion(task, "Error: map_stale; no motion sent.")
                 if reason == "no_target_surface":
                     task.unsupported_image_points.add(sample)
-                    return ("Error: no_target_surface; no motion sent. This frame has insufficient projected "
-                            "depth support. Choose a different safe viewpoint within this task or finish unsuccessfully.")
-                return f"Error: {reason}; no motion sent."
+                    if not recover_depth or len(task.unsupported_image_points) < 2:
+                        return ("Error: no_target_surface; no motion sent. Try another solid part of the "
+                                "same object once, or choose a safe viewpoint if exploration is authorized.")
+                else:
+                    return f"Error: {reason}; no motion sent."
+            # Fetch candidates outside the task lock. Never move automatically on a depth failure.
+            alternatives = self._search_frontiers(expected_task=task)
+            if isinstance(alternatives, str):
+                return ("no_target_surface twice; no motion sent. Do not retry this frame. "
+                        "Choose a safe viewpoint with navigate_to_candidate or finish unsuccessfully. "
+                        + alternatives)
+            return alternatives
         try:
             target = result["target_odom"]
             target_x, target_y, standoff = (
@@ -1545,13 +1591,15 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         """Find reachable unexplored observation points for an explicitly requested exploration or search."""
         return self._search_frontiers()
 
-    def _search_frontiers(self, return_candidates: bool = False) -> Any:
+    def _search_frontiers(self, return_candidates: bool = False, *, expected_task: _Task | None = None) -> Any:
         if _is_relative_request(self._last_human_input):
             return "Error: use move_relative for this request; other navigation is unavailable."
         def terminal(message: str) -> dict[str, Any]:
             return self._terminal_payload(message, "failed")
 
         task = self._valid_task()
+        if expected_task is not None and task is not expected_task:
+            return "Error: original search no longer active."
         if task is None:
             return terminal("探索任务已结束，请重新发起探索。")
         if task.inspection:
@@ -2315,7 +2363,9 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 f"Full arrival is still required. If {condition}, call navigate_to_candidate "
                 f"with candidate_id={task.candidate_id}. Otherwise call finish_navigation_task(success=False)."
             )
-        elif can_continue and result == "partial" and task.observation_name:
+        elif can_continue and result == "partial" and (task.observation_name or (
+            task.context_scene and task.goal_type == "object" and "到达" in self._last_human_input
+        )):
             next_action = self._continue_observation_after_partial(task)
         elif can_continue and not full:
             next_action = (
@@ -2619,6 +2669,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 return f"Task {task.task_id} completed; verification={task.verification}."
             if not reason.strip():
                 return "Error: object completion requires a reason based on the latest image."
+            if task.context_scene and task.unsupported_image_points:
+                return "Error: no_target_surface. Obtain a new observation or finish unsuccessfully."
             full_visual_arrival = (
                 task.last_result.get("status") == "arrived"
                 and task.last_result.get("full_candidate_reached")
@@ -2626,6 +2678,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             )
             if task.context_action == "approach" and (task.source != "visual" or not full_visual_arrival):
                 return "Error: the visual approach has not reached its full candidate. Continue safely or report failure."
+            if task.context_scene and "到达" in self._last_human_input and not full_visual_arrival:
+                return "Error: full arrival required. Continue to a safe viewpoint or finish unsuccessfully."
             if (
                 task.observation is None
                 or not task.observation_id
@@ -2656,6 +2710,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             task.last_result = {**task.last_result, "terminal_reason": reason}
             self._record_terminal(task)
             self._invalidate_callback(task.task_id)
+            if task.context_scene and is_search_request(self._last_human_input):
+                return f"本轮已根据新画面确认「{task.query}」。识别依据：{reason}"
             return f"Task {task.task_id} completed; verification={task.verification}."
 
     @skill

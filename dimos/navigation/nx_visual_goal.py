@@ -150,19 +150,26 @@ def resolve_visual_goal(
     click = uv * (np.asarray(image_size) - 1)
     distance = np.linalg.norm(pixels - click, axis=1)
     # Escalating ROI and nearest-quartile front surface are adapted from SuperNav.
-    selected = None
+    base_from_odom = np.linalg.inv(_rigid(odom_from_base))
+    anchor = None
     for radius in (4, 8, 12, 16):
         indices = np.flatnonzero(distance <= radius)
-        if len(indices) >= 3:
-            cutoff = np.quantile(depth[indices], 0.25) + 0.15
-            selected = indices[depth[indices] <= cutoff]
+        if len(indices) < 3:
+            continue
+        cutoff = np.quantile(depth[indices], 0.25) + 0.15
+        selected = indices[depth[indices] <= cutoff]
+        in_base = points[selected] @ base_from_odom[:3, :3].T + base_from_odom[:3, 3]
+        selected = selected[in_base[:, 2] > calibration.ground_z_base + 0.12]
+        if anchor is not None:
+            selected = selected[np.abs(depth[selected] - anchor) <= 0.15]
+        if len(selected) >= 3:
             break
-    if selected is None or len(selected) < 3:
-        raise VisualGoalError("no_target_surface")
-    base_from_odom = np.linalg.inv(_rigid(odom_from_base))
-    in_base = points[selected] @ base_from_odom[:3, :3].T + base_from_odom[:3, 3]
-    selected = selected[in_base[:, 2] > calibration.ground_z_base + 0.12]
-    if len(selected) < 3:
+        if anchor is None:
+            # Widen only around an existing foreground return, never onto a distant wall.
+            if not len(selected):
+                raise VisualGoalError("no_target_surface")
+            anchor = float(np.min(depth[selected]))
+    else:
         raise VisualGoalError("no_target_surface")
     target = np.median(points[selected], axis=0)
     base = _rigid(odom_from_base)[:3, 3]
