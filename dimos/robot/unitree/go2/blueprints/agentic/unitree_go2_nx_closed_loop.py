@@ -23,6 +23,7 @@ import tempfile
 from typing import Protocol
 
 from dimos.agents.agent import agent
+from dimos.agents.nx_trace import trace
 from dimos.agents.skills.nx_closed_loop import nx_closed_loop_navigation_skill
 from dimos.agents.skills.nx_read_only import nx_read_only_skill
 from dimos.core.blueprints import autoconnect
@@ -158,6 +159,7 @@ class NXClosedLoopWebModule(NXAgentMemoryWebModule):
             return await super()._on_agent_send(sid, payload)
 
     async def _on_agent_cancel(self, _sid, _payload=None):
+        trace("web_cancel_turn")
         if self._cancel_lock.locked():
             return {"ok": False, "error": "Agent cancellation is already in progress"}
         async with self._cancel_lock:
@@ -183,6 +185,7 @@ class NXClosedLoopWebModule(NXAgentMemoryWebModule):
         assert self.sio is not None
 
         async def stop_task(_sid: str) -> dict[str, bool | str]:
+            trace("web_stop")
             try:
                 result = await asyncio.to_thread(self._navigation.stop_navigation)
             except Exception:

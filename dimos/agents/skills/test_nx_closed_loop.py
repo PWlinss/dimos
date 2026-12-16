@@ -196,8 +196,13 @@ def _context_skill(*, locations=None, nav=None):
         translation=skill._latest_odom.position, rotation=skill._latest_odom.orientation,
     ))
 
+    # Two simulated frames may share a Windows clock tick. Give each a distinct capture time.
+    last_stamp = 0.0
+
     def fresh_image(*args):
-        image = FakeImage()
+        nonlocal last_stamp
+        last_stamp = max(time.time(), last_stamp + 0.000001)
+        image = FakeImage(last_stamp)
         image.data = SimpleNamespace(shape=(20, 30, 3))
         skill._on_color_image(image)
         return image

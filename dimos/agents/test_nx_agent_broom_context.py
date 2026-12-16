@@ -22,6 +22,7 @@ import langchain.chat_models
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from dimos.agents import agent as agent_module
+from dimos.agents import nx_trace
 from dimos.agents.agent import Agent
 from dimos.agents.skills import nx_read_only
 from dimos.agents.skills.test_nx_closed_loop import FakeImage, _candidate_id, _context_skill
@@ -49,6 +50,8 @@ class BroomModel(RecordingModel):
 
 
 def test_agent_broom_conversation_with_real_tools_and_scene_journal(monkeypatch, tmp_path):
+    monkeypatch.setenv("DIMOS_NX_TRACE_RUN", "20261216-000000-1")
+    monkeypatch.setattr(nx_trace, "_directory", lambda: tmp_path / "traces")
     scene = tmp_path / "scene"
     scene.mkdir()
     monkeypatch.setenv("DIMOS_NX_SCENE_MEMORY", str(scene))
@@ -296,5 +299,17 @@ def test_agent_broom_conversation_with_real_tools_and_scene_journal(monkeypatch,
             (5, "navigate_to_candidate"),
             (6, "navigate_to_candidate"),
         ]
+        nx_trace._QUEUE.join()
+        raw = next((tmp_path / "traces").glob("*.jsonl")).read_text(encoding="utf-8")
+        assert owner not in raw and stranger not in raw
+        rows = [json.loads(line) for line in raw.splitlines()]
+        assert {"message", "tool_start", "tool_end", "task_start", "task_end", "context",
+                "memory_read", "memory_write", "turn_end", "segment_end"} <= {r["event"] for r in rows}
+        assert {"ai", "tool", "human"} <= {r.get("role") for r in rows}
+        assert any(r.get("name") == "navigate_to_visual_point" for r in rows)
+        assert any(r.get("saved") and r.get("location") == "扫把观察点" for r in rows)
+        start = next(r for r in rows if r["event"] == "task_start" and r["turn"] == 3)
+        assert any(r["event"] == "task_end" and r["task_id"] == start["task_id"]
+                   and r["session"] == start["session"] for r in rows)
     finally:
         agent.stop()

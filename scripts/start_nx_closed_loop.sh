@@ -28,6 +28,7 @@ Visual navigation environment (export before starting):
   DIMOS_NX_WEB_CAMERA_WIDTH       Maximum raw-path web frame width (default 1280).
   DIMOS_NX_WEB_CAMERA_HEIGHT      Maximum raw-path web frame height (default 720).
   DIMOS_NX_AGENT_CONTEXT_MEMORY  Set to 1 for session-scoped context and named-scene task memory (default: off).
+  DIMOS_NX_AGENT_TRACE           Context mode text diagnostics (default: 1, set 0 to disable).
 
 Without verified calibration, visual movement is refused. User-accepted defaults
 are not measured calibration. The 640x360 Go2 candidate is for preview only and has not been measured
@@ -99,6 +100,12 @@ if [[ "${ACTION}" == start ]]; then
     source "${GATE_ENV_FILE}"
   fi
   set +a
+  unset DIMOS_NX_TRACE_RUN
+  if [[ "${DIMOS_NX_AGENT_CONTEXT_MEMORY:-0}" == 1 && "${DIMOS_NX_AGENT_TRACE:-1}" == 1 ]]; then
+    DIMOS_NX_TRACE_RUN="$(date +%Y%m%d-%H%M%S)-$$"
+    export DIMOS_NX_TRACE_RUN
+    echo "Agent trace: ${HOME}/.local/state/dimos/agent-traces/${DIMOS_NX_TRACE_RUN}.jsonl"
+  fi
   export OPENAI_API_KEY="${QWEN_API_KEY:-${OPENAI_API_KEY:-}}"
   export OPENAI_BASE_URL="${QWEN_BASE_URL:-${QWEN_API_BASE_URL:-${OPENAI_BASE_URL:-}}}"
   [[ -n "${OPENAI_API_KEY}" && -n "${OPENAI_BASE_URL}" ]] || { echo "Qwen env must define an API key and base URL." >&2; exit 1; }

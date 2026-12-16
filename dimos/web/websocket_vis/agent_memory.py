@@ -33,6 +33,7 @@ from langchain_core.messages.base import BaseMessage
 from reactivex.disposable import Disposable
 from typing_extensions import NotRequired
 
+from dimos.agents.nx_trace import trace
 from dimos.agents.skills.nx_context_commands import is_progress_query
 from dimos.core.core import rpc
 from dimos.core.module import ModuleConfig
@@ -317,7 +318,9 @@ class NXAgentMemoryWebModule(WebsocketVisModule):
             return {"ok": False, "error": "agent session changed"}
         route = {"dimos_context_owner": owner, "dimos_context_sid": sid}
         self._on_agent_message(HumanMessage(content=text, additional_kwargs=route))
-        self._on_agent_message(AIMessage(content=_progress_text(snapshot["data"]), additional_kwargs=route))
+        reply = _progress_text(snapshot["data"])
+        trace("progress", owner, text=text, reply=reply, task_id=(snapshot["data"] or {}).get("task_id"))
+        self._on_agent_message(AIMessage(content=reply, additional_kwargs=route))
         return {"ok": True}
 
     async def _on_agent_send(self, _sid: str, payload: Any) -> dict[str, Any]:
@@ -332,8 +335,10 @@ class NXAgentMemoryWebModule(WebsocketVisModule):
             return {"ok": False, "error": "agent session is not connected"}
         with self.state_lock:
             if not self._agent_available():
+                trace("web_rejected", owner or "", reason="transport_unbound", text=text)
                 return {"ok": False, "error": "agent transport is not bound"}
             if self._agent_idle is not True:
+                trace("web_rejected", owner or "", reason="agent_busy", text=text)
                 return {"ok": False, "error": "agent is not idle"}
             self._agent_idle = False
         self._emit("agent_idle", False)
@@ -346,6 +351,7 @@ class NXAgentMemoryWebModule(WebsocketVisModule):
             else:
                 self.human_input.publish(text)
         except Exception as exc:
+            trace("web_rejected", owner or "", reason=type(exc).__name__, text=text)
             with self.state_lock:
                 self._agent_idle = True
             self._emit("agent_idle", True)

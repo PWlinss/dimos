@@ -20,6 +20,7 @@ import json
 from queue import Empty, Queue
 import re
 from threading import Event, Lock, RLock, Thread
+import time
 from typing import TYPE_CHECKING, Any, Protocol
 import uuid
 
@@ -29,6 +30,7 @@ from langchain_core.tools import StructuredTool
 from langgraph.graph.state import CompiledStateGraph
 from reactivex.disposable import Disposable
 
+from dimos.agents.nx_trace import trace
 from dimos.agents.system_prompt import SYSTEM_PROMPT
 from dimos.agents.utils import pretty_print_langchain_message
 from dimos.core.core import rpc
@@ -108,6 +110,7 @@ class _ContextTurn:
     prefix: HumanMessage | None = None
     final: bool = False
     segments: set[tuple[str, str]] = field(default_factory=set)
+    started: float = field(default_factory=time.monotonic)
 
     @property
     def scope(self) -> tuple[str, str]:
@@ -171,6 +174,7 @@ class Agent(Module[AgentConfig]):
             }
             if self.config.context_memory_enabled:
                 metadata.update({"dimos_context_owner": owner, "dimos_context_sid": sid})
+                trace("queued", owner, self._input_generation, text=text)
             self._message_queue.put(HumanMessage(content=text, additional_kwargs=metadata))
 
     @rpc
@@ -284,6 +288,10 @@ class Agent(Module[AgentConfig]):
             pretty_print_langchain_message(message)
         elif self._context_turn is not None:
             turn = self._context_turn
+            trace("message", turn.owner, turn.generation, role=message.type,
+                  text=_message_text(message), calls=getattr(message, "tool_calls", None),
+                  call_id=getattr(message, "tool_call_id", None), name=getattr(message, "name", None),
+                  task_id=message.additional_kwargs.get("dimos_navigation_task_id"))
             message = message.model_copy(update={
                 "id": message.id or str(uuid.uuid4()),
                 "additional_kwargs": {
@@ -299,6 +307,8 @@ class Agent(Module[AgentConfig]):
         if turn is None or turn.final:
             return
         turn.final = True
+        trace("turn_end", turn.owner, turn.generation, status=status,
+              elapsed_ms=round((time.monotonic() - turn.started) * 1000))
         if not all(turn.scope):
             return
         conversation = self._conversations.setdefault(turn.scope, _Conversation())
@@ -342,6 +352,8 @@ class Agent(Module[AgentConfig]):
                 facts = {}
             scene = facts.get("scene")
             turn.scene = scene if isinstance(scene, str) else ""
+            trace("context", turn.owner, generation, scene=turn.scene,
+                  focus=facts.get("focus_object"), target=facts.get("resolved_target"))
             conversation = self._conversations.get(turn.scope)
             context: dict[str, Any] = {}
             if conversation is not None:
@@ -556,6 +568,9 @@ class Agent(Module[AgentConfig]):
                 if not self._turn_cancel.is_set():
                     if use_context:
                         reply = "处理失败。本轮未取得确认结果。"
+                        if self._context_turn is not None:
+                            trace("agent_error", self._context_turn.owner, input_generation,
+                                  error_type=type(exc).__name__)
                         self._finish_context_locked(reply, "failed")
                         self._emit_message(AIMessage(content=reply))
                     else:
@@ -575,7 +590,7 @@ class Agent(Module[AgentConfig]):
 
 
 
-def _message_text(message: AIMessage) -> str:
+def _message_text(message: BaseMessage) -> str:
     if isinstance(message.content, str):
         return message.content
     return "\n".join(
@@ -649,10 +664,14 @@ def _skill_to_tool(agent: Agent, skill: SkillInfo, rpc: RPCSpec) -> StructuredTo
     def invoke(cancel_event: Event, args: tuple[Any, ...], kwargs: dict[str, Any]) -> str | list[dict[str, Any]]:
         result = None
         context_turn = agent._context_turn
+        started = time.monotonic()
 
         try:
             if cancel_event.is_set():
                 return "Error: turn cancelled."
+            if context_turn is not None:
+                trace("tool_start", context_turn.owner, context_turn.generation,
+                      name=skill.func_name, args=args, kwargs=kwargs)
             if context_skill:
                 if context_turn is None:
                     return "Error: no active context turn."
@@ -660,7 +679,15 @@ def _skill_to_tool(agent: Agent, skill: SkillInfo, rpc: RPCSpec) -> StructuredTo
             else:
                 result = rpc_call(*args, **kwargs)
         except Exception as e:
+            if context_turn is not None:
+                trace("tool_error", context_turn.owner, context_turn.generation,
+                      name=skill.func_name, error_type=type(e).__name__)
             return f"Exception: Error: {e}"
+        finally:
+            if context_turn is not None:
+                trace("tool_end", context_turn.owner, context_turn.generation,
+                      name=skill.func_name, cancelled=cancel_event.is_set(),
+                      elapsed_ms=round((time.monotonic() - started) * 1000))
 
         if cancel_event.is_set():
             return "Error: turn cancelled."

@@ -32,6 +32,7 @@ from reactivex.disposable import Disposable
 
 from dimos.agents.agent import AgentSpec
 from dimos.agents.annotation import skill
+from dimos.agents.nx_trace import trace
 from dimos.agents.skills.navigation import NavigationSkillContainer
 from dimos.agents.skills.nx_context_commands import (
     borrowed_patrol,
@@ -373,6 +374,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 task.context_owner = self._context_owner
                 task.context_scene = self._context_scene
                 task.context_action = self._context_action
+                trace("task_start", task.context_owner, task.input_generation,
+                      task_id=task.task_id, goal=query, action=task.context_action)
                 self._rememberable_task = None
             self._task = task
             self._candidates = {}
@@ -385,6 +388,9 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             return
         if task.context_scene:
             # Sidecar and legacy navigation ledgers each get one terminal attempt.
+            trace("task_end", task.context_owner, task.input_generation, task_id=task.task_id,
+                  phase=task.phase, goal=task.query, result=task.last_result,
+                  verification=task.verification, elapsed_ms=round((time.monotonic() - task.started) * 1000))
             task.ledger_written = True
             self._record_context_event(task)
         root = os.getenv("DIMOS_NX_NAVIGATION_LOG_DIR")
@@ -482,9 +488,14 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         if len(self._context_recent) > 32:
             self._context_recent.popitem(last=False)
         try:
-            if not self._spatial_memory.record_task_event(task.context_owner, event):
+            written = self._spatial_memory.record_task_event(task.context_owner, event)
+            trace("memory_write", task.context_owner, task.input_generation, task_id=task.task_id,
+                  confirmed=bool(written), saved=saved, observed=observed, location=event.get("location"))
+            if not written:
                 logging.getLogger(__name__).warning("Scene task evidence was not confirmed persisted")
         except Exception:
+            trace("memory_write", task.context_owner, task.input_generation, task_id=task.task_id,
+                  confirmed=False, error=True)
             logging.getLogger(__name__).warning("Could not persist scene task evidence")
 
     def _context_events(self) -> list[dict[str, Any]]:
@@ -493,7 +504,10 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         cached = self._context_recent.get((self._context_scene, self._context_owner), [])
         try:
             stored = self._spatial_memory.recent_task_events(self._context_owner)
+            trace("memory_read", self._context_owner, self._human_input_count,
+                  stored=len(stored), cached=len(cached))
         except Exception:
+            trace("memory_read", self._context_owner, self._human_input_count, error=True)
             stored = []
         events = {event["task_id"]: event for event in [*stored, *cached]}
         return sorted(events.values(), key=lambda event: event["recorded_at"], reverse=True)[:12]
@@ -1260,6 +1274,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 reason = result.get("reason", "visual localization failed")
                 task.attempts.append({"source": "visual", "status": "rejected", "reason": reason,
                                       "observation_id": observation_id, "image_point": sample})
+                trace("visual_rejected", task.context_owner, task.input_generation,
+                      task_id=task.task_id, attempt=task.attempts[-1])
                 if reason == "map_stale":
                     return self._close_without_motion(task, "Error: map_stale; no motion sent.")
                 if reason == "no_target_surface":
@@ -2071,6 +2087,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 if not task.active:
                     self._record_terminal(task)
                 message = self._result_text(task, step, result, pose, full_reached)
+                trace("segment_end", task.context_owner, task.input_generation,
+                      task_id=task.task_id, result=task.last_result)
                 message += (
                     f" observation_id={observation_id}, segment_id={task.segment_id}, "
                     f"start_pose={task.segment_start}, displacement={progress}, travelled_distance={travelled}, "
@@ -2790,6 +2808,10 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
     ) -> str:
         with self._task_lock:
             task = self._task
+            if getattr(self, "_context_memory_enabled", False) and (stop_planner or (task and task.active)):
+                trace("stop_request", self._context_owner, self._human_input_count,
+                      task_id=task.task_id if task and task.active else None, reason=reason,
+                      via_agent_tool=_tool_generation.get() is not None, stop_planner=stop_planner)
             if (stop_planner or getattr(self, "_context_stop_required", False)
                     or (task is not None and task.active and task.segment_active)):
                 try:
@@ -2820,7 +2842,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         with self._task_lock:
             if _tool_generation.get() is not None and not self._context_turn_current():
                 return "Error: navigation turn was cancelled or superseded."
-            return self._stop_navigation(stop_planner=True)
+        return self._stop_navigation(stop_planner=True)
 
     @skill
     def get_navigation_state(self) -> str:
