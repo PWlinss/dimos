@@ -1,0 +1,158 @@
+# Copyright 2026 Dimensional Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Read a single NX Agent JSONL run without starting DimOS or contacting the robot."""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter, defaultdict
+import json
+import math
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+
+# ruff: noqa: RUF001
+
+Row = dict[str, Any]
+
+
+def _label(value: Any) -> str:
+    if not isinstance(value, str):
+        return "-"
+    return "".join(char for char in value[:160] if char.isprintable()).strip() or "-"
+
+
+def _flag(value: Any) -> str:
+    return "是" if value is True else "否" if value is False else "未知"
+
+
+def _describe(rows: list[Row]) -> list[str]:
+    rows.sort(key=lambda row: row["ts"])
+    info = rows[0]
+    tools = [_label(row.get("name")) for row in rows if row["event"] == "tool_start"]
+    end = next((row for row in reversed(rows) if row["event"] == "turn_end"), {})
+    lines = [
+        f"会话 {info['session']}  轮次 {info['turn']}  对话 {_label(end.get('status'))}",
+        "  工具 " + (" → ".join(tools) or "无调用记录"),
+    ]
+    hints: Counter[str] = Counter()
+    tasks: dict[str, list[Row]] = defaultdict(list)
+    for row in rows:
+        event = row["event"]
+        if event == "visual_rejected" and isinstance(row.get("attempt"), dict):
+            hints[_label(row["attempt"].get("reason"))] += 1
+        if event in {"tool_error", "feedback_error", "agent_error", "search_cleanup_error"}:
+            hints[f"{event}({_label(row.get('error_type'))})"] += 1
+        if event in {"search_correction", "stop_request"}:
+            hints[event] += 1
+        if isinstance(row.get("task_id"), str):
+            tasks[row["task_id"]].append(row)
+    if not tasks:
+        lines.append("  无导航任务记录")
+    for task_id, records in tasks.items():
+        last = next((r for r in reversed(records) if r["event"] == "task_end"), {})
+        result = last.get("result") if isinstance(last.get("result"), dict) else {}
+        goal = next((_label(r["goal"]) for r in records if r.get("goal")), "-")
+        segments = [r for r in records if r["event"] == "segment_end"]
+        partials = sum(
+            isinstance(r.get("result"), dict) and r["result"].get("status") == "partial"
+            for r in segments
+        )
+        phase = _label(last.get("phase")) if last else "未见结束记录"
+        lines.append(f"  任务 {_label(task_id)}  目标 {goal}  {phase}")
+        lines.append(f"  分段回执 {len(segments)}  其中 partial {partials}")
+        lines.append(
+            f"  目标确认 {_flag(last.get('observed'))}  到达 {_flag(last.get('arrived'))}"
+            f"  观察点保存 {_flag(last.get('saved', result.get('saved')))}"
+        )
+        if last.get("save_requested") and last.get("saved") is not True:
+            lines.append("  已请求保存，未获成功回执")
+        if result.get("stop_confirmed") is False:
+            lines.append("  未获停止确认，请现场核对")
+        if last.get("phase") in ("failed", "cancelled"):
+            lines.append(
+                "  结束原因 " + _label(result.get("terminal_reason") or result.get("reason"))
+            )
+        if any(r["event"] == "memory_write" and r.get("confirmed") is False for r in records):
+            lines.append("  场景任务记录未确认写入")
+    if hints:
+        lines.append("  诊断 " + "，".join(f"{key} × {count}" for key, count in hints.items()))
+    return lines
+
+
+def report(
+    source: Iterable[bytes], *, last: int = 10, session: str | None = None, turn: int | None = None
+) -> str:
+    """Separate task evidence from conversation completion, even on legacy or partial logs."""
+    groups: dict[tuple[str, int], list[Row]] = defaultdict(list)
+    rejected: Counter[str] = Counter()
+    invalid = 0
+    for line in source:
+        try:
+            row = json.loads(line)
+        except (ValueError, RecursionError):
+            invalid += 1
+            continue
+        if not isinstance(row, dict) or not isinstance(row.get("event"), str):
+            invalid += 1
+            continue
+        owner = _label(row.get("session"))
+        if session is not None and owner != session:
+            continue
+        number = row.get("turn")
+        if row["event"] == "web_rejected" and turn is None:
+            rejected[_label(row.get("reason"))] += 1
+        if type(number) is not int or (turn is not None and number != turn):
+            continue
+        ts = row.get("ts")
+        if type(ts) not in (float, int) or not 0 <= ts < 1e12 or not math.isfinite(ts):
+            invalid += 1
+            continue
+        row["session"] = owner
+        groups[owner, number].append(row)
+    ordered = sorted(groups.values(), key=lambda group: max(row["ts"] for row in group))
+    lines = [line for group in ordered[-last:] for line in _describe(group)]
+    if not lines:
+        lines.append("未找到匹配的对话轮次")
+    if rejected:
+        lines.append(
+            "该文件网页拒绝记录合计 " + "，".join(f"{k} × {v}" for k, v in rejected.items())
+        )
+    if invalid:
+        lines.append(f"跳过 {invalid} 行不完整或无效记录")
+    return "\n".join(lines)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("log", type=Path, help="Path printed by the NX launcher")
+    parser.add_argument("--last", type=int, default=10)
+    parser.add_argument("--session", help="Exact session hash from the trace")
+    parser.add_argument("--turn", type=int)
+    args = parser.parse_args()
+    if args.last < 1:
+        parser.error("--last must be positive")
+    try:
+        with args.log.open("rb") as stream:
+            print(report(stream, last=args.last, session=args.session, turn=args.turn))
+    except OSError as exc:
+        parser.error(str(exc))
+
+
+if __name__ == "__main__":
+    main()

@@ -18,6 +18,7 @@ from pathlib import Path
 import pytest
 
 from dimos.agents import nx_trace
+from dimos.agents.nx_trace_report import report
 
 
 def test_private_trace(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -62,3 +63,55 @@ def test_trace_recovers_after_write_failure(
     nx_trace.trace("recovered")
     nx_trace._QUEUE.join()
     assert "recovered" in (tmp_path / "123.jsonl").read_text(encoding="utf-8")
+
+
+def test_report_separates_dialogue_and_task_evidence() -> None:
+    rows = [
+        {"ts": 8, "event": "turn_end", "status": "answered"},
+        {"ts": 1, "event": "queued", "text": "PRIVATE REQUEST"},
+        {"ts": 3, "event": "tool_start", "name": "finish_navigation_task"},
+        {"ts": 2, "event": "tool_start", "name": "start_navigation_task"},
+        {"ts": 4, "event": "segment_end", "task_id": "t", "result": {"status": "partial"}},
+        {
+            "ts": 5,
+            "event": "visual_rejected",
+            "task_id": "t",
+            "attempt": {"reason": "no_target_surface"},
+        },
+        {"ts": 6, "event": "memory_write", "task_id": "t", "confirmed": True},
+        {
+            "ts": 7,
+            "event": "task_end",
+            "task_id": "t",
+            "goal": "扫把",
+            "phase": "failed",
+            "arrived": True,
+            "observed": True,
+            "save_requested": True,
+            "saved": False,
+            "result": {"terminal_reason": "同名地点"},
+        },
+    ]
+    summary = report([json.dumps(dict(row, session="ab", turn=9)).encode() for row in rows])
+    assert "PRIVATE REQUEST" not in summary
+    assert "start_navigation_task → finish_navigation_task" in summary
+    assert "对话 answered" in summary and "目标 扫把  failed" in summary
+    assert "到达 是" in summary and "观察点保存 否" in summary and "同名地点" in summary
+    assert "partial 1" in summary and "no_target_surface \u00d7 1" in summary
+
+
+def test_report_handles_legacy_missing_and_interleaved_evidence() -> None:
+    lines = [
+        b'{"ts":1,"session":"a","turn":2,"task_id":"old","event":"task_end","phase":"completed"}',
+        b'{"ts":3,"session":"b","turn":2,"task_id":"new","event":"task_start"}',
+        b'{"ts":2,"session":"a","turn":1,"event":"search_correction"}',
+        b'{"ts":4,"session":"b","event":"web_rejected","reason":"agent_busy"}',
+        b'{"ts":',
+    ]
+    summary = report(lines, session="a", turn=2)
+    assert "任务 old" in summary and "观察点保存 未知" in summary
+    assert "new" not in summary and "search_correction" not in summary
+    assert "跳过 1 行" in summary
+    latest = report(lines, last=1)
+    assert "未见结束记录" in latest and "agent_busy" in latest and "old" not in latest
+    assert "未找到匹配" in report(lines, session="unknown")
