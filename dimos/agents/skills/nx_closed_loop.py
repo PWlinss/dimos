@@ -90,7 +90,10 @@ class VisualGoalSpec(Spec, Protocol):
 
 
 class NavigationSpec(Spec, Protocol):
-    def set_goal(self, goal: PoseStamped, known_free_only: bool = False, forbidden_boundary: Any = None) -> bool: ...
+    def set_goal(
+        self, goal: PoseStamped, known_free_only: bool = False,
+        forbidden_boundary: Any = None, footprint_radius_m: float | None = None,
+    ) -> bool: ...
     def set_direct_goal(self, goal: PoseStamped) -> bool: ...
     def get_direct_goal_result(self) -> str: ...
     def get_state(self) -> NavigationState: ...
@@ -179,6 +182,7 @@ class _Task:
     perimeter_route: list[tuple[float, float]] = field(default_factory=list)
     perimeter_index: int = 0
     perimeter_forbidden: list[tuple[float, float]] = field(default_factory=list)
+    perimeter_radius_m: float | None = None
     relative_request: bool = False
     relative_steps: list[tuple[float, float]] = field(default_factory=list)
     relative_index: int = 0
@@ -1142,6 +1146,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             task.perimeter_route = points
             task.goal_type = "place"
             task.perimeter_forbidden = list(forbidden.exterior.coords)
+            task.perimeter_radius_m = radius
             result = self._next_perimeter_segment(task)
             if not (isinstance(result, dict) and result.get("__dimos_yield_segment__")) and task.active:
                 self._pit_finish(task, "failed", str(result))
@@ -2035,10 +2040,17 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             if task.context_scene:
                 self._context_stop_required = True
             try:
-                accepted = (self._navigation_spec.set_direct_goal(goal) if candidate.source == "relative"
-                            else self._navigation_spec.set_goal(goal, known_free_only=True, forbidden_boundary=task.perimeter_forbidden) if task.perimeter_route
-                            else self._navigation_spec.set_goal(goal, known_free_only=True) if task.pit_patrol
-                            else self._navigation_spec.set_goal(goal))
+                if candidate.source == "relative":
+                    accepted = self._navigation_spec.set_direct_goal(goal)
+                elif task.perimeter_route:
+                    accepted = self._navigation_spec.set_goal(
+                        goal, known_free_only=True, forbidden_boundary=task.perimeter_forbidden,
+                        footprint_radius_m=task.perimeter_radius_m,
+                    )
+                elif task.pit_patrol:
+                    accepted = self._navigation_spec.set_goal(goal, known_free_only=True)
+                else:
+                    accepted = self._navigation_spec.set_goal(goal)
                 if accepted is not True and accepted is not False:
                     raise RuntimeError("missing planner acknowledgement")
             except Exception as exc:

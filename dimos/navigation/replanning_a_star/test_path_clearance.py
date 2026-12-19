@@ -86,6 +86,54 @@ def _open_grid() -> OccupancyGrid:
     return OccupancyGrid(grid=np.zeros((100, 100), dtype=np.int8), resolution=0.05, frame_id="world")
 
 
+def test_survey_radius_covers_adjacent_cells_on_approach_tracking_and_arrival(monkeypatch):
+    planner = GlobalPlanner(global_config)
+    grid = _open_grid()
+    path = Path(frame_id="world", poses=[_point(2, 2), _point(3, 2)])
+    planner.handle_global_costmap(grid)
+    planner.handle_odom(_point(2, 2))
+    calls = []
+    monkeypatch.setattr(planner, "_find_wide_path", lambda *_: path)
+    monkeypatch.setattr(planning, "smooth_resample_path", lambda *_: path)
+    monkeypatch.setattr(planner._local_planner, "start_planning", lambda *a, **kw: calls.append(kw))
+    # The side cell is outside the default footprint but inside the operator's measurement.
+    grid.grid[56, 50] = CostValues.UNKNOWN
+    assert known_free_path(grid, path, global_config.robot_rotation_diameter / 2)
+    assert not planner.handle_goal_request(_point(3, 2), True, footprint_radius_m=0.9)
+    assert not calls
+    grid.grid[56, 50] = CostValues.FREE
+    assert planner.handle_goal_request(_point(3, 2), True, footprint_radius_m=0.9)
+    assert calls[0]["footprint_radius_m"] == 0.9
+    clearance = PathClearance(global_config, path, footprint_radius_m=0.9, known_free_only=True)
+    clearance.update_costmap(grid)
+    assert clearance.tracking_clear(_point(2, 2), (3, 2))
+    grid.grid[56, 60] = CostValues.UNKNOWN
+    assert clearance.is_obstacle_ahead()
+    assert not clearance.tracking_clear(_point(2, 2), (3, 2))
+    planner.handle_odom(_point(3, 2))
+    planner.cancel_goal(arrived=True)
+    assert not planner.is_goal_reached()
+    assert planner.handle_goal_request(_point(3, 2), True, footprint_radius_m=0.01)
+    assert calls[-1]["footprint_radius_m"] == global_config.robot_rotation_diameter / 2
+
+
+@pytest.mark.parametrize("radius", [True, -1.0, float("inf"), float("nan"), "1"])
+def test_invalid_footprint_cannot_override_planner_default(radius):
+    planner = GlobalPlanner(global_config)
+    with pytest.raises(ValueError):
+        planner.handle_goal_request(_point(3, 2), True, footprint_radius_m=radius)
+    assert planner._current_goal is None
+
+
+def test_footprint_larger_than_map_rejects_route_without_allocating_huge_kernel():
+    grid = _open_grid()
+    assert planning.known_free_blocked(grid, 1e300).all()
+    assert not known_free_path(grid, Path(frame_id="world", poses=[_point(2, 2)]), 1e300)
+    planner = GlobalPlanner(global_config)
+    with pytest.raises(ValueError):
+        planner.handle_goal_request(_point(2, 2), footprint_radius_m=0.9)
+
+
 def test_known_free_path_includes_connection_to_first_waypoint(monkeypatch: Any) -> None:
     planner = GlobalPlanner(global_config)
     grid = _open_grid()

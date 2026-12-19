@@ -32,8 +32,21 @@ from dimos.utils.logging_config import setup_logger
 logger = setup_logger()
 
 
+def effective_footprint_radius(config: GlobalConfig, measured: float | None) -> float:
+    minimum = config.robot_rotation_diameter / 2
+    if measured is None:
+        return minimum
+    if type(measured) not in (int, float) or not math.isfinite(measured) or measured <= 0:
+        raise ValueError("invalid surveyed footprint radius")
+    return max(minimum, measured)
+
+
 def known_free_blocked(costmap: OccupancyGrid, radius: float) -> NDArray[np.uint8]:
     """Inflate all non-free cells and the unknown space outside the map."""
+    if (not math.isfinite(costmap.resolution) or costmap.resolution <= 0
+            or not math.isfinite(radius) or radius < 0
+            or radius / costmap.resolution >= min(costmap.width, costmap.height) / 2):
+        return np.ones(costmap.grid.shape, dtype=np.uint8)
     cells = math.ceil(radius / costmap.resolution) + 2
     kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (2 * cells + 1, 2 * cells + 1))
     return cv2.dilate(
@@ -47,6 +60,8 @@ def known_free_path(costmap: OccupancyGrid, path: Path, radius: float) -> bool:
     if (not path.poses or not path.frame_id or path.frame_id != costmap.frame_id
             or not math.isfinite(radius) or radius < 0
             or not math.isfinite(costmap.resolution) or costmap.resolution <= 0):
+        return False
+    if radius / costmap.resolution >= min(costmap.width, costmap.height) / 2:
         return False
     r = math.ceil(radius / costmap.resolution) + 1
     points = []
@@ -88,11 +103,12 @@ class PathClearance:
 
     def __init__(
         self, global_config: GlobalConfig, path: Path, known_free_only: bool = False,
-        forbidden: Polygon | None = None,
+        forbidden: Polygon | None = None, *, footprint_radius_m: float | None = None,
     ) -> None:
         self._global_config = global_config
         self._known_free_only = known_free_only
         self._forbidden = forbidden
+        self._footprint_radius_m = effective_footprint_radius(global_config, footprint_radius_m)
         self._path = path
         self._pose_index = 0
         self._lock = RLock()
@@ -122,7 +138,7 @@ class PathClearance:
             poses.append(PoseStamped(position=(*end, odom.position.z), frame_id=odom.frame_id))
         return known_free_path(
             costmap, Path(frame_id=odom.frame_id, poses=poses),
-            self._global_config.robot_rotation_diameter / 2,
+            self._footprint_radius_m,
         )
 
     def update_pose_index(self, index: int) -> None:
@@ -167,7 +183,7 @@ class PathClearance:
 
         if self._known_free_only:
             remaining = Path(frame_id=self._path.frame_id, poses=self._path.poses[self._pose_index:])
-            return not known_free_path(costmap, remaining, self._global_config.robot_rotation_diameter / 2)
+            return not known_free_path(costmap, remaining, self._footprint_radius_m)
 
         try:
             mask = self.mask

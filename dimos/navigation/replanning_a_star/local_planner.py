@@ -111,6 +111,7 @@ class LocalPlanner(Resource):
 
     def start_planning(
         self, path: Path, known_free_only: bool = False, *, forbidden: Polygon | None = None,
+        footprint_radius_m: float | None = None,
     ) -> None:
         self.stop_planning()
 
@@ -120,6 +121,7 @@ class LocalPlanner(Resource):
             self._path = path
             self._path_clearance = PathClearance(
                 self._global_config, self._path, known_free_only, forbidden,
+                footprint_radius_m=footprint_radius_m,
             )
             self._path_distancer = PathDistancer(self._path)
             self._pose_index = 0

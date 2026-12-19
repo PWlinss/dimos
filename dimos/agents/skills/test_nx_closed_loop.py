@@ -2152,8 +2152,11 @@ def perimeter_worker_threads(monkeypatch):
             thread.join(timeout=5)
 
 
-def test_surveyed_perimeter_worker_completes_lap(monkeypatch, tmp_path, perimeter_worker_threads):
+@pytest.mark.parametrize("measured", [0.1, 0.6])
+def test_surveyed_perimeter_worker_completes_lap(monkeypatch, tmp_path, perimeter_worker_threads, measured):
     from types import SimpleNamespace
+    from dimos.core.global_config import global_config
+
     skill = _skill()
     skill._tf = SimpleNamespace(get=lambda *args, **kwargs: None)
     skill._expire_task = lambda task: None
@@ -2162,14 +2165,20 @@ def test_surveyed_perimeter_worker_completes_lap(monkeypatch, tmp_path, perimete
     skill._segment_timeout_sec = 2
     path = tmp_path / "survey.json"
     path.write_text(json.dumps({"frame_id": "odom", "scene_map": "survey-scene", "boundary": [[2, 2], [4, 2], [4, 4], [2, 4]],
-                                "clearance_m": 0.5, "robot_radius_m": 0.3, "margin_m": 0.5}))
+                                "clearance_m": 0.5, "robot_radius_m": measured, "margin_m": 0.5}))
     monkeypatch.setenv("DIMOS_NX_PIT_BOUNDARY_FILE", str(path))
     monkeypatch.setenv("DIMOS_NX_SCENE_MAP", "survey-scene")
     monkeypatch.setenv("DIMOS_NX_PIT_PERIMETER", "1")
     skill._last_human_input = "基坑周边绕行一圈"
     nav = skill._navigation_spec
     original = nav.set_goal
-    nav.set_goal = lambda goal, known_free_only=False, forbidden_boundary=None: original(goal, known_free_only)
+    radii = []
+
+    def dispatch(goal, known_free_only=False, forbidden_boundary=None, footprint_radius_m=None):
+        radii.append(footprint_radius_m)
+        return original(goal, known_free_only)
+
+    nav.set_goal = dispatch
     skill._wait_for_post_result_image = lambda *args: FakeImage()
     result = skill.start_pit_perimeter()
     assert result["__dimos_yield_segment__"]
@@ -2179,6 +2188,7 @@ def test_surveyed_perimeter_worker_completes_lap(monkeypatch, tmp_path, perimete
     assert skill._task.phase == "completed"
     assert len(nav.goals) == len(skill._task.perimeter_route)
     assert all(nav.known_free_flags)
+    assert radii == [max(measured, global_config.robot_rotation_diameter / 2)] * len(nav.goals)
 
 
 def test_surveyed_perimeter_second_goal_rejection_notifies_once(monkeypatch, tmp_path, perimeter_worker_threads):
@@ -2199,7 +2209,7 @@ def test_surveyed_perimeter_second_goal_rejection_notifies_once(monkeypatch, tmp
     skill._last_human_input = "基坑周边绕行一圈"
     nav = skill._navigation_spec
     original = nav.set_goal
-    def dispatch(goal, known_free_only=False, forbidden_boundary=None):
+    def dispatch(goal, known_free_only=False, forbidden_boundary=None, footprint_radius_m=None):
         return False if nav.goals else original(goal, known_free_only)
     nav.set_goal = dispatch
     skill._wait_for_post_result_image = lambda *args: FakeImage()

@@ -37,7 +37,11 @@ from dimos.navigation.replanning_a_star.goal_validator import find_safe_goal
 from dimos.navigation.replanning_a_star.local_planner import LocalPlanner, StopMessage
 from dimos.navigation.replanning_a_star.min_cost_astar import min_cost_astar
 from dimos.navigation.replanning_a_star.navigation_map import NavigationMap
-from dimos.navigation.replanning_a_star.path_clearance import known_free_blocked, known_free_path
+from dimos.navigation.replanning_a_star.path_clearance import (
+    effective_footprint_radius,
+    known_free_blocked,
+    known_free_path,
+)
 from dimos.navigation.replanning_a_star.position_tracker import PositionTracker
 from dimos.navigation.replanning_a_star.replan_limiter import ReplanLimiter
 from dimos.utils.logging_config import setup_logger
@@ -99,6 +103,7 @@ class GlobalPlanner(Resource):
         self._global_config = global_config
         self._navigation_map = NavigationMap(self._global_config)
         self._forbidden_polygon: Polygon | None = None
+        self._footprint_radius_m = global_config.robot_rotation_diameter / 2
         self._local_planner = LocalPlanner(
             self._global_config, self._navigation_map, self._goal_tolerance
         )
@@ -153,11 +158,20 @@ class GlobalPlanner(Resource):
             self._navigation_map.update(msg)
             self._map_received = time.monotonic()
 
-    def handle_goal_request(self, goal: PoseStamped, known_free_only: bool = False, forbidden_boundary=None) -> bool:
+    def handle_goal_request(
+        self, goal: PoseStamped, known_free_only: bool = False,
+        forbidden_boundary=None, footprint_radius_m: float | None = None,
+    ) -> bool:
         with self._command_lock:
-            return self._handle_goal_request(goal, known_free_only, forbidden_boundary)
+            return self._handle_goal_request(goal, known_free_only, forbidden_boundary, footprint_radius_m)
 
-    def _handle_goal_request(self, goal: PoseStamped, known_free_only: bool = False, forbidden_boundary=None) -> bool:
+    def _handle_goal_request(
+        self, goal: PoseStamped, known_free_only: bool = False,
+        forbidden_boundary=None, footprint_radius_m: float | None = None,
+    ) -> bool:
+        if footprint_radius_m is not None and not known_free_only:
+            raise ValueError("surveyed footprint requires a known-free route")
+        radius = effective_footprint_radius(self._global_config, footprint_radius_m)
         forbidden = None
         if forbidden_boundary is not None:
             forbidden = Polygon(forbidden_boundary)
@@ -171,6 +185,7 @@ class GlobalPlanner(Resource):
             self._current_goal = goal
             self._known_free_only = known_free_only
             self._forbidden_polygon = forbidden
+            self._footprint_radius_m = radius
             self._direct = False
             self._direct_token = None
             self._direct_result = None
@@ -328,7 +343,7 @@ class GlobalPlanner(Resource):
                 math.dist(*points) <= self._goal_tolerance
                 and known_free_path(
                     grid, Path(frame_id=odom.frame_id, poses=[odom, goal]),
-                    self._global_config.robot_rotation_diameter / 2,
+                    self._footprint_radius_m,
                 )
                 and (self._forbidden_polygon is None or safe_path(self._forbidden_polygon, points))
             )
@@ -639,8 +654,7 @@ class GlobalPlanner(Resource):
                 frame_id=resampled_path.frame_id, poses=[current_odom, *resampled_path.poses]
             )
             if not known_free_path(
-                self._navigation_map.binary_costmap, approach,
-                self._global_config.robot_rotation_diameter / 2,
+                self._navigation_map.binary_costmap, approach, self._footprint_radius_m,
             ):
                 logger.warning("Approach or smoothed path leaves known free space.")
                 return False
@@ -658,6 +672,7 @@ class GlobalPlanner(Resource):
         if self._known_free_only:
             self._local_planner.start_planning(
                 resampled_path, known_free_only=True, forbidden=self._forbidden_polygon,
+                footprint_radius_m=self._footprint_radius_m,
             )
         else:
             self._local_planner.start_planning(resampled_path)
@@ -671,7 +686,7 @@ class GlobalPlanner(Resource):
             costmap = self._navigation_map.make_gradient_costmap(size)
             if self._known_free_only:
                 binary = self._navigation_map.binary_costmap
-                blocked = known_free_blocked(binary, self._global_config.robot_rotation_diameter / 2)
+                blocked = known_free_blocked(binary, self._footprint_radius_m)
                 costmap.grid[blocked != 0] = CostValues.OCCUPIED
                 if self._forbidden_polygon is not None:
                     coords = []
