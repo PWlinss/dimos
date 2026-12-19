@@ -1761,6 +1761,32 @@ def test_relative_direct_idle_stops_sequence() -> None:
         thread.join(timeout=1)
 
 
+@pytest.mark.parametrize("places,home", [
+    (["甲", "丙"], "家门"), (["甲", "乙", "丙"], ""), (["甲", "乙", "丙"], "家"),
+])
+def test_ordered_patrol_rejects_incomplete_route_before_motion(places, home):
+    skill = _skill()
+    skill._last_human_input = "依次巡检甲、乙和丙，最后返回家门"
+    assert "complete ordered" in skill.start_patrol(places, return_home=home)
+    assert skill._task is None and not skill._navigation_spec.goals
+
+
+@pytest.mark.parametrize("x", [1.0, float("nan")])
+def test_patrol_does_not_advance_after_pose_change_during_verification(monkeypatch, x):
+    from dimos.agents.skills import site_inspection
+    skill, task = _inspection_task()
+    task.patrol = [("机房", task.candidate_id), ("乙", "next")]
+
+    def verify(*args):
+        skill._latest_odom.position.x = x
+        return "正常"
+
+    monkeypatch.setattr(site_inspection, "inspect_site", verify)
+    result = skill.inspect_arrival()
+    assert "odometry" in result["message"] and task.phase == "failed"
+    assert not task.patrol_reports and not skill._navigation_spec.goals
+
+
 def test_patrol_validates_route_and_advances_in_order(monkeypatch):
     from dimos.agents.skills import site_inspection
     locations = [{"name": name, "position": {"x": 0, "y": 0}, "coordinate_frame": "odom"}
@@ -1897,6 +1923,29 @@ def test_pit_budget_and_disabled_isolation() -> None:
     task.pit_patrol = True
     assert skill._step_budget(task) == 60
     assert "frontier viewpoints only" in skill.navigate_to_visual_point("x", [0.5, 0.5])
+
+
+@pytest.mark.parametrize("update,limit,reason", [
+    ({"robot_radius_m": True}, 60, "JSON numbers"),
+    ({"clearance_m": "0.5"}, 60, "JSON numbers"),
+    ({}, 4, "waypoint budget"),
+])
+def test_surveyed_perimeter_rejects_bad_parameters_before_dispatch(
+    monkeypatch, tmp_path, update, limit, reason,
+):
+    skill = _skill()
+    skill._pit_patrol_max_steps = limit
+    path = tmp_path / "survey.json"
+    path.write_text(json.dumps({
+        "frame_id": "odom", "scene_map": "scene", "boundary": [[2, 2], [4, 2], [4, 4], [2, 4]],
+        "clearance_m": 0.5, "robot_radius_m": 0.3, "margin_m": 0.5, **update,
+    }))
+    monkeypatch.setenv("DIMOS_NX_PIT_BOUNDARY_FILE", str(path))
+    monkeypatch.setenv("DIMOS_NX_SCENE_MAP", "scene")
+    monkeypatch.setenv("DIMOS_NX_PIT_PERIMETER", "1")
+    skill._last_human_input = "基坑周边绕行一圈"
+    assert reason in skill.start_pit_perimeter()
+    assert skill._task is None and not skill._navigation_spec.goals
 
 
 def test_surveyed_perimeter_requires_enabled_explicit_command_and_matching_frame(monkeypatch, tmp_path):

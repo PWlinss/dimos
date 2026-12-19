@@ -230,6 +230,33 @@ def _is_ordered_patrol_request(text: str) -> bool:
     return bool(re.search(r"(?:依次|按顺序)(?:去|前往)?\s*(?:巡检|巡视|检查)", text))
 
 
+def _matches_station_list(text: str, names: list[str], home: str) -> bool:
+    """Check compact ordered station lists in full, not just a subsequence."""
+    request = re.match(
+        r"^(?:请|麻烦)?\s*(?:依次|按顺序)(?:去|前往)?\s*(?:巡检|巡视|检查)\s*"
+        r"([^，,。；;！!\n]+)", text.strip(),
+    )
+    if not request:
+        return True
+    # For free-form inspections interleaving questions, use the normal order checks.
+    stations = request.group(1).strip()
+    if not re.search(r"[、和及与]|然后|接着", stations):
+        return True
+    if re.search(r"看看|检查|确认|是否|判断|查看", stations):
+        return True
+    pattern = r"\s*(?:、|和|及|与|然后|接着)\s*".join(
+        r"(?:「" + re.escape(name.casefold()) + r"」|" + re.escape(name.casefold()) + r")"
+        for name in names
+    )
+    if not re.fullmatch(pattern, stations):
+        return False
+    tail = text.strip()[request.end():]
+    destination = re.search(
+        r"[，,；;。]\s*(?:最后|然后|再)?\s*(?:返回|回到|回)\s*([^，,；;。！!\n]+)", tail
+    )
+    return not destination or destination.group(1).strip() == home.casefold()
+
+
 def _is_relative_request(text: str) -> bool:
     return bool(re.match(r"^\s*(?:(?:请|麻烦|不要|别|do not|don't)\s*)?(?:原地\s*)?(?:前进|向前|左转|右转|forward\b|turn\s+(?:left|right)\b)", text, re.I))
 
@@ -1030,12 +1057,17 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 raise ValueError("boundary scene does not match the active saved scene")
             if data["frame_id"] != self._goal_frame_id:
                 raise ValueError("boundary frame does not match navigation frame")
-            clearance, radius, margin = (float(data[k]) for k in ("clearance_m", "robot_radius_m", "margin_m"))
+            distances = [data[k] for k in ("clearance_m", "robot_radius_m", "margin_m")]
+            if any(type(v) not in (int, float) for v in distances):
+                raise ValueError("survey distances must be JSON numbers")
+            clearance, radius, margin = map(float, distances)
             if not all(math.isfinite(v) and v > 0 for v in (clearance, radius, margin)) or margin < 0.5:
                 raise ValueError("clearance and robot radius must be positive; margin must be at least 0.5 m")
             from dimos.core.global_config import global_config
             radius = max(radius, global_config.robot_rotation_diameter / 2)
             forbidden, lap = perimeter(data["boundary"], clearance + radius, margin)
+            if len(lap) > self._pit_patrol_max_steps:
+                raise ValueError("one lap exceeds the waypoint budget before any partial segments")
             odom = self._latest_odom
             if odom is None or odom.frame_id != self._goal_frame_id:
                 raise ValueError("odometry frame mismatch")
@@ -1045,7 +1077,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             points.append(points[0])
             if not safe_path(forbidden, [(odom.position.x, odom.position.y), points[0]]):
                 raise ValueError("approach to perimeter crosses forbidden region")
-        except (KeyError, TypeError, ValueError, OSError, ImportError) as exc:
+        except (KeyError, TypeError, ValueError, OverflowError, OSError, ImportError) as exc:
             return f"Error: surveyed perimeter unavailable: {exc}"
         with self._task_lock:
             if self._turn_fenced or generation != self._human_input_count:
@@ -1262,6 +1294,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                     if position < 0:
                         return "Error: inspection questions must follow the order in the user request."
                     question_offset = position + len(question)
+        if reference is None and not _matches_station_list(text, names, home):
+            return "Error: retry start_patrol with the complete ordered station list and requested return."
         if len(names) + bool(home) > self._max_steps:
             return "Error: route exceeds the task segment budget."
         route = names + ([home] if home else [])
@@ -2582,6 +2616,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         candidate = self._candidates.get(task.candidate_id or "")
         current = self._latest_odom
         if (self._odom_error() or current is None or candidate is None
+                or current.frame_id != self._goal_frame_id
+                or not all(math.isfinite(v) for v in (current.position.x, current.position.y))
                 or math.hypot(current.position.x - candidate.x, current.position.y - candidate.y) > 0.25):
             return "Error: fresh odometry does not confirm arrival at the saved place."
         return None
@@ -2646,6 +2682,17 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             if (self._valid_task() is not task or self._turn_fenced
                     or task.input_generation != self._human_input_count):
                 return "Error: inspection result discarded because task was cancelled or replaced."
+            # The verifier can take seconds. A moved robot or changed station must not
+            # advance the patrol cursor or dispatch the next leg.
+            if succeeded:
+                arrival_error = self._saved_place_arrival_error(task)
+                station = self._candidates.get(task.candidate_id or "")
+                if arrival_error or (
+                    task.context_scene and task.patrol
+                    and (station is None or not self._saved_candidate_is_current(task, station))
+                ):
+                    succeeded = False
+                    report = arrival_error or "巡检期间站点发生变化，请重新核对地点。"
             if succeeded and task.context_scene:
                 task.observed_at = image.ts
                 task.evidence = "site_inspection: " + report
