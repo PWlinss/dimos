@@ -242,6 +242,82 @@ def test_search_does_not_infer_motion(text: str) -> None:
     assert not skill._navigation_spec.goals and skill._task is None
 
 
+@pytest.mark.parametrize("text", [
+    "找", "重新寻找", "找，到了停下", "找一下", "找扫把，只看当前画面",
+    "找扫把，只观察不走动", "找扫把，原地观察", "找扫把，禁止导航",
+    "找扫把，先不走", "找扫把，保持不动", "找扫把，只查询历史记录",
+    "找扫把，确认一下了吗？", "找扫把，只拍照", "找扫把，暂时不动",
+])
+def test_search_without_specific_motion_intent(text: str) -> None:
+    skill = _context_skill()
+    assert not skill.begin_context_turn(text, 1, "a" * 64).get("require_search")
+    assert isinstance(skill.start_navigation_task("扫把"), str)
+    assert skill._task is None and not skill._navigation_spec.goals
+
+
+def test_search_binds_object_to_request_not_location_or_qualifier() -> None:
+    skill = _context_skill()
+    text = "自主寻找黑色扶手椅，到达后自动保存名为「走廊观察点」的地点。"
+    assert skill.begin_context_turn(text, 1, "a" * 64)["require_search"]
+    for wrong in ("走廊观察点", "椅", "观察点", "地点", "到达"):
+        assert isinstance(skill.start_navigation_task(wrong), str)
+        assert skill._task is None
+    assert isinstance(skill.start_navigation_task("黑色扶手椅", inspection=True, inspection_question="到达"), str)
+    assert skill._task is None
+    assert skill.start_navigation_task("黑色扶手椅")["__dimos_tool_image__"]
+    assert skill._task.observation_name == "走廊观察点"
+    assert not skill._navigation_spec.goals
+
+
+@pytest.mark.parametrize("request_text, goal", [
+    ("请找一下黑色扶手椅，到达后停下", "黑色扶手椅"),
+    ("再找一把扫把", "扫把"),
+    ("重新找「红色纸箱」并保存名为「纸箱观察点」的地点", "红色纸箱"),
+    ("Please search for the chair", "chair"),
+])
+def test_explicit_search_retains_supported_target_forms(request_text: str, goal: str) -> None:
+    skill = _context_skill()
+    assert skill.begin_context_turn(request_text, 1, "a" * 64)["require_search"]
+    assert skill.start_navigation_task(goal)["__dimos_tool_image__"]
+    assert skill._task.exploration_allowed
+
+
+def test_new_search_may_use_positions_but_never_old_task_claims_or_images() -> None:
+    owner = "a" * 64
+    skill = _context_skill()
+    memory = skill._spatial_memory
+    skill.begin_context_turn("找扫把", 1, owner)
+    skill.start_navigation_task("扫把")
+    skill.finish_navigation_task("旧画面有橙色扫把", True)
+    skill.begin_context_turn("重新找扫把", 2, owner)
+    assert "旧画面" not in skill.recall_task_history()
+    skill.start_navigation_task("扫把")
+    memory.query_by_text = lambda *args, **kwargs: [{
+        "id": "old", "similarity": 0.98,
+        "metadata": {"pos_x": 1, "pos_y": 0, "coordinate_frame": "odom"},
+    }]
+    memory.search_visualization = lambda _: [{"id": "old", "thumbnail": "old_snapshot"}]
+    assert "Error:" in skill.search_memory("椅子")
+    assert not skill._candidates
+    candidates = skill.search_memory("扫把")
+    assert isinstance(candidates, str) and "old_snapshot" not in candidates
+    assert "visual_memory" in candidates and "Historical" in candidates
+    assert not skill._navigation_spec.goals
+    skill.begin_context_turn("上次找扫把的结果如何？", 3, owner)
+    assert "旧画面" in skill.recall_task_history()
+
+
+def test_direct_saved_place_rechecked_before_sending_goal() -> None:
+    place = {"name": "门口", "position": {"x": 1, "y": 0}, "coordinate_frame": "odom"}
+    skill = _context_skill(locations=[place])
+    skill.begin_context_turn("前往门口", 1, "a" * 64)
+    skill.start_navigation_task("门口", "place")
+    candidate = _candidate_id(skill.search_memory("门口"))
+    place["position"]["x"] = 2
+    assert "变化" in skill.navigate_to_candidate(candidate)
+    assert not skill._task.active and not skill._navigation_spec.goals
+
+
 def test_repeat_search_clears_old_status_and_offers_depth_recovery() -> None:
     owner = "b" * 64
     skill = _context_skill()

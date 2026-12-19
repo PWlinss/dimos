@@ -41,6 +41,7 @@ from dimos.agents.skills.nx_context_commands import (
     is_search_request,
     recall_facts,
     requested_revisit_object,
+    search_subject,
 )
 from dimos.core.core import rpc
 from dimos.core.module import SkillInfo
@@ -553,6 +554,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             if command(text) == "开始移动":
                 return {"ok": False, "error": "未启动导航。请在同一条指令中写明动作和目标，例如「重新寻找扫把」。"}
             if self._context_action == "direct" and is_search_request(text):
+                self._rememberable_task = None
                 # The previous result remains in the ledger, not on the new task panel.
                 if self._task is not None and not self._task.active:
                     self._task = None
@@ -625,6 +627,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         with self._task_lock:
             if not getattr(self, "_context_memory_enabled", False) or not self._context_turn_current():
                 return "当前会话的任务记忆不可用。"
+            if self._context_action == "direct" and is_search_request(self._last_human_input):
+                return "本轮需要重新寻找，请使用本轮相机画面核验目标。历史任务结果不可用。"
             key = query.strip().casefold()
             events = self._context_events()
             matches = [
@@ -770,8 +774,11 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             return "请说明要去哪个已保存的地点。"
         if self._context_action != "direct":
             return "当前指令没有明确授权这次移动，请说明要执行的动作和目标。"
-        if not pit_patrol and is_search_request(self._last_human_input) and goal_type != "object":
-            return "Error: use start_navigation_task with the named object and goal_type=object for this search."
+        if not pit_patrol and is_search_request(self._last_human_input):
+            subject = search_subject(self._last_human_input)
+            if goal_type != "object" or not subject or goal.casefold() != subject:
+                return ("Error: use start_navigation_task with goal_type=object and the exact "
+                        f"search subject {subject!r}, excluding instructions and the save label.")
         if not pit_patrol and not _is_relative_request(self._last_human_input) and (
             goal.casefold() not in self._last_human_input.casefold()
         ):
@@ -872,7 +879,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             if context_error := self._context_goal_error(goal.strip(), goal_type, pit_patrol=pit_patrol):
                 return context_error
             if getattr(self, "_context_memory_enabled", False) and (
-                self._context_action in ("approach", "revisit", "home") and (inspection or question)
+                (self._context_action in ("approach", "revisit", "home") or is_search_request(text))
+                and (inspection or question)
             ):
                 return "请明确说明要执行的巡检及其问题。"
             if _is_saved_places_request(text):
@@ -917,9 +925,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             negative = ("不要探索", "不探索", "禁止探索", "不要搜索", "不要寻找", "不要找",
                         "别找", "不要去没去过", "不去没去过", "仅搜索记忆", "search memory only",
                         "do not explore", "do not search", "don't explore", "don't search")
-            direct_search = task.context_action == "direct" and re.match(
-                r"^(?:自主\s*)?找", command(self._last_human_input)
-            )
+            direct_search = task.context_action == "direct" and is_search_request(text)
             task.exploration_allowed = (
                 bool(direct_search) or any(word in text for word in positive)
             ) and not any(word in text for word in negative)
@@ -1491,6 +1497,11 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             return "Error: inspection requires the exact requested saved place name."
         if task.context_action == "approach":
             return "靠近所指目标需要当前画面中的目标和新鲜深度信息。"
+        fresh_search = task.context_action == "direct" and is_search_request(self._last_human_input)
+        if fresh_search and query.strip().casefold() != task.query.casefold():
+            return "Error: search_memory must use the current search target."
+        if task.context_scene and task.goal_type == "place" and query.strip() != task.query:
+            return "请使用已经确认的已保存地点名称。"
         if task.context_action in ("revisit", "home") and query.strip() != task.query:
             return "请使用已经确认的已保存地点名称。"
         # Scene-scoped persistent memory must be explicitly selected by the launcher.
@@ -1537,7 +1548,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                     if candidate:
                         candidates.append(candidate)
                         thumbnail = previews.get(row.get("id"))
-                        if thumbnail:
+                        if thumbnail and not fresh_search:
                             candidate_images.extend(
                                 [
                                     {
@@ -1557,6 +1568,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         )
         if candidate_images:
             return {"__dimos_tool_image__": True, "text": summary, "image": candidate_images}
+        if fresh_search:
+            return "Historical viewpoints only. Verify with a new live image after arrival.\n" + summary
         return summary
 
     def _exact_tag_metadata(self, name: str, row: dict[str, Any], *, prefer_session: bool = True) -> dict[str, Any]:
@@ -1775,7 +1788,9 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 return "Error: approach requires new visual localization."
             if task.segment_active:
                 return "Error: a navigation segment is already active."
-            if task.context_action in ("home", "revisit") or (task.context_scene and task.patrol):
+            if task.context_action in ("home", "revisit") or (
+                task.context_scene and (task.patrol or candidate.source == "saved_location")
+            ):
                 if not self._saved_candidate_is_current(task, candidate):
                     return self._close_without_motion(task, "已保存地点有变化，请重新指定地点。")
             if task.steps >= self._step_budget(task):
@@ -2414,9 +2429,11 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                     },
                 )
             )
-        except Exception:
-            # Keep asynchronous worker failures isolated from the navigation thread.
-            return
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Could not deliver navigation feedback (%s)", type(exc).__name__)
+            if self._task and self._task.context_scene:
+                trace("feedback_error", self._task.context_owner, self._task.input_generation,
+                      task_id=self._task.task_id, error_type=type(exc).__name__)
 
     def _terminal_payload(self, message: str, status: str) -> dict[str, Any]:
         payload = {"dimos_terminal": True, "message": message}

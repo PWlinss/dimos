@@ -305,6 +305,11 @@ State queries call get_navigation_state; standalone tag requests use tag_locatio
 _CONTEXT_TOOLS_PROMPT = """\
 This blueprint also provides recall_task_history, remember_current_observation, and repeat_previous_patrol.
 For requested_action=fresh_search, start a new start_navigation_task with the explicit object.
+Use the complete object description (including color and type) before the first comma as goal,
+without the search verb, article, action, or save label. Keep inspection=False. Do not call
+recall_task_history. If needed, search_memory with the same exact goal only suggests viewpoints.
+For "保存名为「…」", finish_navigation_task handles verification and saving after full arrival.
+Never call tag_location to compensate for failed verification or an existing name.
 Never answer from history or with a promise. Use this task's new image. When arrival is requested,
 partial travel or initial visibility does not suffice. Use a reachable viewpoint, verify after
 arrival and call finish_navigation_task. Stop on denial. Never ask for a bare "开始移动".

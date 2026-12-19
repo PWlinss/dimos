@@ -27,7 +27,8 @@ _STOP = re.compile(
     r"(?:stop|cancel)\b)"
 )
 _NEGATE = re.compile(
-    r"原地不动|不移动|保持原地|禁止运动|"
+    r"原地(?:不动|观察|查看|拍照)|保持原地|(?:不|禁止|无需|别)\s*(?:移动|运动|导航|走动?|动身?|前往)|"
+    r"(?:只|仅)(?:需|需要)?(?:看(?:一下)?|观察|查看|拍照|识别)(?:当前|实时|画面|相机|[，,。；;]|$)|"
     r"(?:不(?:要|用|必|再|去|靠近|移动|保存|巡检|继续)|无需|禁止|别)"
     r".{0,8}(?:动|走|前进|转|找|搜|探索|去|回|靠近|接近|记住|保存|巡检|检查|继续)|"
     r"(?:不要|别|禁止)(?:动|走|去|回|找|靠近|保存|巡检)|"
@@ -49,6 +50,7 @@ _READ_QUESTION = re.compile(
 )
 _QUOTED = r"「([^「」\r\n]{1,100})」"
 _MEMORY_ONLY = re.compile(
+    r"(?:仅|只)(?:查|查询|看|查看|检索|搜索)(?:历史|以前的|之前的)(?:任务)?记录|"
     r"(?:仅|只)(?:在|从)?(?:搜索|查找|检索|查询|查看|查)?(?:历史|任务|空间)?记忆"
     r"|\b(?:search memory only|only search memory)\b"
 )
@@ -81,13 +83,28 @@ def is_search_request(text: str) -> bool:
     return bool(_SEARCH.match(command(text)))
 
 
+def search_subject(text: str) -> str:
+    """Keep the named target separate from later instructions and the save label."""
+    request = command(text)
+    match = _SEARCH.match(request)
+    if not match:
+        return ""
+    subject = re.split(
+        r"[，,。；;！？!?\r\n]|(?:并且?|然后|之后)(?=自动保存|保存|停下|告诉我|汇报|靠近|到达)",
+        request[match.end():], maxsplit=1,
+    )[0].strip()
+    subject = re.sub(r"^(?:一下|一找|一搜|找(?=.)|for\b)\s*", "", subject)
+    subject = re.sub(r"^(?:一把|一个|一台|(?:the|a|an)\b)\s*", "", subject)
+    return subject.strip("「」“”\"' ").strip()
+
+
 def _search_intent(request: str) -> str:
     # Remove only known modifiers. The subject and every other clause must still
     # pass the normal negation, question and unresolved-reference checks.
     match = _SEARCH.match(request)
     if not match:
         return request
-    subject = re.split(r"[，,。；;]", request[match.end():], maxsplit=1)[0].strip()
+    subject = search_subject(request)
     if not subject or _UNRESOLVED.search(subject):
         return request
     request = re.sub(r"([，,]到达能够清晰观察)它(的位置后停下)", r"\1\2", request)
@@ -103,6 +120,10 @@ def context_action(text: str) -> str:
     if _STOP.search(request) or _NEGATE.search(request):
         return "blocked"
     if _MEMORY_ONLY.search(request) or is_progress_query(text):
+        return "read"
+    if is_search_request(request) and (
+        not search_subject(request) or re.search(r"[?？]|(?:了吗|了没|没有)$", request)
+    ):
         return "read"
     request = _search_intent(request)
     if re.fullmatch(
