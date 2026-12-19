@@ -232,29 +232,42 @@ def _is_ordered_patrol_request(text: str) -> bool:
 
 def _matches_station_list(text: str, names: list[str], home: str) -> bool:
     """Check compact ordered station lists in full, not just a subsequence."""
-    request = re.match(
-        r"^(?:请|麻烦)?\s*(?:依次|按顺序)(?:去|前往)?\s*(?:巡检|巡视|检查)\s*"
-        r"([^，,。；;！!\n]+)", text.strip(),
+    request = command(text)
+    prefix = re.match(
+        r"^(?:(?:现在|先|自主|自动)\s*)?(?:(?:依次|按顺序)\s*(?:去|前往)?\s*)?"
+        r"(?:巡检|巡视|检查)\s*", request,
     )
-    if not request:
+    if not prefix:
         return True
-    # For free-form inspections interleaving questions, use the normal order checks.
-    stations = request.group(1).strip()
-    if not re.search(r"[、和及与]|然后|接着", stations):
-        return True
-    if re.search(r"看看|检查|确认|是否|判断|查看", stations):
-        return True
-    pattern = r"\s*(?:、|和|及|与|然后|接着)\s*".join(
-        r"(?:「" + re.escape(name.casefold()) + r"」|" + re.escape(name.casefold()) + r")"
-        for name in names
-    )
-    if not re.fullmatch(pattern, stations):
-        return False
-    tail = text.strip()[request.end():]
+    body = request[prefix.end():]
     destination = re.search(
-        r"[，,；;。]\s*(?:最后|然后|再)?\s*(?:返回|回到|回)\s*([^，,；;。！!\n]+)", tail
+        r"(?:[，,；;。]\s*(?:最后|然后|再)?|最后|然后|再)\s*(?:返回|回到|回)\s*"
+        r"(?:「([^「」]+)」|([^，,；;。！!\n]+))(?=[，,；;。！!\n]|$)", body,
     )
-    return not destination or destination.group(1).strip() == home.casefold()
+    if destination:
+        if (destination.group(1) or destination.group(2)).strip() != home.casefold():
+            return False
+        body = body[:destination.start()]
+    def station(name: str) -> str:
+        exact = re.escape(name.casefold())
+        return rf"(?:「{exact}」|{exact})"
+
+    clauses = re.split(r"[，,；;]\s*(?:巡检|巡视)", body)
+    if len(clauses) > 1:
+        return len(clauses) == len(names) and all(
+            re.fullmatch(station(name) + r"(?:[，,]?\s*(?:检查|看看|确认|查看|判断).+)?", clause.strip())
+            for name, clause in zip(names, clauses, strict=True)
+        )
+    # Commas may separate stations as well as instructions. Only remove a
+    # question/report suffix when the next clause is explicitly an instruction.
+    stations = re.split(
+        r"[，,。；;]\s*(?:并且?|然后|分别)?(?:看看|检查|确认|判断|查看|汇报|报告|告诉我|每站|每一站)",
+        body, maxsplit=1,
+    )[0].strip()
+    pattern = r"\s*(?:[、，,；;]|和|及|与|然后|接着)\s*".join(
+        station(name) for name in names
+    )
+    return re.fullmatch(pattern, stations) is not None
 
 
 def _is_relative_request(text: str) -> bool:
@@ -1220,17 +1233,22 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             if not event:
                 return "当前会话没有可确认的巡检路线，请指定地点和巡检内容。"
             previous = event["patrol"]
+            resuming = command(self._last_human_input).startswith(("继续", "接着"))
+            if resuming and event.get("phase") not in ("cancelled", "failed"):
+                return "当前会话没有可确认的待巡检站点。"
             # A return leg is not an inspection station. Resume it only if the interrupted
             # route explicitly requested it and recorded every preceding station.
             pending_return = (
                 event.get("phase") in ("cancelled", "failed")
+                and isinstance(previous, dict)
                 and event.get("location") == previous.get("return_home")
-                and len(previous.get("reports", [])) == len(previous["places"])
             )
             route = borrowed_patrol(self._last_human_input, previous, pending_return=pending_return)
             if route is None:
                 return "当前会话没有可确认的巡检路线或待巡检站点，请指定地点和巡检内容。"
             places, questions, home, offset = route
+            if resuming and event.get("location") != (places[offset] if offset < len(places) else home):
+                return "上次巡检的站点与进度不一致，请重新指定路线。"
             generation = self._human_input_count
             reports = previous.get("reports", [])[:offset]
         return self._start_patrol(
@@ -1251,6 +1269,12 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 or (reference is not None and reference[0] != input_generation)
             ):
                 return "当前指令未授权这个巡检，请明确指定路线或按上次巡检。"
+        if reference is None and is_search_request(text):
+            return "Error: an object search cannot be replaced by a patrol."
+        if not isinstance(places, list) or not all(isinstance(name, str) for name in places):
+            return "Error: patrol places must be a list of exact names."
+        if not isinstance(return_home, str) or not (questions is None or isinstance(questions, list)):
+            return "Error: invalid patrol return or questions."
         if _is_relative_request(text):
             return "Error: relative movement cannot be combined with a patrol."
         names = [name.strip() for name in places]
@@ -1283,7 +1307,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                     return "Error: places must follow the order in the user request."
                 offset = position + len(name)
             if home and not re.search(
-                r"(?:返回|回到|回|return(?:\s+to)?|go\s+back(?:\s+to)?)\s*"
+                r"(?:返回|回到|回|return(?:\s+to)?|go\s+back(?:\s+to)?)\s*「?"
                 + re.escape(home.casefold()), text[offset:]
             ):
                 return "Error: explicitly request return to the named place after the patrol places."

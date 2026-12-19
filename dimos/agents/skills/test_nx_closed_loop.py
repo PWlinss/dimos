@@ -1789,6 +1789,63 @@ def test_patrol_does_not_advance_after_pose_change_during_verification(monkeypat
     assert not task.patrol_reports and not skill._navigation_spec.goals
 
 
+@pytest.mark.parametrize("text,places,home", [
+    ("请帮我依次巡检甲和乙，最后返回家", ["甲"], ""),
+    ("依次巡检甲，乙，最后返回家", ["甲"], "家"),
+    ("巡检甲，最后返回家", ["甲"], ""),
+    ("请依次巡检甲和乙最后回到家", ["甲", "乙"], ""),
+    ("请依次巡检甲和乙，最后返回家门", ["甲", "乙"], "家"),
+    ("依次巡检甲和乙，看看门是否关闭", ["甲"], ""),
+    ("找扫把，到达后检查甲", ["甲"], ""),
+])
+def test_no_dropped_patrol_stop_or_substituted_search(text: str, places: list[str], home: str) -> None:
+    skill = _context_skill(locations=[
+        {"name": name, "position": {"x": 0, "y": 0}, "coordinate_frame": "odom"}
+        for name in ("甲", "乙", "家")
+    ])
+    assert skill.begin_context_turn(text, 1, "a" * 64)["ok"]
+    assert "Error:" in skill.start_patrol(places, return_home=home)
+    assert not skill._navigation_spec.goals and skill._task is None
+
+
+@pytest.mark.parametrize("text", [
+    "请帮我依次巡检甲和乙，最后返回家", "依次巡检甲，乙，最后返回家",
+    "按顺序巡检「甲」、「乙」，最后回到「家」。", "依次巡检甲和乙最后回到家",
+])
+def test_accept_full_station_list_with_home(text: str) -> None:
+    skill = _context_skill(locations=[
+        {"name": name, "position": {"x": 0, "y": 0}, "coordinate_frame": "odom"}
+        for name in ("甲", "乙", "家")
+    ])
+    assert skill.begin_context_turn(text, 1, "a" * 64)["ok"]
+    assert skill.start_patrol(["甲", "乙"], return_home="家")["__dimos_yield_segment__"]
+    assert [name for name, _ in skill._task.patrol] == ["甲", "乙", "家"]
+    skill.stop_navigation()
+
+
+@pytest.mark.parametrize("phase,location,index,reports", [
+    ("completed", "乙", 1, ["甲: ok"]), ("cancelled", "乙", 1, []),
+    ("failed", "甲", 1, ["甲: ok"]), ("failed", "家", 2, ["甲: ok"]),
+    ("cancelled", "乙", 1, [""]), ("cancelled", "乙", True, ["甲: ok"]),
+])
+def test_reject_inconsistent_patrol_resume(
+    phase: str, location: str, index: int, reports: list[str],
+) -> None:
+    skill = _context_skill(locations=[
+        {"name": name, "position": {"x": 0, "y": 0}, "coordinate_frame": "odom"}
+        for name in ("甲", "乙", "家")
+    ])
+    owner = "a" * 64
+    skill._spatial_memory.record_task_event(owner, {
+        "task_id": "old", "recorded_at": 1, "kind": "patrol", "location": location,
+        "phase": phase, "patrol": {"places": ["甲", "乙"], "questions": ["", ""],
+                                  "reports": reports, "index": index, "return_home": "家"},
+    })
+    assert skill.begin_context_turn("继续巡检", 1, owner)["ok"]
+    assert isinstance(skill.repeat_previous_patrol(), str)
+    assert skill._task is None and not skill._navigation_spec.goals
+
+
 def test_patrol_validates_route_and_advances_in_order(monkeypatch):
     from dimos.agents.skills import site_inspection
     locations = [{"name": name, "position": {"x": 0, "y": 0}, "coordinate_frame": "odom"}
@@ -1898,6 +1955,7 @@ def test_patrol_automatically_navigates_next_place_and_home(monkeypatch):
 def test_patrol_rejects_reordered_questions():
     skill = _skill()
     skill._last_human_input = "巡检甲检查门，巡检乙检查灯"
+    assert "complete ordered" in skill.start_patrol(["甲"], ["检查门"])
     assert "order" in skill.start_patrol(["甲", "乙"], ["检查灯", "检查门"])
     assert skill._task is None and not skill._navigation_spec.goals
 

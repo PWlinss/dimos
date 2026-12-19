@@ -193,12 +193,26 @@ def borrowed_patrol(
     text: str, patrol: dict[str, Any], *, pending_return: bool = False
 ) -> tuple[list[str], list[str], str, int] | None:
     """Replay one validated ordered route, optionally replacing one exact station or question."""
+    if not isinstance(patrol, dict):
+        return None
+    if any(not isinstance(patrol.get(k), list) for k in ("places", "questions", "reports")):
+        return None
     places, questions = list(patrol["places"]), list(patrol["questions"])
-    home = patrol["return_home"]
-    if not places or len(places) != len(questions):
+    home, index, reports = patrol.get("return_home"), patrol.get("index"), patrol["reports"]
+    if (
+        not places or len(places) != len(questions) or not isinstance(home, str)
+        or type(index) is not int or not 0 <= index <= len(places)
+        or any(not isinstance(p, str) or not p.strip() for p in places)
+        or any(not isinstance(q, str) for q in questions)
+    ):
         return None
     request = command(text)
-    offset = patrol["index"] if request.startswith(("继续", "接着")) else 0
+    resuming = request.startswith(("继续", "接着"))
+    if resuming and (
+        len(reports) != index or any(not isinstance(r, str) or not r.strip() for r in reports)
+    ):
+        return None
+    offset = index if resuming else 0
     swap = re.search(rf"把{_QUOTED}(换成|的问题改为){_QUOTED}", text)
     if swap:
         old, instruction, new = swap.groups()
