@@ -15,8 +15,11 @@
 from __future__ import annotations
 
 import re
-import resource
 import subprocess
+import sys
+
+if sys.platform != "win32":
+    import resource
 
 from dimos.protocol.service.system_configurator.base import (
     SystemConfigurator,
@@ -270,6 +273,8 @@ class MaxFileConfiguratorMacOS(SystemConfigurator):
         self.can_fix_without_sudo: bool = False
 
     def check(self) -> bool:
+        if sys.platform == "win32":
+            return True  # The macOS file descriptor limit does not apply here.
         try:
             self.current_soft, self.current_hard = resource.getrlimit(resource.RLIMIT_NOFILE)
         except Exception as error:
@@ -299,7 +304,7 @@ class MaxFileConfiguratorMacOS(SystemConfigurator):
         return "\n".join(lines)
 
     def fix(self) -> None:
-        if self.current_soft >= self.target:
+        if sys.platform == "win32" or self.current_soft >= self.target:
             return
 
         if self.can_fix_without_sudo:
