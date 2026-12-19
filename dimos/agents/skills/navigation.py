@@ -190,12 +190,14 @@ class NavigationSkillContainer(Module):
             metadata={"coordinate_frame": self._goal_frame_id},
         )
 
-        tag_location_rpc = self.get_rpc_calls("SpatialMemory.tag_location")
-        if not tag_location_rpc(location):
+        if not self._store_named_location(location):
             return f"Error: Failed to store '{location_name}' in the spatial memory"
 
         logger.info(f"Tagged {location}")
         return f"Tagged '{location_name}': ({position.x},{position.y})."
+
+    def _store_named_location(self, location: RobotLocation) -> bool:
+        return self.get_rpc_calls("SpatialMemory.tag_location")(location)
 
     @skill
     def navigate_with_text(self, query: str) -> str:

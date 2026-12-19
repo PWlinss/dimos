@@ -64,9 +64,13 @@ class SpatialMemorySpec(Spec, Protocol):
     def query_by_text(self, text: str, limit: int = 5) -> list[dict[str, Any]]: ...
     def search_visualization(self, query: str) -> list[dict[str, Any]]: ...
     def query_tagged_location(self, query: str) -> RobotLocation | None: ...
-    def tag_location_if_absent(self, robot_location: RobotLocation) -> bool: ...
+    def tag_location_if_absent(
+        self, robot_location: RobotLocation, expected_scope: str | None = None
+    ) -> bool: ...
     def get_task_memory_scope(self) -> str: ...
-    def record_task_event(self, owner: str, event: dict[str, Any]) -> bool: ...
+    def record_task_event(
+        self, owner: str, event: dict[str, Any], expected_scope: str | None = None
+    ) -> bool: ...
     def recent_task_events(self, owner: str, limit: int = 12) -> list[dict[str, Any]]: ...
 
 
@@ -525,12 +529,30 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         except OSError:
             logging.getLogger(__name__).exception("Could not persist navigation task record")
 
+    def _scene_current(self, expected: str) -> bool:
+        if not expected:
+            return True  # Legacy tasks do not use the scene journal.
+        try:
+            return self._spatial_memory.get_task_memory_scope() == expected
+        except Exception:
+            return False
+
+    def _scene_snapshot(self, expected: str) -> dict[str, Any]:
+        snapshot = self._spatial_memory.get_visualization_snapshot()
+        if not self._scene_current(expected):
+            raise ValueError("scene changed or unavailable")
+        return snapshot
+
     def _record_context_event(self, task: _Task) -> None:
         if not task.context_owner or task.context_scene != self._context_scene:
             return
         if task.input_generation != self._human_input_count:
             return
         if self._turn_fenced and task.phase == "completed":
+            return
+        if not self._scene_current(task.context_scene):
+            trace("memory_write", task.context_owner, task.input_generation, task_id=task.task_id,
+                  confirmed=False, reason="scene_changed_or_unavailable")
             return
         result = task.last_result
         flags = task.evidence_flags()
@@ -576,7 +598,9 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         if len(self._context_recent) > 32:
             self._context_recent.popitem(last=False)
         try:
-            written = self._spatial_memory.record_task_event(task.context_owner, event)
+            written = self._spatial_memory.record_task_event(
+                task.context_owner, event, expected_scope=task.context_scene
+            )
             trace("memory_write", task.context_owner, task.input_generation, task_id=task.task_id,
                   confirmed=bool(written), saved=saved, observed=observed, location=event.get("location"))
             if not written:
@@ -597,6 +621,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         except Exception:
             trace("memory_read", self._context_owner, self._human_input_count, error=True)
             stored = []
+        if not self._scene_current(self._context_scene):
+            return []
         events = {event["task_id"]: event for event in [*stored, *cached]}
         return sorted(events.values(), key=lambda event: event["recorded_at"], reverse=True)[:12]
 
@@ -663,7 +689,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 self._context_target = saved_name
             if self._context_action == "home":
                 try:
-                    rows = self._spatial_memory.get_visualization_snapshot().get("locations", [])
+                    rows = self._scene_snapshot(self._context_scene).get("locations", [])
                     self._context_target = self._unique_home_name(rows)
                 except Exception:
                     logging.getLogger(__name__).warning("Could not read saved home aliases")
@@ -856,7 +882,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         if self._context_action in ("revisit", "home"):
             if self._context_target and goal_type == "place" and goal == self._context_target:
                 try:
-                    rows = self._spatial_memory.get_visualization_snapshot().get("locations", [])
+                    rows = self._scene_snapshot(self._context_scene).get("locations", [])
                     if self._exact_context_place_matches(self._context_action, goal, rows):
                         return None
                 except Exception:
@@ -894,7 +920,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         if candidate.source != "saved_location":
             return False
         try:
-            rows = self._spatial_memory.get_visualization_snapshot().get("locations", [])
+            rows = self._scene_snapshot(task.context_scene).get("locations", [])
             matches = [row for row in rows if isinstance(row, dict) and row.get("name") == task.query]
             if len(matches) != 1 or not self._exact_context_place_matches(task.context_action, task.query, rows):
                 return False
@@ -1196,6 +1222,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 return "Error: patrol cancelled or user request changed."
             if valid and (task.moved_during_assessment or not self._observation_pose_is_current(pose)):
                 outcome = ("uncertain", "robot pose changed during initial assessment")
+            if not self._scene_current(task.context_scene):
+                outcome = ("uncertain", "scene changed or unavailable")
             status, evidence = outcome
             if status == "not_visible":
                 task.phase = "observing"
@@ -1331,7 +1359,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         ):
             return "Error: no selected scene memory for the entire route."
         try:
-            rows = self._spatial_memory.get_visualization_snapshot().get("locations", [])
+            rows = self._scene_snapshot(getattr(self, "_context_scene", "")).get("locations", [])
             metadata_by_name = {}
             for name in original_route:
                 matches = [row for row in rows if isinstance(row, dict) and row.get("name") == name]
@@ -1481,7 +1509,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
     def list_saved_places(self) -> str:
         """List named places in the current memory without starting navigation."""
         try:
-            rows = self._spatial_memory.get_visualization_snapshot().get("locations", [])
+            rows = self._scene_snapshot(getattr(self, "_context_scene", "")).get("locations", [])
             names = sorted({row["name"] for row in rows if isinstance(row, dict)
                             and isinstance(row.get("name"), str) and row["name"].strip()})
         except Exception:
@@ -1507,6 +1535,15 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                     return "请在当前指令中明确指定要保存的地点名称。"
                 return self._tag_current_location(location_name)
         return self._tag_current_location(location_name)
+
+    def _store_named_location(self, location: RobotLocation) -> bool:
+        scope = getattr(self, "_context_scene", "")
+        if not scope:
+            return super()._store_named_location(location)
+        try:
+            return self.get_rpc_calls("SpatialMemory.tag_location")(location, expected_scope=scope) is True
+        except Exception:
+            return False
 
     def _tag_current_location(self, location_name: str) -> str:
         result = super().tag_location(location_name)
@@ -1558,7 +1595,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 task, "No selected scene memory; historical poses cannot be used."
             )
         try:
-            snapshot = self._spatial_memory.get_visualization_snapshot()
+            snapshot = self._scene_snapshot(task.context_scene)
         except Exception as exc:
             return self._close_without_motion(task, f"Memory snapshot failed: {exc}")
         locations = snapshot.get("locations", []) if isinstance(snapshot, dict) else []
@@ -1628,7 +1665,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         ):
             return "Error: no selected scene memory; historical poses cannot be used."
         try:
-            snapshot = self._spatial_memory.get_visualization_snapshot()
+            snapshot = self._scene_snapshot(task.context_scene)
             locations = snapshot.get("locations", [])
             exact = [
                 row
@@ -1648,6 +1685,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                     for r in self._spatial_memory.search_visualization(query.strip())
                 }
             )
+            if not self._scene_current(task.context_scene):
+                return self._close_without_motion(task, "场景已改变或无法确认，未采用历史图像。")
             candidates = []
             candidate_images = []
             for row in exact:
@@ -1911,6 +1950,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             ):
                 if not self._saved_candidate_is_current(task, candidate):
                     return self._close_without_motion(task, "已保存地点有变化，请重新指定地点。")
+            if not self._scene_current(task.context_scene):
+                return self._close_without_motion(task, "场景已改变或无法确认，未下发目标。")
             if task.steps >= self._step_budget(task):
                 if task.last_result.get("full_candidate_reached") and not task.pit_patrol:
                     return "Motion budget reached. Check the latest arrival image and finish the current task."
@@ -2392,6 +2433,9 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             if task.moved_during_assessment or not self._observation_pose_is_current(pose):
                 self._pit_finish(task, "failed", "robot pose changed during visual assessment")
                 return
+            if not self._scene_current(task.context_scene):
+                self._pit_finish(task, "failed", "scene changed or unavailable")
+                return
             if status == "uncertain":
                 self._pit_finish(task, "failed", "visual evidence is uncertain: " + evidence)
                 return
@@ -2404,7 +2448,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                     rotation=(0.0, 0.0, pose["yaw"]), metadata={"coordinate_frame": pose["frame_id"],
                     "observation_id": observation_id, "image_ts": image.ts, "evidence": evidence})
                 try:
-                    saved = self.get_rpc_calls("SpatialMemory.tag_location")(location)
+                    saved = self._store_named_location(location)
                 except Exception:
                     saved = False
                 if not saved:
@@ -2679,6 +2723,14 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             if not task.last_result.get("full_candidate_reached"):
                 return "Error: full arrival at the saved place is required."
             if task.patrol and task.patrol_return_home and task.patrol_index == len(task.patrol) - 1:
+                station = self._candidates.get(task.candidate_id or "")
+                if task.context_scene and (
+                    station is None or not self._saved_candidate_is_current(task, station)
+                    or self._saved_place_arrival_error(task)
+                ):
+                    message = self._close_without_motion(task, "返程地点或场景已变化，未确认返回。")
+                    self._invalidate_callback(task.task_id)
+                    return self._terminal_payload(message, task.phase)
                 task.active = False
                 task.phase = "completed"
                 report = "\n".join(task.patrol_reports + [f"{task.query}: 已返回。"])
@@ -2726,12 +2778,12 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             # The verifier can take seconds. A moved robot or changed station must not
             # advance the patrol cursor or dispatch the next leg.
             if succeeded:
-                arrival_error = self._saved_place_arrival_error(task)
                 station = self._candidates.get(task.candidate_id or "")
-                if arrival_error or (
-                    task.context_scene and task.patrol
-                    and (station is None or not self._saved_candidate_is_current(task, station))
-                ):
+                current = not task.context_scene or (
+                    station is not None and self._saved_candidate_is_current(task, station)
+                )
+                arrival_error = self._saved_place_arrival_error(task)
+                if arrival_error or not current:
                     succeeded = False
                     report = arrival_error or "巡检期间站点发生变化，请重新核对地点。"
             if succeeded and task.context_scene:
@@ -2822,6 +2874,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 return "Error: no active navigation task."
             if task.segment_active:
                 return "Error: cannot finish while a navigation segment is active."
+            if success and not self._scene_current(task.context_scene):
+                success, reason = False, "场景已改变或无法确认，未采纳任务结果。"
             if not success:
                 if stop_error := self._finish_stop_error(task):
                     return stop_error
@@ -2984,6 +3038,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             if self._valid_task() is not task or task.observation_id != observation_id:
                 return "Error: visual verification discarded because the task ended or changed."
             task.phase = "observing"
+            if not self._scene_current(task.context_scene):
+                return self._finish_navigation_task(task, "场景已改变或无法确认，未保存观察点。", False)
             if not task.fresh_observation() or not self._stationary_for_save():
                 return self._finish_navigation_task(task, "核验画面已过期或无法确认静止，未保存观察点。", False)
             if task.moved_during_assessment or not self._observation_pose_is_current(pose):
@@ -2999,7 +3055,9 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                           "image_ts": image.ts, "evidence": evidence},
             )
             try:
-                saved = self._spatial_memory.tag_location_if_absent(location)
+                saved = self._spatial_memory.tag_location_if_absent(
+                    location, expected_scope=task.context_scene or None
+                )
             except Exception as exc:
                 logging.getLogger(__name__).warning("Observation save RPC failed (%s)", type(exc).__name__)
                 saved = False

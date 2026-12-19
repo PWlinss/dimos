@@ -51,7 +51,9 @@ class FakeSnapshot:
     def get_task_memory_scope(self) -> str:
         return self.scene
 
-    def record_task_event(self, owner: str, event: dict[str, Any]) -> bool:
+    def record_task_event(self, owner: str, event: dict[str, Any], expected_scope=None) -> bool:
+        if expected_scope is not None and expected_scope != self.get_task_memory_scope():
+            return False
         self.task_events.setdefault((self.scene, owner), []).insert(0, event)
         return True
 
@@ -61,7 +63,9 @@ class FakeSnapshot:
     def get_visualization_snapshot(self) -> dict[str, Any]:
         return {"locations": self.locations}
 
-    def tag_location_if_absent(self, robot_location: Any) -> bool:
+    def tag_location_if_absent(self, robot_location: Any, expected_scope=None) -> bool:
+        if expected_scope is not None and expected_scope != self.get_task_memory_scope():
+            return False
         self.saved_observations.append(robot_location)
         return True
 
@@ -167,7 +171,7 @@ def _skill(
         {"id": row["id"], "thumbnail": "data:image/jpeg;base64,ZmFrZQ=="} for row in rows
     ]  # type: ignore[method-assign]
     handlers = {
-        "SpatialMemory.tag_location": lambda location: True,
+        "SpatialMemory.tag_location": lambda location, **kwargs: True,
     }
     skill.get_rpc_calls = lambda *methods: (  # type: ignore[method-assign]
         handlers[methods[0]] if len(methods) == 1 else tuple(handlers[name] for name in methods)
@@ -641,6 +645,91 @@ def test_context_resume_interrupted_return_only_once(monkeypatch: Any) -> None:
     assert skill.begin_context_turn("继续巡检", 3, owner)["ok"]
     assert "没有可确认" in skill.repeat_previous_patrol()
     assert [goal.position.x for goal in skill._navigation_spec.goals] == [0, 1, 1]
+
+
+@pytest.mark.parametrize("fault", ["unavailable", "same_point_new_scene"])
+def test_scene_must_still_match_before_dispatch(fault):
+    owner = "a" * 64
+    skill = _context_skill(locations=[
+        {"name": "家", "position": {"x": 1, "y": 0}, "coordinate_frame": "odom"},
+    ])
+    assert skill.begin_context_turn("回家", 1, owner)["ok"]
+    skill.start_navigation_task("家", "place")
+    candidate = _candidate_id(skill.search_memory("家"))
+    memory = skill._spatial_memory
+    if fault == "unavailable":
+        memory.get_task_memory_scope = lambda: (_ for _ in ()).throw(TimeoutError())
+    else:
+        memory.scene = "another-scene"
+    assert "stopped" in skill.navigate_to_candidate(candidate)
+    assert not skill._navigation_spec.goals and not skill._task.active
+    assert not memory.task_events and not skill._context_recent
+
+
+def test_scene_change_during_inspection_discards_report_and_next_leg(monkeypatch):
+    skill = _context_skill(locations=[
+        {"name": name, "position": {"x": index, "y": 0}, "coordinate_frame": "odom"}
+        for index, name in enumerate(("甲", "乙"))
+    ])
+    def inspect(*args):
+        skill._spatial_memory.scene = "another-scene"
+        return "正常"
+
+    monkeypatch.setattr("dimos.agents.skills.site_inspection.inspect_site", inspect)
+    assert skill.begin_context_turn("巡检甲、乙", 1, "a" * 64)["ok"]
+    assert skill.start_patrol(["甲", "乙"])["__dimos_yield_segment__"]
+    assert skill._agent_spec.event.wait(1)
+    assert skill.inspect_arrival()["status"] == "failed"
+    assert not skill._task.patrol_reports and not skill._spatial_memory.task_events
+    assert len(skill._navigation_spec.goals) == 1
+
+
+def test_return_needs_same_scene_even_with_identical_coordinates(monkeypatch):
+    skill = _context_skill(locations=[
+        {"name": name, "position": {"x": index, "y": 0}, "coordinate_frame": "odom"}
+        for index, name in enumerate(("甲", "家"))
+    ])
+    monkeypatch.setattr("dimos.agents.skills.site_inspection.inspect_site", lambda *_: "正常")
+    assert skill.begin_context_turn("巡检甲，最后返回家", 1, "a" * 64)["ok"]
+    assert skill.start_patrol(["甲"], return_home="家")["__dimos_yield_segment__"]
+    assert skill._agent_spec.event.wait(1)
+    skill._agent_spec.event.clear()
+    assert skill.inspect_arrival()["__dimos_yield_segment__"]
+    assert skill._agent_spec.event.wait(1)
+    skill._spatial_memory.scene = "another-scene"
+    result = skill.inspect_arrival()
+    assert result["status"] == "failed" and "未确认返回" in result["message"]
+    assert not skill._spatial_memory.task_events
+    assert len(skill._navigation_spec.goals) == 2
+
+
+def test_scene_change_during_named_verification_cannot_write_observation(monkeypatch):
+    skill = _named_arrival()
+
+    def classify(*args):
+        skill._spatial_memory.scene = "another-scene"
+        return "confirmed", "深色编织靠背和扶手"
+
+    monkeypatch.setattr("dimos.agents.skills.site_inspection.classify_object", classify)
+    result = skill.finish_navigation_task("椅子在画面中", True)
+    assert result["status"] == "failed" and "场景" in result["message"]
+    assert not skill._spatial_memory.saved_observations and not skill._spatial_memory.task_events
+
+
+def test_scene_change_during_recall_does_not_merge_histories():
+    skill = _context_skill()
+    memory = skill._spatial_memory
+    owner = "a" * 64
+    assert skill.begin_context_turn("上次做了什么", 1, owner)["ok"]
+
+    def switch(*args):
+        memory.scene = "another-scene"
+        return [{"task_id": "other", "recorded_at": 1}]
+
+    skill._context_recent[(memory.scene, owner)] = [{"task_id": "cached", "recorded_at": 1}]
+    memory.recent_task_events = switch
+    assert skill._context_events() == []
+    assert "无法读取" in skill.list_saved_places()
 
 
 def test_context_revisit_rechecks_saved_geometry_before_motion() -> None:
@@ -2356,7 +2445,7 @@ def test_context_named_save_rechecks_after_model_reply(monkeypatch: Any, fault: 
         elif fault == "drift":
             task.moved_during_assessment = True
         elif fault == "duplicate":
-            skill._spatial_memory.tag_location_if_absent = lambda _: False
+            skill._spatial_memory.tag_location_if_absent = lambda _, **kwargs: False
         elif fault == "disconnect":
             skill._navigation_spec.get_state = lambda: (_ for _ in ()).throw(TimeoutError())
         return "confirmed", "深色编织靠背和扶手"

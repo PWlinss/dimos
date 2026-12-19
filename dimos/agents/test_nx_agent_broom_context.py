@@ -49,6 +49,30 @@ class BroomModel(RecordingModel):
         return result
 
 
+def test_writes_compare_expected_scene_with_current_journal_under_lock():
+    memory = SpatialMemory.__new__(SpatialMemory)
+    memory._process_lock = threading.RLock()
+    memory._task_events = TaskEventJournal()
+    old = memory.get_task_memory_scope()
+    memory._task_events = TaskEventJournal()
+    current = memory.get_task_memory_scope()
+    writes = []
+    memory.vector_db = SimpleNamespace(
+        location_collection=SimpleNamespace(get=lambda **kwargs: {"ids": []}),
+        tag_location=writes.append,
+    )
+    owner = "a" * 64
+    event = {"task_id": "a", "phase": "cancelled"}
+    point = SimpleNamespace(name="甲")
+    assert not memory.tag_location_if_absent(point, expected_scope=old)
+    assert not memory.tag_location(point, expected_scope=old)
+    assert not memory.record_task_event(owner, event, expected_scope=old)
+    assert not writes and not memory.recent_task_events(owner)
+    assert memory.tag_location_if_absent(point, expected_scope=current)
+    assert memory.record_task_event(owner, event, expected_scope=current)
+    assert writes == [point] and memory.recent_task_events(owner)[0]["task_id"] == "a"
+
+
 def test_agent_broom_conversation_with_real_tools_and_scene_journal(monkeypatch, tmp_path):
     monkeypatch.setenv("DIMOS_NX_TRACE_RUN", "20261216-000000-1")
     monkeypatch.setattr(nx_trace, "_directory", lambda: tmp_path / "traces")
@@ -72,8 +96,10 @@ def test_agent_broom_conversation_with_real_tools_and_scene_journal(monkeypatch,
 
     tag = physical.tag_location_if_absent
 
-    def save_tag(location):
-        result = tag(location)
+    def save_tag(location, expected_scope=None):
+        result = tag(location, expected_scope=expected_scope)
+        if not result:
+            return False
         x, y, _z = location.position
         physical.locations.append(
             {

@@ -441,10 +441,14 @@ class SpatialMemory(Module):
         return self._task_events.scope
 
     @rpc
-    def record_task_event(self, owner: str, event: dict[str, Any]) -> bool:
+    def record_task_event(
+        self, owner: str, event: dict[str, Any], expected_scope: str | None = None
+    ) -> bool:
         """Record one terminal navigation outcome for the authenticated session."""
         try:
             with self._process_lock:
+                if expected_scope is not None and self._task_events.scope != expected_scope:
+                    return False
                 return self._task_events.record(owner, event)
         except (OSError, TypeError, ValueError, RecursionError):
             logger.warning("Could not record task memory event")
@@ -912,19 +916,25 @@ class SpatialMemory(Module):
         return {"frame_count": self.frame_count, "stored_frame_count": self.stored_frame_count}
 
     @rpc
-    def tag_location(self, robot_location: RobotLocation) -> bool:
+    def tag_location(self, robot_location: RobotLocation, expected_scope: str | None = None) -> bool:
         try:
             with self._process_lock:
+                if expected_scope is not None and self._task_events.scope != expected_scope:
+                    return False
                 self.vector_db.tag_location(robot_location)
         except Exception:
             return False
         return True
 
     @rpc
-    def tag_location_if_absent(self, robot_location: RobotLocation) -> bool:
+    def tag_location_if_absent(
+        self, robot_location: RobotLocation, expected_scope: str | None = None
+    ) -> bool:
         """Store a named observation once, checking the name under the write lock."""
         try:
             with self._process_lock:
+                if expected_scope is not None and self._task_events.scope != expected_scope:
+                    return False
                 existing = self.vector_db.location_collection.get(
                     where={"location_name": robot_location.name}, include=[]
                 )
