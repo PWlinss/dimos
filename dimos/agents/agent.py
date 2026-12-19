@@ -112,6 +112,7 @@ class _ContextTurn:
     segments: set[tuple[str, str]] = field(default_factory=set)
     started: float = field(default_factory=time.monotonic)
     require_search: bool = False
+    view_question: str = ""
     corrections: int = 0
 
     @property
@@ -148,6 +149,7 @@ class Agent(Module[AgentConfig]):
         self._history = []
         self._begin_context_turn: Callable[[str, int, str], dict[str, Any]] | None = None
         self._fail_search: Callable[[int], bool] | None = None
+        self._live_view_tool: StructuredTool | None = None
         self._context_turn: _ContextTurn | None = None
         self._conversations: OrderedDict[tuple[str, str], _Conversation] = OrderedDict()
         self._thread = Thread(
@@ -248,9 +250,14 @@ class Agent(Module[AgentConfig]):
                     return await handler(request.override(messages=_limit_images(request.messages)))
 
                 agent_options["middleware"] = [limit_model_images]
+            tools = _get_tools_from_modules(self, modules, self.rpc)
+            if self.config.context_memory_enabled:
+                self._live_view_tool = next(
+                    (tool for tool in tools if tool.name == "inspect_current_view"), None
+                )
             self._state_graph = create_agent(
                 model=model,
-                tools=_get_tools_from_modules(self, modules, self.rpc),
+                tools=tools,
                 system_prompt=system_prompt,
                 **agent_options,
             )
@@ -358,13 +365,15 @@ class Agent(Module[AgentConfig]):
             scene = facts.get("scene")
             turn.scene = scene if isinstance(scene, str) else ""
             turn.require_search = prepared.get("require_search") is True
+            if isinstance(prepared.get("view_question"), str):
+                turn.view_question = prepared["view_question"]
             trace("context", turn.owner, generation, scene=turn.scene,
                   focus=facts.get("focus_object"), target=facts.get("resolved_target"))
             conversation = self._conversations.get(turn.scope)
             context: dict[str, Any] = {}
             if turn.require_search:
                 facts = {"scene": turn.scene, "requested_action": "fresh_search"}
-            elif conversation is not None:
+            elif conversation is not None and not turn.view_question:
                 context["older_dialogue_summary"] = list(conversation.summary)
                 context["recent_dialogue"] = list(conversation.recent)
             if facts:
@@ -558,12 +567,29 @@ class Agent(Module[AgentConfig]):
                             return
 
         async def tracked():
+            nonlocal terminal
             with self._cancel_lock:
                 self._turn_loop = asyncio.get_running_loop()
                 self._turn_task = asyncio.current_task()
                 if self._turn_cancel.is_set():
                     self._turn_task.cancel()
             try:
+                if use_context and turn and turn.view_question and is_user:
+                    # Do not ask a second model to reconstruct a live view from recent dialogue.
+                    answer = None
+                    if self._live_view_tool is not None:
+                        answer = await self._live_view_tool.ainvoke({"question": turn.view_question})
+                    ok = (isinstance(answer, str) and bool(answer.strip()) and not answer.startswith(
+                        ("Error:", "Exception:", "视觉检查未完成", "It has started.")
+                    ))
+                    reply = answer if ok else "当前画面核验失败，无法确认目标。请检查相机和视觉服务。"
+                    with self._cancel_lock:
+                        if self._turn_cancel.is_set() or turn.generation != self._input_generation:
+                            return
+                        terminal = True
+                        self._finish_context_locked(reply, "answered" if ok else "failed")
+                        self._emit_message(AIMessage(content=reply))
+                    return
                 await run_turn()
                 if search and turn is not None and not (terminal or yield_segment):
                     with self._cancel_lock:

@@ -318,6 +318,17 @@ def test_direct_saved_place_rechecked_before_sending_goal() -> None:
     assert not skill._task.active and not skill._navigation_spec.goals
 
 
+def test_current_view_is_separate_from_search_or_historical_recall() -> None:
+    skill = _context_skill()
+    owner = "a" * 64
+    question = "当前实时画面里有黑色扶手椅吗？只检查画面，保持原地不动。"
+    assert skill.begin_context_turn(question, 1, owner)["view_question"] == question
+    assert not skill.begin_context_turn("它还在吗？", 2, owner)["ok"]
+    assert "view_question" not in skill.begin_context_turn("总结上次看到的画面", 3, owner)
+    assert skill.begin_context_turn("找扫把，用当前画面确认", 4, owner)["require_search"]
+    assert not skill._navigation_spec.goals
+
+
 def test_repeat_search_clears_old_status_and_offers_depth_recovery() -> None:
     owner = "b" * 64
     skill = _context_skill()

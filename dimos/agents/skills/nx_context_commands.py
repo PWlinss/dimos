@@ -83,6 +83,21 @@ def is_search_request(text: str) -> bool:
     return bool(_SEARCH.match(command(text)))
 
 
+def is_live_view_request(text: str) -> bool:
+    """Recognize explicit visual questions without treating history as new evidence."""
+    request = command(text)
+    if _STOP.search(request) or re.search(r"记忆|上次|历史|刚才|之前|总结|回顾|不要看|不要拍", request):
+        return False
+    return bool(
+        re.search(r"(?:当前|现在|实时|此时)(?:的)?(?:实时)?(?:相机|摄像头)?画面", request)
+        or re.fullmatch(
+            r"(?:它|这个目标|那个目标)(?:现在)?(?:还在吗|还在不在|还能看见吗|还看得见吗)[？?]*",
+            request,
+        )
+        or re.fullmatch(r"(?:现在|目前)(?:能)?(?:看到|看见)(?:了)?什么[？?]*", request)
+    )
+
+
 def search_subject(text: str) -> str:
     """Keep the named target separate from later instructions and the save label."""
     request = command(text)

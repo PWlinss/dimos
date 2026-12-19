@@ -109,7 +109,7 @@ def test_agent_broom_conversation_with_real_tools_and_scene_journal(monkeypatch,
         nx_read_only,
         "inspect_question",
         lambda model, image, place, question: (
-            passive_frames.append((image.ts, question)) or "画面里仍有红色扫把。"
+            passive_frames.append((image.ts, question)) or "当前画面只有沙发，没有看到扫把。"
         ),
     )
 
@@ -155,8 +155,6 @@ def test_agent_broom_conversation_with_real_tools_and_scene_journal(monkeypatch,
     tool("remember_current_observation")
     place("家")
     place("扫把观察点")
-    tool("inspect_current_view", question="画面里是否还有红色扫把")
-    responses.append(AIMessage(content="刚刚拍到的画面里还有扫把。"))
     tool("recall_task_history")
     responses.append(AIMessage(content="发现红色扫把并保存观察点。回家后返回观察点。"))
     tool("recall_task_history")
@@ -262,8 +260,14 @@ def test_agent_broom_conversation_with_real_tools_and_scene_journal(monkeypatch,
         assert turns[-1][3]["resolved_target"] == "扫把观察点"
         latest_navigation_frame = skill._latest_image.ts
         evidence_before_question = spatial.recent_task_events(owner)
-        send("它还在吗", expected_goals=[1, 0, 1])
+        before = len(model.received)
+        assert agent.submit_context_turn("它还在吗", owner, "sid-a")
+        agent._process_message(agent._state_graph, agent._message_queue.get_nowait())
+        assert len(model.received) == before
+        assert published[-1].content == "当前画面只有沙发，没有看到扫把。"
+        assert [goal.position.x for goal in nav.goals] == [1, 0, 1]
         assert len(passive_frames) == 1
+        assert passive_frames[0][1] == "目标「扫把」。它还在吗"
         assert passive_frames[0][0] > latest_navigation_frame
         assert spatial.recent_task_events(owner) == evidence_before_question
 

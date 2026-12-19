@@ -151,6 +151,18 @@ class ReplyGraph:
             yield {"node": {"messages": [msg]}}
 
 
+def test_unavailable_live_view_never_falls_back_to_dialogue(scoped_agent) -> None:
+    instance, published = scoped_agent
+    instance._begin_context_turn = lambda *_: {
+        "ok": True, "view_question": "当前有什么", "facts": {"scene": "west"},
+    }
+    assert instance.submit_context_turn("现在能看到什么", "a" * 64, "sid")
+    graph = ReplyGraph([AIMessage(content="旧画面有扫把")])
+    instance._process_message(graph, instance._message_queue.get_nowait())
+    assert not graph.messages
+    assert "无法确认" in published[-1].content
+
+
 def test_search_promises_are_not_published_or_remembered(scoped_agent) -> None:
     instance, published = scoped_agent
     instance._begin_context_turn = lambda *_: {

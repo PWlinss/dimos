@@ -38,6 +38,7 @@ from dimos.agents.skills.nx_context_commands import (
     borrowed_patrol,
     command,
     context_action,
+    is_live_view_request,
     is_search_request,
     recall_facts,
     requested_revisit_object,
@@ -599,6 +600,15 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                         "facts": {"scene": scene, "requested_action": "fresh_search"}}
             events = self._context_events()
             focus = self._object_focus(events)
+            if self._context_action in ("read", "blocked") and is_live_view_request(text):
+                reference = bool(re.search(r"它|这个目标|那个目标", text))
+                if reference and not focus:
+                    return {"ok": False, "facts": {"scene": scene},
+                            "error": "请说明要在当前画面中确认哪个物体。"}
+                # Only carry the object name, never the previous visual description.
+                question = f"目标「{focus}」。{text}" if reference else text
+                return {"ok": True, "view_question": question,
+                        "facts": {"scene": scene, "requested_action": "live_view"}}
             saved = self._saved_observation_focus(events, focus)
             self._context_saved_pose = saved.get("observation_pose") if saved else None
             saved_name = saved["location"] if saved else ""
