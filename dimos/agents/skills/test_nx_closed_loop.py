@@ -2162,6 +2162,7 @@ def test_named_observation_only_saves_after_verified_arrival(monkeypatch, confir
     assert "through finish_navigation_task" in skill.tag_location("设备箱观察点")
     task.steps = skill._max_steps
     task.last_result = {
+        "status": "arrived",
         "full_candidate_reached": True, "planner_confirmed_arrival": True,
         "observation_id": task.observation_id,
     }
@@ -2183,6 +2184,147 @@ def test_named_observation_only_saves_after_verified_arrival(monkeypatch, confir
         assert saved[0].metadata["observation_id"] == task.observation_id
     else:
         assert "未保存观察点" in result and saved == []
+
+
+def _named_arrival() -> NXClosedLoopNavigationSkillContainer:
+    skill = _context_skill()
+    text = "自主寻找黑色扶手椅，到达后停下，并自动保存名为「椅子观察点」的地点。"
+    assert skill.begin_context_turn(text, 1, "a" * 64)["require_search"]
+    assert skill.start_navigation_task("黑色扶手椅")["__dimos_tool_image__"]
+    task = skill._task
+    task.last_result = {
+        "status": "arrived", "full_candidate_reached": True,
+        "planner_confirmed_arrival": True, "observation_id": task.observation_id,
+    }
+    return skill
+
+
+@pytest.mark.parametrize("fault", [
+    "failed", "wrong_frame", "no_planner_confirmation", "no_depth", "not_idle",
+])
+def test_no_save_without_matching_arrival_evidence(monkeypatch: Any, fault: str) -> None:
+    skill = _named_arrival()
+    task = skill._task
+    if fault == "failed":
+        task.last_result["status"] = "failed"
+    elif fault == "wrong_frame":
+        task.last_result["observation_id"] = "old"
+    elif fault == "no_planner_confirmation":
+        task.last_result["planner_confirmed_arrival"] = False
+    elif fault == "no_depth":
+        task.unsupported_image_points.add((0.3, 0.4))
+    else:
+        skill._navigation_spec.reached = False
+    monkeypatch.setattr(
+        "dimos.agents.skills.site_inspection.classify_object",
+        lambda *_: pytest.fail("invalid arrival must not reach model verification"),
+    )
+    assert skill.finish_navigation_task("已看到椅子", True).startswith("Error:")
+    assert not skill._spatial_memory.saved_observations
+
+
+@pytest.mark.parametrize("fault", ["none", "stale", "moving", "drift", "duplicate", "disconnect"])
+def test_context_named_save_rechecks_after_model_reply(monkeypatch: Any, fault: str) -> None:
+    skill = _named_arrival()
+    task = skill._task
+
+    def classify(*args: Any) -> tuple[str, str]:
+        if fault == "stale":
+            task.last_observed_image_received_monotonic = time.monotonic() - 16
+        elif fault == "moving":
+            skill._navigation_spec.reached = False
+        elif fault == "drift":
+            task.moved_during_assessment = True
+        elif fault == "duplicate":
+            skill._spatial_memory.tag_location_if_absent = lambda _: False
+        elif fault == "disconnect":
+            skill._navigation_spec.get_state = lambda: (_ for _ in ()).throw(TimeoutError())
+        return "confirmed", "深色编织靠背和扶手"
+
+    monkeypatch.setattr("dimos.agents.skills.site_inspection.classify_object", classify)
+    result = skill.finish_navigation_task("椅子在画面中", True)
+    assert result["status"] == ("completed" if fault == "none" else "failed")
+    events = skill._spatial_memory.recent_task_events("a" * 64)
+    assert len(events) == 1 and events[0]["saved"] == (fault == "none")
+    assert events[0]["observed"] == (fault in {"none", "duplicate"})
+    assert len(skill._spatial_memory.saved_observations) == (1 if fault == "none" else 0)
+    assert not task.active and not skill._navigation_spec.goals
+
+
+@pytest.mark.parametrize("success", [True, False])
+def test_unconfirmed_stop_blocks_completion_and_next_request(success: bool) -> None:
+    skill = _context_skill()
+    owner = "a" * 64
+    skill.begin_context_turn("找扫把", 1, owner)
+    skill.start_navigation_task("扫把")
+    skill._navigation_spec.cancel_goal = lambda: False
+    result = skill.finish_navigation_task("测试", success)
+    assert result["status"] == "failed" and "未获确认" in result["message"]
+    assert skill._context_stop_required
+    assert not skill.begin_context_turn("找扫把", 2, owner)["ok"]
+    skill._navigation_spec.cancel_goal = lambda: True
+    assert skill.begin_context_turn("找扫把", 3, owner)["ok"]
+    assert not skill._navigation_spec.goals
+
+
+def test_context_short_search_cannot_claim_success_mid_segment() -> None:
+    skill = _context_skill()
+    skill.begin_context_turn("找扫把", 1, "a" * 64)
+    skill.start_navigation_task("扫把")
+    task = skill._task
+    task.steps = 1
+    task.candidate_id = "partial-point"
+    task.last_result = {"status": "partial", "observation_id": task.observation_id}
+    assert "partial-point" in skill._result_text(task, 1, "partial", "pose", False)
+    assert "full arrival" in skill.finish_navigation_task("已找到", True)
+    assert task.active and not skill._spatial_memory.saved_observations
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+def test_missing_dispatch_acknowledgement_requests_stop(timeout: bool) -> None:
+    skill = _context_skill(locations=[
+        {"name": "家", "position": {"x": 1, "y": 0}, "coordinate_frame": "odom"},
+    ])
+    skill.begin_context_turn("回家", 1, "a" * 64)
+    skill.start_navigation_task("家", "place")
+    cid = _candidate_id(skill.search_memory("家"))
+
+    def lost_response(goal: PoseStamped) -> None:
+        if timeout:
+            raise TimeoutError("no acknowledgement")
+
+    skill._navigation_spec.set_goal = lost_response
+    result = skill.invoke_context_skill(1, "navigate_to_candidate", [cid], {})
+    assert result["dimos_terminal"] and result["status"] == "failed"
+    assert skill._navigation_spec.cancel_count == 1
+    assert skill._task.last_result["stop_confirmed"] is True
+    assert not skill._task.active
+
+
+def test_failed_start_reports_terminal_reason_without_retrying() -> None:
+    skill = _context_skill()
+    skill.begin_context_turn("找扫把", 1, "a" * 64)
+    skill._wait_for_post_result_image = lambda *_: None
+    reply = skill.invoke_context_skill(1, "start_navigation_task", ["扫把"], {})
+    assert reply["dimos_terminal"] and reply["status"] == "failed"
+    assert "no fresh camera image" in reply["message"]
+    assert not skill._task.active
+
+
+def test_idle_without_confirmation_does_not_advance_context_route() -> None:
+    skill = _context_skill(
+        nav=ArrivedIdleRaceNavigation(),
+        locations=[{"name": "家", "position": {"x": 1, "y": 0}, "coordinate_frame": "odom"}],
+    )
+    skill._segment_timeout_sec = 2
+    skill.begin_context_turn("回家", 1, "a" * 64)
+    skill.start_navigation_task("家", "place")
+    cid = _candidate_id(skill.search_memory("家"))
+    assert skill.navigate_to_candidate(cid)["__dimos_yield_segment__"]
+    assert skill._agent_spec.event.wait(2)
+    assert skill._task.phase == "failed"
+    assert "idle without confirmed arrival" in skill._task.last_result["reason"]
+    assert not skill._spatial_memory.recent_task_events("a" * 64)[0]["arrived"]
 
 
 def test_partial_arrival_redirects_named_observation_to_safe_continuation():

@@ -177,6 +177,36 @@ class _Task:
     relative_steps: list[tuple[float, float]] = field(default_factory=list)
     relative_index: int = 0
 
+    def confirmed_arrival(self) -> bool:
+        """A nearby idle pose or a partial segment is not a planner acknowledgement."""
+        return (
+            self.last_result.get("status") == "arrived"
+            and self.last_result.get("full_candidate_reached") is True
+            and self.last_result.get("planner_confirmed_arrival") is True
+        )
+
+    def evidence_flags(self) -> dict[str, bool]:
+        """Use the same facts for the operator, trace and scene journal."""
+        return {
+            "arrived": self.phase != "cancelled" and (
+                self.confirmed_arrival() or self.remembered_arrival or self.pit_recorded
+            ),
+            "observed": self.observed_at is not None,
+            "saved": self.pit_recorded or self.last_result.get("saved") is True,
+        }
+
+    def fresh_observation(self) -> bool:
+        stamp = getattr(self.observation, "ts", None)
+        received = self.last_observed_image_received_monotonic
+        return (
+            bool(self.observation_id)
+            and isinstance(stamp, (int, float))
+            and math.isfinite(stamp)
+            and -0.1 <= time.time() - stamp <= 15.0
+            and received is not None
+            and 0 <= time.monotonic() - received <= 15.0
+        )
+
 
 def _requested_observation_name(text: str) -> str:
     if re.search(r"(?:不|不要|不需要|不用|无需|不必|禁止|别)\s*(?:自动\s*)?保存", text):
@@ -329,6 +359,17 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         token = _tool_generation.set(generation)
         try:
             result = method(*args, **kwargs)
+            # Some legacy methods return plain text even after recording a terminal failure.
+            if isinstance(result, str):
+                with self._task_lock:
+                    task = self._task
+                    if (task is not None and task.input_generation == generation
+                            and self._context_turn_current() and not task.active
+                            and task.phase == "failed" and name != "stop_navigation"):
+                        reason = task.last_result.get("terminal_reason") or task.last_result.get("reason")
+                        return self._terminal_payload(
+                            f"任务「{task.query}」未完成。{reason or result}", "failed"
+                        )
             if isinstance(result, str) and result.startswith((
                 "当前指令没有明确授权", "当前指令未授权", "请说明要去哪个已保存的地点",
                 "请指定要返回的已保存地点", "请说明要靠近哪个目标",
@@ -398,6 +439,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             # Sidecar and legacy navigation ledgers each get one terminal attempt.
             trace("task_end", task.context_owner, task.input_generation, task_id=task.task_id,
                   phase=task.phase, goal=task.query, result=task.last_result,
+                  **task.evidence_flags(),
+                  save_requested=bool(task.observation_name), steps=task.steps,
                   verification=task.verification, elapsed_ms=round((time.monotonic() - task.started) * 1000))
             task.ledger_written = True
             self._record_context_event(task)
@@ -447,22 +490,16 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         if self._turn_fenced and task.phase == "completed":
             return
         result = task.last_result
-        observed = task.observed_at is not None
+        flags = task.evidence_flags()
+        observed = flags["observed"]
         pose = task.observation_pose
-        saved = task.pit_recorded or result.get("saved") is True
+        saved = flags["saved"]
         event: dict[str, Any] = {
             "task_id": task.task_id,
             "phase": task.phase,
             "kind": ("patrol" if task.patrol else "pit_patrol" if task.pit_patrol else
                      "inspection" if task.inspection else task.goal_type),
-            "observed": observed,
-            "arrived": (
-                (task.remembered_arrival or task.pit_recorded or (
-                    result.get("status") == "arrived" and bool(result.get("full_candidate_reached"))
-                ))
-                and task.phase != "cancelled"
-            ),
-            "saved": saved,
+            **flags,
             "runtime_id": task.session_id,
             "recorded_at": time.time(),
         }
@@ -748,6 +785,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 "last_result": dict(task.last_result),
                 "recovery_reason": task.last_result.get("reason"),
                 "verification": task.verification,
+                **task.evidence_flags(),
+                "save_requested": bool(task.observation_name),
                 "observation_id": task.observation_id,
                 "attempts": list(task.attempts),
             }
@@ -1067,6 +1106,14 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 and odom.frame_id == pose["frame_id"]
                 and math.hypot(odom.position.x-pose["x"], odom.position.y-pose["y"]) <= 0.1
                 and abs(math.atan2(math.sin(yaw-pose["yaw"]), math.cos(yaw-pose["yaw"]))) <= 0.1)
+
+    def _stationary_for_save(self) -> bool:
+        if getattr(self, "_context_stop_required", False):
+            return False
+        try:
+            return self._navigation_spec.get_state() in (NavigationState.IDLE, NavigationState.IDLE.value)
+        except Exception:
+            return False
 
     def _pit_initial_assessment(self, task: _Task) -> str | None:
         from dimos.agents.skills.site_inspection import classify_pit
@@ -1869,13 +1916,23 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                             else self._navigation_spec.set_goal(goal, known_free_only=True, forbidden_boundary=task.perimeter_forbidden) if task.perimeter_route
                             else self._navigation_spec.set_goal(goal, known_free_only=True) if task.pit_patrol
                             else self._navigation_spec.set_goal(goal))
+                if accepted is not True and accepted is not False:
+                    raise RuntimeError("missing planner acknowledgement")
             except Exception as exc:
+                # Dispatch may have reached the planner even if its RPC response was lost.
+                try:
+                    stopped = self._cancel_goal() is True
+                except Exception:
+                    stopped = False
                 task.segment_active = False
                 task.active = False
                 task.phase = "failed"
-                task.last_result = {"status": "failed", "reason": "navigation interface error"}
+                task.last_result = {
+                    "status": "failed", "stop_confirmed": stopped,
+                    "reason": "navigation interface error" if stopped else "导航停止未获确认，请现场接管。",
+                }
                 self._record_terminal(task)
-                return f"Error: failed to send navigation segment: {exc}"
+                return f"Error: failed to send navigation segment ({type(exc).__name__}). {task.last_result['reason']}"
             if accepted is False:
                 task.segment_active = False
                 task.active = False
@@ -2032,7 +2089,17 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                     )
                     <= 0.25
                 ):
-                    # The local planner can publish IDLE before its monitor handles "arrived".
+                    # The monitor can set the arrival flag between the state and pose reads.
+                    # Under context control never advance or save on a nearby idle pose alone.
+                    if task.context_scene:
+                        try:
+                            planner_confirmed_arrival = self._navigation_spec.is_goal_reached() is True
+                        except Exception:
+                            result = "failed: navigation interface error"
+                            break
+                        if not planner_confirmed_arrival:
+                            result = "failed: idle without confirmed arrival"
+                            break
                     result = "arrived"
                 else:
                     result = "failed"
@@ -2378,9 +2445,9 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 f"Full arrival is still required. If {condition}, call navigate_to_candidate "
                 f"with candidate_id={task.candidate_id}. Otherwise call finish_navigation_task(success=False)."
             )
-        elif can_continue and result == "partial" and (task.observation_name or (
-            task.context_scene and task.goal_type == "object" and "到达" in self._last_human_input
-        )):
+        elif can_continue and result == "partial" and (
+            task.observation_name or (task.context_scene and task.goal_type == "object")
+        ):
             next_action = self._continue_observation_after_partial(task)
         elif can_continue and not full:
             next_action = (
@@ -2490,6 +2557,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             return "Error: success requires geometric arrival at a candidate."
         if task.source != "saved_location":
             return "Error: place completion requires arrival at an exact saved location."
+        if task.context_scene and not task.confirmed_arrival():
+            return "Error: place completion requires planner-confirmed full arrival."
         candidate = self._candidates.get(task.candidate_id or "")
         current = self._latest_odom
         if (self._odom_error() or current is None or candidate is None
@@ -2613,6 +2682,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             task = self._valid_task()
             if task is None:
                 return "Error: no active navigation task."
+            if task.phase == "assessing":
+                return "Error: wait for current verification or cancel the task."
             named = success and task.observation_name and task.goal_type == "object"
             if not named:
                 result = self._finish_navigation_task(task, reason, success)
@@ -2625,6 +2696,21 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             return self._terminal_payload(result, task.phase)
         return result
 
+    def _finish_stop_error(self, task: _Task) -> str | None:
+        """Never report completion when the planner did not acknowledge cancellation."""
+        try:
+            if self._cancel_goal() is True:
+                return None
+        except Exception:
+            logging.getLogger(__name__).warning("Planner stop failed during task completion")
+        message = "导航停止未获确认，请现场接管并检查运动状态。"
+        task.phase = "failed"
+        task.active = False
+        task.last_result = {**task.last_result, "terminal_reason": message, "stop_confirmed": False}
+        self._record_terminal(task)
+        self._invalidate_callback(task.task_id)
+        return message
+
     def _finish_navigation_task(self, task: _Task, reason: str, success: bool) -> str:
         with self._task_lock:
             if self._valid_task() is not task:
@@ -2632,10 +2718,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             if task.segment_active:
                 return "Error: cannot finish while a navigation segment is active."
             if not success:
-                try:
-                    self._cancel_goal()
-                except Exception:
-                    return "Error: could not stop navigation."
+                if stop_error := self._finish_stop_error(task):
+                    return stop_error
                 task.active = False
                 task.phase = "failed"
                 task.last_result = {
@@ -2648,7 +2732,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             if task.relative_request:
                 if not task.relative_steps or task.relative_index != len(task.relative_steps):
                     return "Error: relative sequence has not completed."
-                self._cancel_goal()
+                if stop_error := self._finish_stop_error(task):
+                    return stop_error
                 task.active = False
                 task.phase = "completed"
                 task.verification = "geometric_confirmed"
@@ -2658,10 +2743,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             if task.goal_type == "exploration":
                 if not reason.strip():
                     return "Error: exploration completion requires a coverage or limit reason."
-                try:
-                    self._cancel_goal()
-                except Exception:
-                    return "Error: could not stop navigation."
+                if stop_error := self._finish_stop_error(task):
+                    return stop_error
                 task.active = False
                 task.phase = "completed"
                 task.verification = "coverage_reported"
@@ -2674,10 +2757,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 error = self._saved_place_arrival_error(task)
                 if error:
                     return error
-                try:
-                    self._cancel_goal()
-                except Exception:
-                    return "Error: could not stop navigation."
+                if stop_error := self._finish_stop_error(task):
+                    return stop_error
                 task.verification = "geometric_confirmed"
                 task.active = False
                 task.phase = "completed"
@@ -2688,31 +2769,20 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 return "Error: object completion requires a reason based on the latest image."
             if task.context_scene and task.unsupported_image_points:
                 return "Error: no_target_surface. Obtain a new observation or finish unsuccessfully."
-            full_visual_arrival = (
-                task.last_result.get("status") == "arrived"
-                and task.last_result.get("full_candidate_reached")
-                and task.last_result.get("planner_confirmed_arrival")
-            )
+            full_visual_arrival = task.confirmed_arrival()
             if task.context_action == "approach" and (task.source != "visual" or not full_visual_arrival):
                 return "Error: the visual approach has not reached its full candidate. Continue safely or report failure."
-            if task.context_scene and "到达" in self._last_human_input and not full_visual_arrival:
+            if task.context_scene and ("到达" in self._last_human_input or task.steps) and not full_visual_arrival:
                 return "Error: full arrival required. Continue to a safe viewpoint or finish unsuccessfully."
-            if (
-                task.observation is None
-                or not task.observation_id
-                or task.last_observed_image_received_monotonic is None
-                or not 0 <= time.monotonic() - task.last_observed_image_received_monotonic <= 15.0
-                or not isinstance(getattr(task.observation, "ts", None), (int, float))
-                or not math.isfinite(task.observation.ts)
-                or not -0.1 <= time.time() - task.observation.ts <= 15.0
-            ):
+            if not task.fresh_observation():
                 return "Error: success requires a fresh observation."
-            try:
-                cancelled = self._cancel_goal()
-            except Exception:
-                return "Error: could not stop navigation."
-            if task.context_scene and cancelled is not True:
-                return "Error: navigation cancellation was not confirmed."
+            if task.context_scene and full_visual_arrival and (
+                task.last_result.get("observation_id") != task.observation_id
+                or not self._observation_pose_is_current(task.observation_pose)
+            ):
+                return "Error: use the matching arrival image and pose. Do not claim arrival after movement."
+            if stop_error := self._finish_stop_error(task):
+                return stop_error
             task.verification = "agent_confirmed"
             task.active = False
             task.phase = "completed"
@@ -2743,7 +2813,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                     or previous.session_id != self._session_id
                     or not self._observation_pose_is_current(previous.observation_pose)):
                 return "当前没有仍在原观察位姿的完整到达证据，无法保存。"
-            if self._navigation_spec.get_state() not in (NavigationState.IDLE, NavigationState.IDLE.value):
+            if not self._stationary_for_save():
                 return "机器人尚未确认静止，无法保存观察点。"
             named = re.search(r"为「([^「」\r\n]{1,100})」", self._last_human_input)
             name = named.group(1).strip() if named else f"{previous.query}观察点"
@@ -2784,16 +2854,15 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 return f"Error: {self._continue_observation_after_partial(task)}"
             observation_id = task.observation_id
             image, pose = task.observation, task.observation_pose
-            received = task.last_observed_image_received_monotonic
-            if (not observation_id or image is None or not pose
+            if task.unsupported_image_points:
+                return "Error: no_target_surface. Obtain a new observation or finish unsuccessfully."
+            if (not task.fresh_observation() or not pose
                     or (not task.remembered_arrival and (
                         task.last_result.get("observation_id") != observation_id
-                        or not task.last_result.get("full_candidate_reached")
-                        or not task.last_result.get("planner_confirmed_arrival")
+                        or not task.confirmed_arrival()
                     ))
-                    or pose.get("ts") != image.ts or received is None
-                    or not 0 <= time.monotonic() - received <= 15.0
-                    or not -0.1 <= time.time() - image.ts <= 15.0
+                    or pose.get("ts") != image.ts
+                    or not self._stationary_for_save()
                     or not self._observation_pose_is_current(pose)):
                 return ("Error: saving requires the fresh image and matching pose from a completed "
                         "arrival. Continue the current search if safe, or finish without saving.")
@@ -2810,6 +2879,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             if self._valid_task() is not task or task.observation_id != observation_id:
                 return "Error: visual verification discarded because the task ended or changed."
             task.phase = "observing"
+            if not task.fresh_observation() or not self._stationary_for_save():
+                return self._finish_navigation_task(task, "核验画面已过期或无法确认静止，未保存观察点。", False)
             if task.moved_during_assessment or not self._observation_pose_is_current(pose):
                 return self._finish_navigation_task(task, "核验期间位姿发生变化，未保存观察点。", False)
             if status != "confirmed":
@@ -2915,7 +2986,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         with self._task_lock:
             if _tool_generation.get() is not None and not self._context_turn_current():
                 return "Error: navigation turn was cancelled or superseded."
-        return self._stop_navigation(stop_planner=True)
+            return self._stop_navigation(stop_planner=True)
 
     @skill
     def get_navigation_state(self) -> str:
@@ -2959,8 +3030,10 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 self._rememberable_task = None
 
     def _on_color_image(self, image: Image) -> None:
-        self._latest_image = image
-        self._latest_image_received_monotonic = time.monotonic()
+        received = time.monotonic()
+        with self._task_lock:
+            self._latest_image = image
+            self._latest_image_received_monotonic = received
 
     @rpc
     def start(self) -> None:

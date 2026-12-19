@@ -122,6 +122,16 @@ def _progress_text(snapshot: dict[str, Any] | None) -> str:
         parts.append(f"本轮已完成 {completed}/{len(places)} 个路点。")
     if snapshot.get("max_steps") and "steps" in snapshot:
         parts.append(f"已用导航段数 {snapshot['steps']}/{snapshot['max_steps']}。")
+    result = snapshot.get("last_result")
+    if isinstance(result, dict) and result.get("stop_confirmed") is False:
+        parts.append("导航停止未获确认，请现场接管并检查运动状态。")
+    if phase in ("completed", "failed", "cancelled"):
+        if snapshot.get("observed"):
+            parts.append("已确认目标。")
+        if snapshot.get("arrived") and phase != "cancelled":
+            parts.append("已确认到达。")
+        if snapshot.get("save_requested"):
+            parts.append("观察点已保存。" if snapshot.get("saved") else "未确认保存观察点。")
     return "".join(parts)
 
 

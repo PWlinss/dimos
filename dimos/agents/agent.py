@@ -608,6 +608,14 @@ class Agent(Module[AgentConfig]):
             pass
         except Exception as exc:
             failed = True
+            if search and turn is not None and self._fail_search and not self._turn_cancel.is_set():
+                # The RPC checks generation and active motion again. Never hold the Agent lock
+                # while a navigation worker may be delivering feedback to this process.
+                try:
+                    self._fail_search(turn.generation)
+                except Exception as cleanup_error:
+                    trace("search_cleanup_error", turn.owner, turn.generation,
+                          error_type=type(cleanup_error).__name__)
             with self._cancel_lock:
                 if not self._turn_cancel.is_set():
                     if use_context:

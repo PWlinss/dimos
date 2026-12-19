@@ -168,6 +168,32 @@ def test_search_promises_are_not_published_or_remembered(scoped_agent) -> None:
     assert instance._conversations[instance._context_turn.scope].recent[-1]["status"] == "failed"
 
 
+@pytest.mark.parametrize("cleanup_error", [False, True])
+def test_graph_error_releases_only_current_search(scoped_agent, cleanup_error: bool) -> None:
+    instance, published = scoped_agent
+    instance._begin_context_turn = lambda *_: {
+        "ok": True, "require_search": True, "facts": {"scene": "west"},
+    }
+    released = []
+
+    def release(generation: int) -> bool:
+        released.append(generation)
+        if cleanup_error:
+            raise RuntimeError("simulated RPC disconnect")
+        return True
+
+    class BrokenGraph:
+        def stream(self, *args: Any, **kwargs: Any) -> None:
+            raise RuntimeError("simulated provider failure")
+
+    instance._fail_search = release
+    assert instance.submit_context_turn("重新寻找扫把", "a" * 64, "sid")
+    instance._process_message(BrokenGraph(), instance._message_queue.get_nowait())
+    assert released == [instance._context_turn.generation]
+    assert "处理失败" in published[-1].content
+    assert instance._conversations[instance._context_turn.scope].recent[-1]["status"] == "failed"
+
+
 def test_terminal_tool_and_async_navigation_record_once_and_reject_late_callbacks(
     scoped_agent,
 ) -> None:

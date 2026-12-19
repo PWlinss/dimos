@@ -563,6 +563,15 @@ def test_context_progress_is_private_and_does_not_replace_the_active_turn() -> N
             messages = web._chat_by_owner[owner]
             assert messages[-2]["content"] == question
             assert "乙" in messages[-1]["content"] and "导航中" in messages[-1]["content"]
+        task.update(phase="failed", active=False, arrived=True, observed=True,
+                    save_requested=True, saved=False)
+        assert (await send("first", {"text": "任务进度"}))["ok"]
+        reply = web._chat_by_owner[owner][-1]["content"]
+        assert "已确认目标" in reply and "已确认到达" in reply and "未确认保存观察点" in reply
+        task.update(last_result={"stop_confirmed": False})
+        assert (await send("first", {"text": "任务进度"}))["ok"]
+        assert "现场接管" in web._chat_by_owner[owner][-1]["content"]
+        assert not submitted
         assert (await send("second", {"text": "任务进度", "owner": owner}))["ok"]
         assert "乙" not in repr(web._chat_by_owner[other])
         web.read_private_navigation_snapshot = lambda key: None
