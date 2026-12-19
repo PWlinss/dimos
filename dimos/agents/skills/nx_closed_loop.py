@@ -2019,6 +2019,14 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             ),
         }
 
+    def _current_segment(self, task: _Task, cancel: threading.Event) -> bool:
+        """The segment's cancellation token changes even for a retry of the same waypoint."""
+        return (
+            self._task is task and task.active and task.segment_active
+            and task.cancel is cancel and not cancel.is_set()
+            and task.input_generation == self._human_input_count and not self._turn_fenced
+        )
+
     def _wait_for_segment(
         self,
         task: _Task,
@@ -2047,11 +2055,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         planner_confirmed_arrival = False
         while time.monotonic() < end:
             with self._task_lock:
-                if self._task is not task or not task.active:
+                if not self._current_segment(task, cancel):
                     return
-            if cancel.is_set():
-                result, result_time = "cancelled", time.monotonic()
-                break
             odom_error = self._odom_error()
             if odom_error:
                 result, result_time = f"failed: {odom_error}", time.monotonic()
@@ -2065,7 +2070,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                         result, result_time = f"failed: {direct_result}", time.monotonic()
                         break
                 else:
-                    reached = self._navigation_spec.is_goal_reached()
+                    reached = self._navigation_spec.is_goal_reached() is True
             except Exception:
                 result, result_time = "failed: navigation interface error", time.monotonic()
                 break
@@ -2135,8 +2140,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                     <= 0.25
                 ):
                     # The monitor can set the arrival flag between the state and pose reads.
-                    # Under context control never advance or save on a nearby idle pose alone.
-                    if task.context_scene:
+                    # Surveyed laps also run without conversation memory.
+                    if task.context_scene or task.pit_patrol or task.inspection:
                         try:
                             planner_confirmed_arrival = self._navigation_spec.is_goal_reached() is True
                         except Exception:
@@ -2151,7 +2156,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 break
             cancel.wait(min(0.2, max(0.0, end - time.monotonic())))
         with self._task_lock:
-            if self._task is not task or not task.active or cancel.is_set():
+            if not self._current_segment(task, cancel):
                 return
             if result == "arrived" and task.source == "frontier":
                 task.visited_frontiers.append((goal.position.x, goal.position.y))
@@ -2193,7 +2198,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         image = self._wait_for_post_result_image(result_time, cancel)
         if image is None:
             with self._task_lock:
-                current_task = self._task is task and not cancel.is_set()
+                current_task = self._current_segment(task, cancel)
                 if current_task:
                     task.active = False
                     task.phase = "failed"
@@ -2213,8 +2218,19 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             return
         full_reached = bool(result == "arrived" and full)
         with self._task_lock:
-            current_task = self._task is task and not cancel.is_set()
+            current_task = self._current_segment(task, cancel)
             if current_task:
+                if result == "arrived" and (task.pit_patrol or task.inspection):
+                    latest = self._latest_odom
+                    still_at_goal = (
+                        latest is not None and latest.frame_id == self._goal_frame_id
+                        and math.hypot(latest.position.x - goal.position.x,
+                                       latest.position.y - goal.position.y) <= 0.25
+                    )
+                    if not planner_confirmed_arrival or not full or self._odom_error() or not still_at_goal:
+                        terminal_failure = True
+                        full_reached = False
+                        result = "failed: arrival pose no longer confirmed after camera capture"
                 if terminal_failure:
                     task.active = False
                     task.phase = "failed"
@@ -2284,7 +2300,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 task.segment_active = False
         if current_task and task.perimeter_route:
             with self._task_lock:
-                if task.active and result in ("arrived", "partial"):
+                if (self._pit_current(task) and task.cancel is cancel
+                        and result in ("arrived", "partial")):
                     if result == "arrived":
                         task.perimeter_index += 1
                     if task.perimeter_index == len(task.perimeter_route):
@@ -3007,14 +3024,10 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             return False
 
     def _cancel_goal(self) -> bool:
-        try:
-            cancelled = self._navigation_spec.cancel_goal()
-        except Exception:
-            if getattr(self, "_context_memory_enabled", False):
-                self._context_stop_required = True
-            raise
-        if getattr(self, "_context_memory_enabled", False):
-            self._context_stop_required = cancelled is not True
+        # A missed stop matters even with Agent memory disabled (e.g. perimeter mode).
+        self._context_stop_required = True
+        cancelled = self._navigation_spec.cancel_goal() is True
+        self._context_stop_required = not cancelled
         return cancelled
 
     def _stop_navigation(
@@ -3027,27 +3040,31 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 trace("stop_request", self._context_owner, self._human_input_count,
                       task_id=task.task_id if task and task.active else None, reason=reason,
                       via_agent_tool=_tool_generation.get() is not None, stop_planner=stop_planner)
-            if (stop_planner or getattr(self, "_context_stop_required", False)
-                    or (task is not None and task.active and task.segment_active)):
-                try:
-                    cancelled = self._cancel_goal()
-                    if cancelled is not True:
-                        raise RuntimeError("navigation cancellation was not confirmed")
-                except Exception:
-                    if strict:
-                        raise
-                    logging.getLogger(__name__).exception("Navigation cancellation was not confirmed")
-                    return "Error: navigation cancellation was not confirmed."
+            active = task is not None and task.active
+            if task is not None and active and task.cancel:
+                task.cancel.set()
+            needs_stop = stop_planner or getattr(self, "_context_stop_required", False) or (
+                task is not None and active and task.segment_active
+            )
+            confirmed = not needs_stop or self._try_stop_planner()
+            warning = "导航停止未获确认，请现场接管并检查运动状态。"
             if task is not None and task.active:
-                if task.cancel:
-                    task.cancel.set()
+                # End the software task even when the physical stop is unconfirmed.
+                # No delayed success may unlock a new command or advance the patrol.
                 task.active = False
                 task.segment_active = False
                 task.phase = "cancelled"
                 task.last_result = {**task.last_result, "terminal_reason": reason}
+                if not confirmed:
+                    task.last_result.update(stop_confirmed=False, terminal_reason=warning)
                 self._record_terminal(task)
                 if invalidate_callback:
                     self._invalidate_callback(task.task_id)
+            if not confirmed:
+                if strict:
+                    raise RuntimeError(warning)
+                return f"Error: navigation cancellation was not confirmed. {warning}"
+            if active:
                 return "Stopped navigation and cancelled the active task."
         return "Stopped navigation."
 

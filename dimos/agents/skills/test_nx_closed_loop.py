@@ -1315,6 +1315,7 @@ def test_no_progress_watchdog_counts_bounded_turning(monkeypatch, turning) -> No
             if clock[0] >= 2.0:
                 task.active = False
     cancel = Cancel()
+    task.cancel = cancel
     skill._wait_for_post_result_image = lambda *args: None
     skill._wait_for_segment(task, goal, 1, True, cancel, 0.0, 5.0)
     if turning:
@@ -1343,7 +1344,8 @@ def test_turn_progress_budget_cannot_allow_unlimited_spinning(monkeypatch) -> No
             clock[0] += seconds
             skill._latest_odom.orientation = Quaternion.from_euler(Vector3(0, 0, clock[0] * 2.0))
     skill._wait_for_post_result_image = lambda *args: None
-    skill._wait_for_segment(task, goal, 1, True, Cancel(), 0.0, 15.0)
+    task.cancel = Cancel()
+    skill._wait_for_segment(task, goal, 1, True, task.cancel, 0.0, 15.0)
     assert nav.cancel_count == 1 and clock[0] < 6.0
 
 
@@ -2403,6 +2405,75 @@ def test_segment_stop_failure_ends_search_before_next_image() -> None:
     assert task.observation_id == original_id and skill._context_stop_required
     assert "现场接管" in skill._agent_spec.messages[-1].content[0]["text"]
     assert len(skill._navigation_spec.goals) == 1
+
+
+@pytest.mark.parametrize("context", [True, False])
+@pytest.mark.parametrize("timeout", [True, False])
+def test_stop_rejection_fences_late_arrival_and_holds_next_task(context: bool, timeout: bool) -> None:
+    nav = FakeNavigation(reached=False)
+    skill = _context_skill(nav=nav) if context else _skill(nav=nav)
+    if context:
+        assert skill.begin_context_turn("找扫把", 1, "a" * 64)["ok"]
+    task = skill._new_task("扫把")
+    task.segment_active = True
+    task.cancel = threading.Event()
+    token = task.cancel
+
+    def reject() -> bool:
+        assert token.is_set()
+        if timeout:
+            raise TimeoutError
+        return False
+
+    nav.cancel_goal = reject
+    assert "未获确认" in skill.stop_navigation()
+    assert task.finished.is_set() and not task.active
+    assert task.last_result["stop_confirmed"] is False
+    nav.reached = True
+    skill._wait_for_segment(task, skill._latest_odom, 1, True, token, time.monotonic(), 1)
+    assert not skill._agent_spec.messages and skill._context_stop_required
+    skill._human_input_count += 1
+    assert skill._new_task("other") is None
+    nav.cancel_goal = lambda: True
+    skill.stop_navigation()
+    assert not skill._context_stop_required
+
+
+def test_replaced_segment_token_cannot_stop_or_finish_new_leg() -> None:
+    skill = _context_skill()
+    assert skill.begin_context_turn("前往甲", 1, "a" * 64)["ok"]
+    task = skill._new_task("甲")
+    task.segment_active = True
+    task.cancel = threading.Event()
+    stale = threading.Event()
+    skill._wait_for_segment(task, skill._latest_odom, 1, True, stale, time.monotonic(), 0)
+    assert not skill._navigation_spec.cancel_count and task.active and task.segment_active
+    assert not task.last_result and not skill._agent_spec.messages
+
+
+@pytest.mark.parametrize("fault", ["idle", "moved", "stale_frame"])
+def test_perimeter_arrival_requires_planner_and_post_capture_pose(fault: str) -> None:
+    nav = ArrivedIdleRaceNavigation() if fault == "idle" else FakeNavigation()
+    skill = _skill(nav=nav)
+    skill._pit_patrol_max_steps = 60
+    skill._pit_patrol_timeout_sec = 10
+    task = skill._new_task("lap", pit_patrol=True)
+    task.perimeter_route = [(0.0, 0.0)]
+    task.segment_active = True
+    task.source = "perimeter"
+    task.cancel = threading.Event()
+
+    def image(*args: Any) -> FakeImage:
+        if fault == "moved":
+            skill._latest_odom.position.x = 1.0
+        elif fault == "stale_frame":
+            skill._latest_odom.frame_id = "other"
+        return FakeImage()
+
+    skill._wait_for_post_result_image = image
+    skill._wait_for_segment(task, PoseStamped(frame_id="odom"), 1, True, task.cancel, time.monotonic(), 1)
+    assert task.phase == "failed" and task.perimeter_index == 0
+    assert not task.evidence_flags()["arrived"] and not nav.goals
 
 
 def test_idle_without_confirmation_does_not_advance_context_route() -> None:
