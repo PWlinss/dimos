@@ -12,11 +12,28 @@ from dimos.web.websocket_vis.agent_memory import (
     NXAgentMemoryWebModule,
     _chat_room,
     _context_owner,
+    _progress_text,
     recent_response_duration_seconds,
     serialize_chat_message,
 )
 from dimos.web.websocket_vis.posture_state import read_posture_state
 from dimos.web.websocket_vis.websocket_vis_module import WebsocketVisModule
+
+
+def test_patrol_progress_keeps_resumed_reports_separate_from_return_leg() -> None:
+    snapshot = dict(
+        phase="navigating", goal="家", patrol_places=["家"], patrol_index=0,
+        patrol_total=2, patrol_completed=2, patrol_return_home=True,
+    )
+    for phase, expected in [
+        ("navigating", "正在返程"), ("failed", "返程未完成"),
+        ("cancelled", "返程未完成"), ("completed", "已返程"),
+    ]:
+        message = _progress_text(dict(snapshot, phase=phase))
+        assert expected in message and "巡检报告 2/2" in message and "0/1" not in message
+    at_b = _progress_text(dict(snapshot, goal="乙", patrol_completed=1))
+    assert "巡检报告 1/2" in at_b and "返程" not in at_b
+    assert "0/2" in _progress_text({"phase": "navigating", "patrol_places": ["乙", "家"]})
 
 
 def test_chat_serialization_and_bounded_reconnect_history() -> None:

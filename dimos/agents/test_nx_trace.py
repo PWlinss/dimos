@@ -100,6 +100,17 @@ def test_report_separates_dialogue_and_task_evidence() -> None:
     assert "partial 1" in summary and "no_target_surface \u00d7 1" in summary
 
 
+def test_report_shows_final_patrol_target_without_claiming_return() -> None:
+    rows = [
+        {"ts": 1, "event": "task_start", "goal": "甲"},
+        {"ts": 2, "event": "task_end", "goal": "家", "phase": "cancelled",
+         "patrol_total": 2, "patrol_completed": 2, "patrol_return_home": True},
+    ]
+    summary = report([json.dumps(dict(row, session="ab", turn=4, task_id="t")).encode() for row in rows])
+    assert "目标 甲 → 结束时目标 家" in summary and "巡检报告 2/2" in summary
+    assert "返程未确认" in summary and "已返程" not in summary
+
+
 def test_report_handles_legacy_missing_and_interleaved_evidence() -> None:
     lines = [
         b'{"ts":1,"session":"a","turn":2,"task_id":"old","event":"task_end","phase":"completed"}',

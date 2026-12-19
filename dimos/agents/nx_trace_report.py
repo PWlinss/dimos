@@ -68,6 +68,9 @@ def _describe(rows: list[Row]) -> list[str]:
         last = next((r for r in reversed(records) if r["event"] == "task_end"), {})
         result = last.get("result") if isinstance(last.get("result"), dict) else {}
         goal = next((_label(r["goal"]) for r in records if r.get("goal")), "-")
+        final_goal = _label(last.get("goal"))
+        if final_goal not in ("-", goal):
+            goal = f"{goal} → 结束时目标 {final_goal}"
         segments = [r for r in records if r["event"] == "segment_end"]
         partials = sum(
             isinstance(r.get("result"), dict) and r["result"].get("status") == "partial"
@@ -75,6 +78,12 @@ def _describe(rows: list[Row]) -> list[str]:
         )
         phase = _label(last.get("phase")) if last else "未见结束记录"
         lines.append(f"  任务 {_label(task_id)}  目标 {goal}  {phase}")
+        total, completed = last.get("patrol_total"), last.get("patrol_completed")
+        if type(total) is int and type(completed) is int and total > 0 and 0 <= completed <= total:
+            progress = f"  巡检报告 {completed}/{total} 份"
+            if last.get("patrol_return_home") is True and completed == total:
+                progress += "  已返程" if phase == "completed" else "  返程未确认"
+            lines.append(progress)
         lines.append(f"  分段回执 {len(segments)}  其中 partial {partials}")
         lines.append(
             f"  目标确认 {_flag(last.get('observed'))}  到达 {_flag(last.get('arrived'))}"

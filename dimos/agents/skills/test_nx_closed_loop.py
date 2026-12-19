@@ -641,6 +641,10 @@ def test_context_resume_interrupted_return_only_once(monkeypatch: Any) -> None:
     assert agent.event.wait(1)
     assert skill._task.query == "家"
     assert skill._task.patrol_reports == ["甲: 正常"]
+    progress = skill.get_private_navigation_snapshot(owner)
+    assert progress["patrol_completed"] == progress["patrol_total"] == 1
+    assert progress["patrol_return_home"] is True
+    assert "patrol_completed" not in skill.get_private_navigation_snapshot("b" * 64)
     assert skill.inspect_arrival()["status"] == "completed"
     assert skill.begin_context_turn("继续巡检", 3, owner)["ok"]
     assert "没有可确认" in skill.repeat_previous_patrol()

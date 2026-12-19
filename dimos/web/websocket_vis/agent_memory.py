@@ -117,7 +117,17 @@ def _progress_text(snapshot: dict[str, Any] | None) -> str:
         "recovering": "重新规划中", "completed": "已完成", "failed": "失败", "cancelled": "已取消",
     }.get(phase, "状态待确认")
     parts = [f"目标「{snapshot.get('goal') or '未指定'}」，{label}。"]
-    if places := snapshot.get("patrol_places"):
+    total, completed = snapshot.get("patrol_total"), snapshot.get("patrol_completed")
+    if type(total) is int and type(completed) is int and total > 0 and 0 <= completed <= total:
+        parts.append(f"巡检报告 {completed}/{total} 份。")
+        if snapshot.get("patrol_return_home") and completed == total:
+            if phase == "completed":
+                parts.append("已返程。")
+            elif phase in ("failed", "cancelled"):
+                parts.append("返程未完成。")
+            else:
+                parts.append("正在返程。")
+    elif places := snapshot.get("patrol_places"):
         completed = len(places) if phase == "completed" else snapshot.get("patrol_index", 0)
         parts.append(f"本轮已完成 {completed}/{len(places)} 个路点。")
     if snapshot.get("max_steps") and "steps" in snapshot:

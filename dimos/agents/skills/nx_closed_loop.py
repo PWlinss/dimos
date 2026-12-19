@@ -183,6 +183,16 @@ class _Task:
     relative_steps: list[tuple[float, float]] = field(default_factory=list)
     relative_index: int = 0
 
+    def patrol_progress(self) -> dict[str, int | bool]:
+        """Count reports for the original route, including any pre-interruption reports."""
+        if not self.patrol_template:
+            return {}
+        return {
+            "patrol_completed": len(self.patrol_reports),
+            "patrol_total": len(self.patrol_template[0]),
+            "patrol_return_home": self.patrol_return_home,
+        }
+
     def confirmed_arrival(self) -> bool:
         """A nearby idle pose or a partial segment is not a planner acknowledgement."""
         return (
@@ -486,7 +496,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             # Sidecar and legacy navigation ledgers each get one terminal attempt.
             trace("task_end", task.context_owner, task.input_generation, task_id=task.task_id,
                   phase=task.phase, goal=task.query, result=task.last_result,
-                  **task.evidence_flags(),
+                  **task.evidence_flags(), **task.patrol_progress(),
                   save_requested=bool(task.observation_name), steps=task.steps,
                   verification=task.verification, elapsed_ms=round((time.monotonic() - task.started) * 1000))
             task.ledger_written = True
@@ -852,6 +862,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 "patrol_places": [name for name, _ in task.patrol],
                 "patrol_index": task.patrol_index,
                 "patrol_reports": list(task.patrol_reports),
+                **task.patrol_progress(),
                 "phase": task.phase,
                 "scene_id": task.scene_id,
                 "active": task.active,
