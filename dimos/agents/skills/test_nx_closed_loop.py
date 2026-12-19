@@ -2322,6 +2322,40 @@ def test_failed_start_reports_terminal_reason_without_retrying() -> None:
     assert not skill._task.active
 
 
+def test_finished_task_releases_deadline_waiter() -> None:
+    skill = _context_skill()
+    skill.begin_context_turn("找扫把", 1, "a" * 64)
+    skill.start_navigation_task("扫把")
+    task = skill._task
+    waiter = threading.Thread(
+        target=NXClosedLoopNavigationSkillContainer._expire_task, args=(skill, task), daemon=True
+    )
+    waiter.start()
+    assert skill.finish_navigation_task("扫把可见", True)["status"] == "completed"
+    waiter.join(timeout=1)
+    assert not waiter.is_alive() and task.finished.is_set()
+    assert not skill._agent_spec.messages
+
+
+def test_segment_stop_failure_ends_search_before_next_image() -> None:
+    skill = _context_skill(nav=FakeNavigation(reached=False))
+    skill.begin_context_turn("找扫把", 1, "a" * 64)
+    skill.start_navigation_task("扫把")
+    task = skill._task
+    original_id = task.observation_id
+    skill._segment_timeout_sec = 0.05
+    skill._navigation_spec.cancel_goal = lambda: False
+    candidate = skill._add_candidate(task, "visual", 1.0, {
+        "pos_x": 1.0, "pos_y": 0.0, "coordinate_frame": "odom",
+    })
+    assert skill.navigate_to_candidate(candidate.candidate_id)["__dimos_yield_segment__"]
+    assert skill._agent_spec.event.wait(1)
+    assert task.phase == "failed" and task.last_result["stop_confirmed"] is False
+    assert task.observation_id == original_id and skill._context_stop_required
+    assert "现场接管" in skill._agent_spec.messages[-1].content[0]["text"]
+    assert len(skill._navigation_spec.goals) == 1
+
+
 def test_idle_without_confirmation_does_not_advance_context_route() -> None:
     skill = _context_skill(
         nav=ArrivedIdleRaceNavigation(),

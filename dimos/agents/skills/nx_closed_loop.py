@@ -121,6 +121,7 @@ class _Task:
     active: bool = True
     segment_active: bool = False
     cancel: threading.Event | None = None
+    finished: threading.Event = field(default_factory=threading.Event)
     observe_calls: int = 0
     last_observed_image_received_monotonic: float | None = None
     phase: str = "observing"
@@ -434,6 +435,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
 
     def _record_terminal(self, task: _Task) -> None:
         """Append one terminal record scoped to the selected scene and process session."""
+        task.finished.set()
         if task.ledger_written:
             return
         if task.context_scene:
@@ -687,7 +689,10 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             return json.dumps(matches, ensure_ascii=False) if matches else "当前会话没有匹配的历史记录。"
 
     def _expire_task(self, task: _Task) -> None:
-        time.sleep(max(0.0, task.deadline - time.monotonic()))
+        # A finished task can hold a large RGB frame. Release the timer's reference now,
+        # rather than retaining every frame until its original (possibly hour-long) deadline.
+        if task.finished.wait(max(0.0, task.deadline - time.monotonic())):
+            return
         with self._task_lock:
             if self._task is not task or not task.active:
                 return
@@ -701,13 +706,11 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             if task.cancel:
                 task.cancel.set()
             if task.segment_active:
-                try:
-                    self._cancel_goal()
-                except Exception:
-                    pass
+                if not self._try_stop_planner():
+                    task.last_result.update(stop_confirmed=False, reason="任务超时且停止未获确认，请现场接管。")
                 task.segment_active = False
             self._record_terminal(task)
-            self._send_agent_message(f"Task {task.task_id} terminal: task deadline expired.", None)
+            self._send_agent_message(f"Task {task.task_id} terminal: {task.last_result['reason']}", None)
 
     def _on_human_input(self, message: str) -> None:
         if message.strip():
@@ -978,7 +981,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             task.exploration_allowed = (
                 bool(direct_search) or any(word in text for word in positive)
             ) and not any(word in text for word in negative)
-        image = self._wait_for_post_result_image(task.started, threading.Event())
+        image = self._wait_for_post_result_image(task.started, task.finished)
         with self._task_lock:
             if self._valid_task() is not task:
                 return "Error: task cancelled or replaced."
@@ -1930,10 +1933,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                     raise RuntimeError("missing planner acknowledgement")
             except Exception as exc:
                 # Dispatch may have reached the planner even if its RPC response was lost.
-                try:
-                    stopped = self._cancel_goal() is True
-                except Exception:
-                    stopped = False
+                stopped = self._try_stop_planner()
                 task.segment_active = False
                 task.active = False
                 task.phase = "failed"
@@ -1956,16 +1956,17 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             segment_started = time.monotonic()
             remaining = min(self._segment_timeout_sec, task.deadline - segment_started)
             if remaining <= 0:
-                try:
-                    self._cancel_goal()
-                except Exception:
-                    pass
+                stopped = self._try_stop_planner()
                 cancel.set()
                 task.segment_active = False
                 task.active = False
                 task.phase = "failed"
                 task.last_result = {"status": "timed-out", "reason": "task deadline expired"}
+                if not stopped:
+                    task.last_result.update(stop_confirmed=False, reason="规划超时且停止未获确认，请现场接管。")
                 self._record_terminal(task)
+                if not stopped:
+                    return task.last_result["reason"]
                 return f"Task {task.task_id} stopped: task deadline expired during planning."
             worker = threading.Thread(
                 target=self._wait_for_segment,
@@ -2122,10 +2123,19 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 task.visited_frontiers.append((goal.position.x, goal.position.y))
             if result != "arrived":
                 result_time = time.monotonic()
-                try:
-                    self._cancel_goal()
-                except Exception:
-                    pass
+                if not self._try_stop_planner():
+                    # No observation, retry or next waypoint until the planner acknowledges stop.
+                    cancel.set()
+                    task.active = task.segment_active = False
+                    task.phase = "failed"
+                    task.last_result = {
+                        "status": "failed", "segment_id": task.segment_id, "stop_confirmed": False,
+                        "reason": f"{result}。导航停止未获确认，请现场接管。",
+                    }
+                    task.attempts.append(dict(task.last_result))
+                    self._record_terminal(task)
+                    self._send_agent_message(task.last_result["reason"], None)
+                    return
                 if result != "partial":
                     task.failed_candidates.append(task.candidate_id or "")
                     task.failed_positions.append((goal.position.x, goal.position.y))
@@ -2708,11 +2718,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
 
     def _finish_stop_error(self, task: _Task) -> str | None:
         """Never report completion when the planner did not acknowledge cancellation."""
-        try:
-            if self._cancel_goal() is True:
-                return None
-        except Exception:
-            logging.getLogger(__name__).warning("Planner stop failed during task completion")
+        if self._try_stop_planner():
+            return None
         message = "导航停止未获确认，请现场接管并检查运动状态。"
         task.phase = "failed"
         task.active = False
@@ -2944,6 +2951,13 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         with self._task_lock:
             if not getattr(self, "_context_memory_enabled", False):
                 self._turn_fenced = False
+
+    def _try_stop_planner(self) -> bool:
+        try:
+            return self._cancel_goal() is True
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Planner stop failed (%s)", type(exc).__name__)
+            return False
 
     def _cancel_goal(self) -> bool:
         try:
