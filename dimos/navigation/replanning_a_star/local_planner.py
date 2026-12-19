@@ -22,6 +22,7 @@ from typing import Literal, TypeAlias
 
 import numpy as np
 from reactivex import Subject
+from shapely.geometry import Polygon
 
 from dimos.core.global_config import GlobalConfig
 from dimos.core.resource import Resource
@@ -108,14 +109,18 @@ class LocalPlanner(Resource):
         with self._lock:
             self._current_odom = msg
 
-    def start_planning(self, path: Path, known_free_only: bool = False) -> None:
+    def start_planning(
+        self, path: Path, known_free_only: bool = False, *, forbidden: Polygon | None = None,
+    ) -> None:
         self.stop_planning()
 
         self._stop_planning_event = Event()
 
         with self._lock:
             self._path = path
-            self._path_clearance = PathClearance(self._global_config, self._path, known_free_only)
+            self._path_clearance = PathClearance(
+                self._global_config, self._path, known_free_only, forbidden,
+            )
             self._path_distancer = PathDistancer(self._path)
             self._pose_index = 0
             self._thread = Thread(
@@ -267,7 +272,7 @@ class LocalPlanner(Resource):
             angle_in_tolerance = abs(initial_yaw_error) < self._orientation_tolerance
             if angle_in_tolerance:
                 position_in_tolerance = (
-                    path.poses[0].position.distance(current_odom.position) < 0.01
+                    path.poses[-1].position.distance(current_odom.position) < 0.01
                 )
                 if position_in_tolerance:
                     new_state = "final_rotation"
@@ -293,25 +298,29 @@ class LocalPlanner(Resource):
                 self._report_stop(stop_event, "obstacle_found")
                 break
 
+            # Do not let an old worker alter a replacement route after a slow map check.
             with self._lock:
-                state: PlannerState = self._state
-
-            if state == "initial_rotation":
-                cmd_vel = self._compute_initial_rotation()
-            elif state == "path_following":
-                cmd_vel = self._compute_path_following()
-            elif state == "final_rotation":
-                cmd_vel = self._compute_final_rotation()
-            elif state == "arrived":
-                self._report_stop(stop_event, "arrived")
-                break
-            elif state == "idle":
-                cmd_vel = None
-
-            if cmd_vel is not None:
-                with self._lock:
-                    if stop_event.is_set():
-                        break
+                if stop_event.is_set() or path_clearance is not self._path_clearance:
+                    break
+                state = self._state
+                if not path_clearance.tracking_clear(self._current_odom):
+                    self._report_stop(stop_event, "obstacle_found")
+                    break
+                if state == "initial_rotation":
+                    cmd_vel = self._compute_initial_rotation()
+                elif state == "path_following":
+                    cmd_vel = self._compute_path_following()
+                elif state == "final_rotation":
+                    cmd_vel = self._compute_final_rotation()
+                elif state == "arrived":
+                    self._report_stop(stop_event, "arrived")
+                    break
+                else:
+                    break
+                if cmd_vel is None:
+                    self._report_stop(stop_event, "obstacle_found")
+                    break
+                if not stop_event.is_set():
                     self.cmd_vel.on_next(cmd_vel)
 
             elapsed = time.perf_counter() - start_time
@@ -321,7 +330,7 @@ class LocalPlanner(Resource):
         if stop_event.is_set():
             logger.info("Local planner loop exited due to stop event.")
 
-    def _compute_initial_rotation(self) -> Twist:
+    def _compute_initial_rotation(self) -> Twist | None:
         with self._lock:
             path = self._path
             current_odom = self._current_odom
@@ -353,7 +362,7 @@ class LocalPlanner(Resource):
 
         return path_distancer.get_distance_to_path(current_pos)
 
-    def _compute_path_following(self) -> Twist:
+    def _compute_path_following(self) -> Twist | None:
         with self._lock:
             path_distancer = self._path_distancer
             current_odom = self._current_odom
@@ -375,7 +384,11 @@ class LocalPlanner(Resource):
             self._pose_index = closest_index
 
         lookahead_point = path_distancer.find_lookahead_point(closest_index)
-
+        clearance = self._path_clearance
+        if clearance is None or not clearance.tracking_clear(
+            current_odom, (float(lookahead_point[0]), float(lookahead_point[1])),
+        ):
+            return None
         return self._controller.advance(lookahead_point, current_odom)
 
     def _compute_final_rotation(self) -> Twist:

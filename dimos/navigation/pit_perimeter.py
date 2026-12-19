@@ -2,7 +2,7 @@
 
 import math
 
-from shapely.geometry import LineString, Polygon
+from shapely.geometry import LineString, Point, Polygon
 
 
 def perimeter(boundary: list[list[float]], clearance: float, margin: float):
@@ -45,4 +45,6 @@ def safe_path(forbidden, points: list[tuple[float, float]]) -> bool:
         for p in points
     ):
         return False
+    if all(point == points[0] for point in points[1:]):
+        return Point(points[0]).disjoint(forbidden)
     return LineString(points).disjoint(forbidden)

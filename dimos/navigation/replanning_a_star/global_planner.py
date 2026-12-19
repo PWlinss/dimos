@@ -21,6 +21,7 @@ from dimos_lcm.std_msgs import Bool
 import numpy as np
 from reactivex import Subject
 from reactivex.disposable import CompositeDisposable
+from shapely.geometry import Polygon
 
 from dimos.core.global_config import GlobalConfig
 from dimos.core.resource import Resource
@@ -31,6 +32,7 @@ from dimos.msgs.geometry_msgs.Vector3 import Vector3
 from dimos.msgs.nav_msgs.OccupancyGrid import CostValues, OccupancyGrid
 from dimos.msgs.nav_msgs.Path import Path
 from dimos.navigation.base import NavigationState
+from dimos.navigation.pit_perimeter import safe_path
 from dimos.navigation.replanning_a_star.goal_validator import find_safe_goal
 from dimos.navigation.replanning_a_star.local_planner import LocalPlanner, StopMessage
 from dimos.navigation.replanning_a_star.min_cost_astar import min_cost_astar
@@ -96,7 +98,7 @@ class GlobalPlanner(Resource):
 
         self._global_config = global_config
         self._navigation_map = NavigationMap(self._global_config)
-        self._forbidden_polygon = None
+        self._forbidden_polygon: Polygon | None = None
         self._local_planner = LocalPlanner(
             self._global_config, self._navigation_map, self._goal_tolerance
         )
@@ -158,7 +160,6 @@ class GlobalPlanner(Resource):
     def _handle_goal_request(self, goal: PoseStamped, known_free_only: bool = False, forbidden_boundary=None) -> bool:
         forbidden = None
         if forbidden_boundary is not None:
-            from shapely.geometry import Polygon
             forbidden = Polygon(forbidden_boundary)
             if not known_free_only or not forbidden.is_valid or forbidden.is_empty or forbidden.area <= 0:
                 raise ValueError("invalid forbidden region")
@@ -312,6 +313,28 @@ class GlobalPlanner(Resource):
                 direct_outcome=direct_outcome,
             )
 
+    def _known_free_arrival(self) -> bool:
+        """Recheck the footprint even when the monitor short-circuits a near-goal replan."""
+        odom, goal = self._current_odom, self._current_goal
+        now = time.monotonic()
+        if (odom is None or goal is None or not odom.frame_id or odom.frame_id != goal.frame_id
+                or not 0 <= now - self._odom_received <= 0.75
+                or not 0 <= now - self._map_received <= 3.0):
+            return False
+        try:
+            grid = self._navigation_map.binary_costmap
+            points = [(p.position.x, p.position.y) for p in (odom, goal)]
+            return (
+                math.dist(*points) <= self._goal_tolerance
+                and known_free_path(
+                    grid, Path(frame_id=odom.frame_id, poses=[odom, goal]),
+                    self._global_config.robot_rotation_diameter / 2,
+                )
+                and (self._forbidden_polygon is None or safe_path(self._forbidden_polygon, points))
+            )
+        except (ValueError, TypeError, ArithmeticError):
+            return False
+
     def _cancel_goal(
         self,
         *,
@@ -325,6 +348,9 @@ class GlobalPlanner(Resource):
         with self._lock:
             if expected_direct is not None and self._direct_token is not expected_direct:
                 return
+            if arrived and self._known_free_only and not self._known_free_arrival():
+                logger.warning("Arrival no longer confirmed by fresh, known-free geometry.")
+                arrived = False
             was_direct = self._direct
             self._position_tracker.reset_data()
 
@@ -604,23 +630,35 @@ class GlobalPlanner(Resource):
         ):
             resampled_path.poses[-1].orientation = current_goal.orientation
 
-        if self._known_free_only and not known_free_path(
-            self._navigation_map.binary_costmap, resampled_path,
-            self._global_config.robot_rotation_diameter / 2,
-        ):
-            logger.warning("Smoothed path leaves known free space.")
-            return False
-
-        if self._forbidden_polygon is not None:
-            from dimos.navigation.pit_perimeter import safe_path
-            if not safe_path(self._forbidden_polygon, [(current_odom.position.x, current_odom.position.y)] + [(p.position.x, p.position.y) for p in resampled_path.poses]):
-                logger.warning("Smoothed path intersects the forbidden region.")
+        if self._known_free_only:
+            # The grid route can start at a cell centre. Include the physical approach
+            # without changing the route or initial orientation given to the controller.
+            if not resampled_path.poses or resampled_path.frame_id != current_odom.frame_id:
                 return False
+            approach = Path(
+                frame_id=resampled_path.frame_id, poses=[current_odom, *resampled_path.poses]
+            )
+            if not known_free_path(
+                self._navigation_map.binary_costmap, approach,
+                self._global_config.robot_rotation_diameter / 2,
+            ):
+                logger.warning("Approach or smoothed path leaves known free space.")
+                return False
+
+        if self._forbidden_polygon is not None and not safe_path(
+            self._forbidden_polygon,
+            [(current_odom.position.x, current_odom.position.y)]
+            + [(p.position.x, p.position.y) for p in resampled_path.poses],
+        ):
+            logger.warning("Smoothed path intersects the forbidden region.")
+            return False
 
         self.path.on_next(resampled_path)
 
         if self._known_free_only:
-            self._local_planner.start_planning(resampled_path, known_free_only=True)
+            self._local_planner.start_planning(
+                resampled_path, known_free_only=True, forbidden=self._forbidden_polygon,
+            )
         else:
             self._local_planner.start_planning(resampled_path)
         return True

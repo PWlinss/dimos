@@ -12,17 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from itertools import pairwise
+import math
 from threading import RLock
 
 import cv2
-import math
 import numpy as np
 from numpy.typing import NDArray
+from shapely.geometry import Polygon
 
 from dimos.core.global_config import GlobalConfig
 from dimos.mapping.occupancy.path_mask import make_path_mask
+from dimos.msgs.geometry_msgs import PoseStamped
 from dimos.msgs.nav_msgs import Path
 from dimos.msgs.nav_msgs.OccupancyGrid import CostValues, OccupancyGrid
+from dimos.navigation.pit_perimeter import safe_path
 from dimos.utils.logging_config import setup_logger
 
 logger = setup_logger()
@@ -40,12 +44,18 @@ def known_free_blocked(costmap: OccupancyGrid, radius: float) -> NDArray[np.uint
 
 def known_free_path(costmap: OccupancyGrid, path: Path, radius: float) -> bool:
     """Check the complete swept circular footprint against known free cells."""
-    if not path.poses or not path.frame_id or path.frame_id != costmap.frame_id:
+    if (not path.poses or not path.frame_id or path.frame_id != costmap.frame_id
+            or not math.isfinite(radius) or radius < 0
+            or not math.isfinite(costmap.resolution) or costmap.resolution <= 0):
         return False
     r = math.ceil(radius / costmap.resolution) + 1
     points = []
     for pose in path.poses:
+        if not math.isfinite(pose.position.x) or not math.isfinite(pose.position.y):
+            return False
         point = costmap.world_to_grid(pose.position)
+        if not math.isfinite(point.x) or not math.isfinite(point.y):
+            return False
         x, y = round(point.x), round(point.y)
         if x - r < 0 or y - r < 0 or x + r >= costmap.width or y + r >= costmap.height:
             return False
@@ -58,7 +68,7 @@ def known_free_path(costmap: OccupancyGrid, path: Path, radius: float) -> bool:
     local = [(x - x0, y - y0) for x, y in points]
     for point in local:
         cv2.circle(mask, point, r, 1, -1)
-    for a, b in zip(local, local[1:]):
+    for a, b in pairwise(local):
         cv2.line(mask, a, b, 1, 2 * r + 1)
     return bool(np.all(costmap.grid[y0:y1, x0:x1][mask != 0] == CostValues.FREE))
 
@@ -76,9 +86,13 @@ class PathClearance:
     _path: Path
     _pose_index: int
 
-    def __init__(self, global_config: GlobalConfig, path: Path, known_free_only: bool = False) -> None:
+    def __init__(
+        self, global_config: GlobalConfig, path: Path, known_free_only: bool = False,
+        forbidden: Polygon | None = None,
+    ) -> None:
         self._global_config = global_config
         self._known_free_only = known_free_only
+        self._forbidden = forbidden
         self._path = path
         self._pose_index = 0
         self._lock = RLock()
@@ -86,6 +100,30 @@ class PathClearance:
     def update_costmap(self, costmap: OccupancyGrid) -> None:
         with self._lock:
             self._costmap = costmap
+
+    def tracking_clear(
+        self, odom: PoseStamped | None, target: tuple[float, float] | None = None,
+    ) -> bool:
+        """Validate the controller's actual straight lookahead, including the current footprint."""
+        if not self._known_free_only and self._forbidden is None:
+            return True
+        with self._lock:
+            costmap = self._costmap
+        if costmap is None or odom is None or odom.frame_id != self._path.frame_id:
+            return False
+        start = (odom.position.x, odom.position.y)
+        end = target if target is not None else start
+        if not all(math.isfinite(v) for v in (*start, *end)):
+            return False
+        if self._forbidden is not None and not safe_path(self._forbidden, [start, end]):
+            return False
+        poses = [odom]
+        if end != start:
+            poses.append(PoseStamped(position=(*end, odom.position.z), frame_id=odom.frame_id))
+        return known_free_path(
+            costmap, Path(frame_id=odom.frame_id, poses=poses),
+            self._global_config.robot_rotation_diameter / 2,
+        )
 
     def update_pose_index(self, index: int) -> None:
         with self._lock:

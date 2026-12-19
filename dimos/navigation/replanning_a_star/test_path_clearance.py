@@ -13,13 +13,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from threading import Event
+from typing import Any
+
 import numpy as np
+import pytest
+from shapely.geometry import box
 
 from dimos.core.global_config import global_config
-from dimos.msgs.geometry_msgs import Pose
-from dimos.msgs.geometry_msgs import PoseStamped
+from dimos.msgs.geometry_msgs import Pose, PoseStamped, Vector3
 from dimos.msgs.nav_msgs import CostValues, OccupancyGrid, Path
-from dimos.navigation.replanning_a_star.path_clearance import PathClearance
+import dimos.navigation.replanning_a_star.global_planner as planning
+from dimos.navigation.replanning_a_star.global_planner import GlobalPlanner
+from dimos.navigation.replanning_a_star.local_planner import LocalPlanner
+from dimos.navigation.replanning_a_star.navigation_map import NavigationMap
+from dimos.navigation.replanning_a_star.path_clearance import PathClearance, known_free_path
 
 
 def test_path_clearance_treats_occupied_path_mask_as_obstacle_ahead() -> None:
@@ -44,10 +52,6 @@ def test_path_clearance_treats_occupied_path_mask_as_obstacle_ahead() -> None:
 
 
 def test_known_free_route_rejects_unknown_shortcut_and_new_unknown() -> None:
-    from dimos.navigation.replanning_a_star.global_planner import GlobalPlanner
-    from dimos.navigation.replanning_a_star.path_clearance import known_free_path
-    from dimos.msgs.geometry_msgs import Vector3
-
     grid = np.zeros((60, 80), dtype=np.int8)
     grid[20:40, 35:45] = CostValues.UNKNOWN
     costmap = OccupancyGrid(grid=grid, resolution=0.1)
@@ -69,8 +73,101 @@ def test_known_free_route_rejects_unknown_shortcut_and_new_unknown() -> None:
 
 
 def test_known_free_path_rejects_mismatched_frame() -> None:
-    from dimos.navigation.replanning_a_star.path_clearance import known_free_path
-
     costmap = OccupancyGrid(grid=np.zeros((30, 30), dtype=np.int8), resolution=0.1, frame_id="map")
     path = Path(frame_id="other", poses=[PoseStamped(position=(1, 1, 0))])
     assert not known_free_path(costmap, path, 0.3)
+
+
+def _point(x: float, y: float) -> PoseStamped:
+    return PoseStamped(position=(x, y, 0.0), frame_id="world")
+
+
+def _open_grid() -> OccupancyGrid:
+    return OccupancyGrid(grid=np.zeros((100, 100), dtype=np.int8), resolution=0.05, frame_id="world")
+
+
+def test_known_free_path_includes_connection_to_first_waypoint(monkeypatch: Any) -> None:
+    planner = GlobalPlanner(global_config)
+    grid = _open_grid()
+    grid.grid[40, 40] = CostValues.UNKNOWN
+    planner.handle_global_costmap(grid)
+    planner.handle_odom(_point(1, 2))
+    path = Path(frame_id="world", poses=[_point(3, 2), _point(4, 2)])
+    monkeypatch.setattr(planner, "_find_wide_path", lambda *_: path)
+    monkeypatch.setattr(planning, "smooth_resample_path", lambda *_: path)
+    calls = []
+    monkeypatch.setattr(planner._local_planner, "start_planning", lambda *a, **kw: calls.append(kw))
+    assert not planner.handle_goal_request(_point(4, 2), known_free_only=True)
+    assert not calls
+    grid.grid[40, 40] = CostValues.FREE
+    boundary = [(1, 3), (2, 3), (2, 4), (1, 4)]
+    assert planner.handle_goal_request(_point(4, 2), True, boundary)
+    assert calls[0]["forbidden"].equals(box(1, 3, 2, 4))
+    assert len(path.poses) == 2
+
+
+@pytest.mark.parametrize("fault", ["none", "unknown", "forbidden", "old_map", "old_pose", "far"])
+def test_strict_arrival_checks_the_last_pose_even_on_monitor_shortcut(fault: str) -> None:
+    planner = GlobalPlanner(global_config)
+    grid = _open_grid()
+    planner.handle_odom(_point(2, 2))
+    planner.handle_global_costmap(grid)
+    planner._current_goal = _point(3 if fault == "far" else 2, 2)
+    planner._known_free_only = True
+    if fault == "unknown":
+        grid.grid[40, 40] = CostValues.UNKNOWN
+    if fault == "forbidden":
+        planner._forbidden_polygon = box(2, 2, 3, 3)
+    if fault == "old_map":
+        planner._map_received -= 4
+    if fault == "old_pose":
+        planner._odom_received -= 1
+    planner.cancel_goal(arrived=True)
+    assert planner.is_goal_reached() is (fault == "none")
+
+
+@pytest.mark.parametrize("fault", ["unknown", "inside", "touch", "frame", "nan"])
+def test_local_clearance_rechecks_actual_segment(fault: str) -> None:
+    grid = _open_grid()
+    path = Path(frame_id="world", poses=[_point(1, 1), _point(3, 1)])
+    clearance = PathClearance(global_config, path, True, box(1.5, 2, 2.5, 3))
+    clearance.update_costmap(grid)
+    assert clearance.tracking_clear(_point(1, 1), (3.0, 1.0))
+    start = _point(1, 2 if fault == "touch" else 1)
+    if fault == "unknown":
+        grid.grid[20, 40] = CostValues.UNKNOWN
+    elif fault == "inside":
+        assert not clearance.tracking_clear(_point(2, 2.5))
+        return
+    elif fault == "frame":
+        start.frame_id = "other"
+    elif fault == "nan":
+        start.position.x = float("nan")
+    assert not clearance.tracking_clear(start, (3.0, start.position.y))
+
+
+@pytest.mark.parametrize("blocked", [True, False])
+def test_aligned_first_point_tracks_last_and_cannot_cut_a_corner(blocked: bool) -> None:
+    grid = _open_grid()
+    nav_map = NavigationMap(global_config)
+    nav_map.update(grid)
+    local = LocalPlanner(global_config, nav_map, 0.2)
+    start = _point(1, 1)
+    # Both edges avoid the box, but the 0.5 m lookahead chord passes through it.
+    path = Path(frame_id="world", poses=[start, _point(1.25, 1), _point(1.25, 2)])
+    forbidden = box(1.08, 1.08, 1.18, 1.18) if blocked else None
+    local.handle_odom(start)
+    stopped: list[str] = []
+    commands = []
+    ready = Event()
+    local.stopped_navigating.subscribe(lambda reason: (stopped.append(reason), ready.set()))
+    local.cmd_vel.subscribe(lambda cmd: (commands.append(cmd), ready.set()) if cmd.linear.x else None)
+    try:
+        local.start_planning(path, known_free_only=True, forbidden=forbidden)
+        assert ready.wait(2)
+        if blocked:
+            assert stopped == ["obstacle_found"] and not commands
+        else:
+            assert commands and not stopped
+    finally:
+        local.stop_planning()
