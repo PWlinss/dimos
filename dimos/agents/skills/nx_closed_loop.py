@@ -152,6 +152,8 @@ class _Task:
     travelled_distance: float = 0.0
     failed_positions: list[tuple[float, float]] = field(default_factory=list)
     visited_frontiers: list[tuple[float, float]] = field(default_factory=list)
+    reached_views: list[_Candidate] = field(default_factory=list)
+    stop_on_failure: bool = False
     exploration_allowed: bool = False
     recoveries: int = 0
     visual_target: tuple[float, float, float] | None = None
@@ -196,6 +198,15 @@ class _Task:
             "patrol_total": len(self.patrol_template[0]),
             "patrol_return_home": self.patrol_return_home,
         }
+
+    def visited_view(self, candidate: _Candidate) -> bool:
+        """A new memory search can assign another ID to the same observation pose."""
+        return any(
+            candidate.frame_id == old.frame_id
+            and math.hypot(candidate.x - old.x, candidate.y - old.y) <= 0.10
+            and abs(math.remainder(candidate.yaw - old.yaw, math.tau)) <= 0.10
+            for old in self.reached_views
+        )
 
     def confirmed_arrival(self) -> bool:
         """A nearby idle pose or a partial segment is not a planner acknowledgement."""
@@ -1032,6 +1043,10 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             if task is None:
                 return "Error: a navigation task has already started for the current user request."
             task.goal_type = goal_type
+            task.stop_on_failure = bool(re.search(
+                r"(?:若|如果)?(?:路径受阻|(?:定位或导航|定位|导航)失败)[，,]?\s*(?:就|请)?(?:停止|停下)",
+                text,
+            ))
             if goal_type == "object" and not pit_patrol:
                 task.observation_name = observation_name
             task.relative_request = _is_relative_request(self._last_human_input)
@@ -1479,15 +1494,26 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 reason = result.get("reason", "visual localization failed")
                 task.attempts.append({"source": "visual", "status": "rejected", "reason": reason,
                                       "observation_id": observation_id, "image_point": sample})
+                if isinstance(result.get("depth_support"), dict):
+                    task.attempts[-1]["depth_support"] = result["depth_support"]
                 trace("visual_rejected", task.context_owner, task.input_generation,
                       task_id=task.task_id, attempt=task.attempts[-1])
                 if reason == "map_stale":
                     return self._close_without_motion(task, "Error: map_stale; no motion sent.")
                 if reason == "no_target_surface":
                     task.unsupported_image_points.add(sample)
-                    if not recover_depth or len(task.unsupported_image_points) < 2:
-                        return ("Error: no_target_surface; no motion sent. Try another solid part of the "
-                                "same object once, or choose a safe viewpoint if exploration is authorized.")
+                    if task.stop_on_failure and "定位" in self._last_human_input and re.search(
+                        r"定位(?:或导航)?失败[，,]?\s*(?:就|请)?(?:停止|停下)", self._last_human_input
+                    ):
+                        return self._close_without_motion(task, "no_target_surface：未确认目标深度，已按要求停止。")
+                    if len(task.unsupported_image_points) < 2:
+                        return ("Error: no_target_surface; no motion sent. Retry once on a different solid "
+                                "part of this object, away from floor, edges and occluders. Never repeat "
+                                "an arrived viewpoint. If uncertain, finish_navigation_task(success=False).")
+                    if not recover_depth:
+                        return self._close_without_motion(
+                            task, "no_target_surface：同帧两个选点均缺少可靠深度，未下发移动。"
+                        )
                 else:
                     return f"Error: {reason}; no motion sent."
             # Fetch candidates outside the task lock. Never move automatically on a depth failure.
@@ -1708,7 +1734,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             for row in exact:
                 metadata = self._exact_tag_metadata(query.strip(), row, prefer_session=task.context_action not in ("revisit", "home"))
                 candidate = self._add_candidate(task, "saved_location", 1.0, metadata)
-                if candidate:
+                if candidate and not task.visited_view(candidate):
                     candidates.append(candidate)
             for row in rows or []:
                 if isinstance(row, dict):
@@ -1718,7 +1744,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                     candidate = self._add_candidate(
                         task, "visual_memory", self._score(row), self._metadata(row)
                     )
-                    if candidate:
+                    if candidate and not task.visited_view(candidate):
                         candidates.append(candidate)
                         thumbnail = previews.get(row.get("id"))
                         if thumbnail and not fresh_search:
@@ -1961,6 +1987,12 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 return "Error: approach requires new visual localization."
             if task.segment_active:
                 return "Error: a navigation segment is already active."
+            if candidate.source in ("visual_memory", "saved_location", "visual") and task.visited_view(candidate):
+                trace("viewpoint_rejected", task.context_owner, task.input_generation,
+                      task_id=task.task_id, candidate_id=candidate_id, reason="already_reached")
+                return ("Error: already_reached; no motion sent. This viewpoint was reached in this task. "
+                        "Use a different supported visual point or another unvisited viewpoint, "
+                        "or finish_navigation_task(success=False). Do not cancel to switch viewpoints.")
             if task.context_action in ("home", "revisit") or (
                 task.context_scene and (task.patrol or candidate.source == "saved_location")
             ):
@@ -2139,6 +2171,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         last_progress = started
         turn_yaw = initial.orientation.to_euler().z if initial else None
         turn_progress = 0.0
+        best_final_yaw_error: float | None = None
         travelled = 0.0
         planner_confirmed_arrival = False
         while time.monotonic() < end:
@@ -2177,7 +2210,14 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 if best_distance - distance >= 0.1:
                     best_distance, last_progress = distance, time.monotonic()
                 yaw = current.orientation.to_euler().z
-                if (state == NavigationState.FOLLOWING_PATH.value or task.source == "relative") and turn_yaw is not None:
+                if task.source != "relative" and distance <= 0.25:
+                    # Near the destination, count convergence, not repeated yaw oscillations.
+                    error = abs(math.remainder(goal.orientation.to_euler().z - yaw, math.tau))
+                    if best_final_yaw_error is None or best_final_yaw_error - error >= 0.03:
+                        best_final_yaw_error = error
+                        last_progress = time.monotonic()
+                    turn_yaw = yaw
+                elif (state == NavigationState.FOLLOWING_PATH.value or task.source == "relative") and turn_yaw is not None:
                     delta = abs(math.atan2(math.sin(yaw - turn_yaw), math.cos(yaw - turn_yaw)))
                     if delta >= 0.05:
                         turn_yaw = yaw
@@ -2192,6 +2232,9 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                     and time.monotonic() - last_progress >= self._no_progress_sec
                 ):
                     result, result_time = "failed: no progress", time.monotonic()
+                    trace("progress_timeout", task.context_owner, task.input_generation,
+                          task_id=task.task_id, segment_id=task.segment_id, planner_state=state,
+                          distance_m=distance, best_final_yaw_error_rad=best_final_yaw_error)
                     break
             if reached:
                 result_time = time.monotonic()
@@ -2266,7 +2309,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 if result != "partial":
                     task.failed_candidates.append(task.candidate_id or "")
                     task.failed_positions.append((goal.position.x, goal.position.y))
-                    if task.perimeter_route:
+                    if task.perimeter_route or task.stop_on_failure:
                         terminal_failure = True
                     elif task.pit_patrol and task.source == "frontier" and result in ("failed", "failed: no progress"):
                         task.phase = "recovering"
@@ -2332,6 +2375,12 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                     result = f"failed: step budget exhausted after {result}"
                 observation_id = self._freeze_observation(task, image)
                 current = self._latest_odom
+                if (full_reached and planner_confirmed_arrival and task.goal_type == "object"
+                        and not task.pit_patrol and not task.patrol and not task.relative_request
+                        and task.source in ("visual_memory", "saved_location", "visual")):
+                    candidate = self._candidates.get(task.candidate_id or "")
+                    if candidate is not None:
+                        task.reached_views.append(candidate)
                 progress = remaining = None
                 if current is not None:
                     progress = math.hypot(
@@ -2358,6 +2407,10 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                     "reason": result,
                     "start_pose": task.segment_start,
                     "final_pose": pose,
+                    "goal_yaw_error_rad": (
+                        math.remainder(goal.orientation.to_euler().z - current.orientation.to_euler().z,
+                                       math.tau) if current is not None else None
+                    ),
                     "path_progress": None,
                     "displacement": progress,
                     "yaw_delta_rad": (math.atan2(
@@ -3175,11 +3228,12 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
 
     @skill
     def stop_navigation(self) -> str:
-        """Stop the planner, including map-click goals, and cancel the active task."""
+        """Terminal cancellation, including map clicks. Never use to change viewpoint or retry."""
         with self._task_lock:
             if _tool_generation.get() is not None and not self._context_turn_current():
                 return "Error: navigation turn was cancelled or superseded."
-            return self._stop_navigation(stop_planner=True)
+            reason = "agent cancelled" if _tool_generation.get() is not None else "user cancelled"
+            return self._stop_navigation(stop_planner=True, reason=reason)
 
     @skill
     def get_navigation_state(self) -> str:

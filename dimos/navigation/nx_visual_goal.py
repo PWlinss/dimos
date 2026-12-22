@@ -30,6 +30,10 @@ import numpy as np
 
 
 class VisualGoalError(ValueError):
+    def __init__(self, reason: str, **diagnostics: int) -> None:
+        super().__init__(reason)
+        self.diagnostics = diagnostics
+
     @property
     def reason(self) -> str:
         return str(self)
@@ -154,7 +158,8 @@ def resolve_visual_goal(
     anchor = None
     for radius in (4, 8, 12, 16):
         indices = np.flatnonzero(distance <= radius)
-        if len(indices) < 3:
+        support = 0
+        if not len(indices):
             continue
         cutoff = np.quantile(depth[indices], 0.25) + 0.15
         selected = indices[depth[indices] <= cutoff]
@@ -162,15 +167,20 @@ def resolve_visual_goal(
         selected = selected[in_base[:, 2] > calibration.ground_z_base + 0.12]
         if anchor is not None:
             selected = selected[np.abs(depth[selected] - anchor) <= 0.15]
-        if len(selected) >= 3:
+        support = len(selected)
+        if support >= 3:
             break
         if anchor is None:
             # Widen only around an existing foreground return, never onto a distant wall.
             if not len(selected):
-                raise VisualGoalError("no_target_surface")
+                raise VisualGoalError(
+                    "no_target_surface", radius_px=radius, projected=len(indices), supported=0
+                )
             anchor = float(np.min(depth[selected]))
     else:
-        raise VisualGoalError("no_target_surface")
+        raise VisualGoalError(
+            "no_target_surface", radius_px=radius, projected=len(indices), supported=support
+        )
     target = np.median(points[selected], axis=0)
     base = _rigid(odom_from_base)[:3, 3]
     delta = target[:2] - base[:2]

@@ -1158,6 +1158,81 @@ def test_deadline_sends_one_terminal_callback_without_motion() -> None:
     assert skill.get_navigation_snapshot()["phase"] == "failed"
 
 
+def test_arrived_memory_view_blocks_replay_after_no_depth_but_not_partial() -> None:
+    skill = _context_skill()
+    skill.begin_context_turn("请靠近木质抽屉柜，若路径受阻则停下。本轮不保存观察点。", 1, "a" * 64)
+    skill.start_navigation_task("木质抽屉柜")
+    task = skill._task
+    pose = {"pos_x": 1, "pos_y": 0, "rot_z": 3.13, "coordinate_frame": "odom"}
+    candidate = skill._add_candidate(task, "visual_memory", 1.0, pose)
+    task.last_result = {"status": "partial"}
+    assert skill.navigate_to_candidate(candidate.candidate_id)["__dimos_yield_segment__"]
+    assert skill._agent_spec.event.wait(1)
+    assert task.confirmed_arrival()
+    skill._visual_goal = SimpleNamespace(locate_visual_goal=lambda *_: {
+        "ok": False, "reason": "no_target_surface", "depth_support": {"supported": 1},
+    })
+    obs = task.observation_id
+    assert "no_target_surface" in skill.navigate_to_visual_point(obs, [0.78, 0.55])
+    assert task.attempts[-1]["depth_support"]["supported"] == 1
+    assert "already_reached" in skill.navigate_to_candidate(candidate.candidate_id)
+    clone = skill._add_candidate(task, "visual_memory", 1.0, dict(pose, rot_z=-3.13))
+    assert "already_reached" in skill.navigate_to_candidate(clone.candidate_id)
+    assert "no_target_surface" in skill.navigate_to_visual_point(obs, [0.79, 0.59])
+    assert task.phase == "failed" and not task.active
+    assert task.steps == len(skill._navigation_spec.goals) == 1
+    assert not skill._spatial_memory.saved_observations
+
+
+def test_stop_on_localization_failure_never_explores() -> None:
+    skill = _context_skill()
+    skill.begin_context_turn("找扫把，如果定位或导航失败，请停止并报告具体原因。", 1, "a" * 64)
+    skill.start_navigation_task("扫把")
+    skill._visual_goal = SimpleNamespace(locate_visual_goal=lambda *_: {
+        "ok": False, "reason": "no_target_surface",
+    })
+    args = [skill._task.observation_id, [0.5, 0.5]]
+    reply = skill.invoke_context_skill(1, "navigate_to_visual_point", args, {})
+    assert reply["status"] == "failed" and "no_target_surface" in reply["message"]
+    assert not skill._navigation_spec.goals
+
+
+def test_agent_stop_is_terminal_and_attributed() -> None:
+    skill = _context_skill()
+    skill.begin_context_turn("找扫把", 1, "a" * 64)
+    skill.start_navigation_task("扫把")
+    result = skill.invoke_context_skill(1, "stop_navigation", [], {})
+    assert "cancelled" in result and not skill._task.active
+    assert skill._task.last_result["terminal_reason"] == "agent cancelled"
+    assert skill._navigation_spec.cancel_count == 1
+
+
+@pytest.mark.parametrize("converging", [True, False])
+def test_final_turn_watchdog_requires_reduced_angle_error(monkeypatch: Any, converging: bool) -> None:
+    skill = _context_skill(nav=FakeNavigation(reached=False))
+    skill.begin_context_turn("find chair", 1, "a" * 64)
+    task = skill._new_task("chair")
+    task.deadline = 20.0
+    task.segment_active = True
+    clock = [0.0]
+    skill._turn_grace_sec = skill._no_progress_sec = 1.0
+    skill._odom_error = lambda: None
+    monkeypatch.setattr("dimos.agents.skills.nx_closed_loop.time.monotonic", lambda: clock[0])
+    goal = PoseStamped(frame_id="odom", position=Vector3(0, 0, 0),
+                       orientation=Quaternion.from_euler(Vector3(0, 0, 1.0)))
+
+    def advance(seconds: float) -> None:
+        clock[0] += seconds
+        yaw = clock[0] * 0.06 if converging else (0.1 if round(clock[0] * 5) % 2 else 0.0)
+        skill._latest_odom.orientation = Quaternion.from_euler(Vector3(0, 0, yaw))
+
+    task.cancel = threading.Event()
+    monkeypatch.setattr(task.cancel, "wait", advance)
+    skill._wait_for_segment(task, goal, 1, True, task.cancel, 0.0, 3.0)
+    assert (clock[0] >= 3.0) == converging
+    assert not task.confirmed_arrival()
+
+
 def test_no_progress_recovers_once_with_new_goal_and_original_budget() -> None:
     nav = FakeNavigation(reached=False)
     skill = _skill(

@@ -268,16 +268,18 @@ then report the observed surroundings and outcome. If wording is unsupported, re
 Do not use visual, memory, or frontier goals for relative motion.
 If the object is visible, choose normalized image coordinates [u,v] and call
 navigate_to_visual_point with that observation_id. Never invent object coordinates or depth.
-After no_target_surface, choose a different safe viewpoint in the same task or finish with failure.
-Do not repeat that image point, call stop_navigation to switch viewpoints, or start a second task.
+After no_target_surface follow the tool result. If permitted, retry once on another solid
+part of the object away from occlusion, or finish_navigation_task(success=False, reason=...).
+Never repeat an already reached viewpoint. stop_navigation always cancels the whole task.
+Do not use it to switch viewpoints, recover, or start a second task.
 For an ordinary named saved place use search_memory. For an explicit exploration, search,
 or request to go somewhere unvisited, if the target is unseen use search_frontiers first.
 Historical poses are viewpoints,
 not object positions. Select a candidate and use navigate_to_candidate; do not infer success.
 Wait for the asynchronous segment result and its fresh image; do not poll or start overlapping
 segments. Each result identifies its task, segment and observation. After a safe partial
-segment inspect the latest image; if the object is reached, finish with success and a reason,
-otherwise continue autonomously to the same candidate_id. Search for a different candidate only
+segment inspect the latest image and continue to the same candidate_id if safe. Partial
+arrival cannot complete an approach. Search for a different candidate only
 when the current one is unsuitable. Never retry an unchanged failed target. Do not wait for
 user input to continue a safe partial segment. Respect task and recovery budgets.
 After arrival at a historical viewpoint, inspect the new image and assess whether the object

@@ -283,8 +283,13 @@ class NxVisualGoalModule(Module):
                 reachable,
                 standoff=standoff,
             )
-        except (VisualGoalError, ValueError, TypeError, KeyError) as exc:
-            return fail(str(exc) if isinstance(exc, VisualGoalError) else "geometry_input_invalid")
+        except VisualGoalError as exc:
+            failure = fail(exc.reason)
+            if exc.diagnostics:
+                failure["depth_support"] = exc.diagnostics
+            return failure
+        except (ValueError, TypeError, KeyError):
+            return fail("geometry_input_invalid")
         x, y, goal_yaw = goal.observation_pose
         return {
             "ok": True,

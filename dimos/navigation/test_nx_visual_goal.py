@@ -51,6 +51,15 @@ def test_widen_sparse_surface_only_at_original_depth():
         solve(sparse + [[4, 0.24, 0]] * 12)
 
 
+def test_two_foreground_returns_must_not_snap_to_dense_background() -> None:
+    sparse = [[2, 0, 0], [2, 0.01, 0]]
+    background = [[4, 0.24, 0]] * 12
+    with pytest.raises(VisualGoalError, match="no_target_surface") as error:
+        solve(sparse + background)
+    assert error.value.diagnostics == {"radius_px": 16, "projected": 14, "supported": 2}
+    assert solve(sparse + background + [[2, 0.12, 0]]).target_distance == pytest.approx(np.hypot(2, 0.01))
+
+
 def test_invalid_or_missing_inputs():
     with pytest.raises(VisualGoalError, match="no_point_cloud"):
         solve([])
