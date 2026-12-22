@@ -322,6 +322,42 @@ def test_direct_saved_place_rechecked_before_sending_goal() -> None:
     assert not skill._task.active and not skill._navigation_spec.goals
 
 
+@pytest.mark.parametrize(("text", "goal"), [
+    ("请自主移动到木质抽屉柜正面附近，寻找一个能够清晰观察三层抽屉及把手的位置。"
+     "尽量使抽屉柜完整地位于相机画面中央，避免桌椅遮挡。到达后停下，"
+     "使用最新相机画面评估当前位置是否适合检查每层抽屉的开合状态。暂时不要保存观察点。",
+     "木质抽屉柜"),
+    ("请自主寻找扫把，到达能够清晰观察扫把的位置后停下，使用到达后的最新相机画面确认目标，"
+     "并告诉我识别依据。如果定位或导航失败，请停止并报告具体原因。", "扫把"),
+    ("靠近木质抽屉柜，若导航失败，请停下。本轮不要保存观察点。", "木质抽屉柜"),
+])
+def test_object_action_scopes_save_and_conditional_stop(text: str, goal: str) -> None:
+    skill = _context_skill()
+    skill.begin_context_turn(text, 1, "a" * 64)
+    assert skill._context_action == "direct"
+    assert skill.start_navigation_task(goal)["__dimos_tool_image__"]
+    assert not skill._task.observation_name
+    assert not skill._navigation_spec.goals
+    skill.tag_location("观察点")
+    assert not skill._spatial_memory.saved_observations
+
+
+@pytest.mark.parametrize("text", [
+    "靠近木质抽屉柜，请停止。暂时不要保存观察点。",
+    "寻找木质抽屉柜，禁止移动。若导航失败，请停止并报告具体原因。",
+    "靠近木质抽屉柜，不要保存观察点，也不要动。",
+    "前往木质抽屉柜，保持原地不动。暂时不要保存观察点。",
+    "寻找木质抽屉柜，取消。若导航失败，请停止。",
+    "暂时不要保存观察点。",
+    "靠近木质抽屉柜，若导航失败，请停止，然后前往大厅。",
+])
+def test_explicit_stop_is_never_a_navigation_modifier(text: str) -> None:
+    skill = _context_skill()
+    skill.begin_context_turn(text, 1, "a" * 64)
+    assert "明确授权" in skill.start_navigation_task("木质抽屉柜")
+    assert not skill._navigation_spec.goals
+
+
 def test_current_view_is_separate_from_search_or_historical_recall() -> None:
     skill = _context_skill()
     owner = "a" * 64

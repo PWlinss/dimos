@@ -77,6 +77,17 @@ def is_progress_query(text: str) -> bool:
 
 _SEARCH = re.compile(r"^(?:(?:自主|自动|现在|再|重新|先)\s*){0,2}(?:寻找|搜寻|搜索|查找|找|(?:find|search|seek)\b)")
 
+# Only these complete, trailing modifiers qualify an explicit object request.
+# Keep the original text intact for save checks and all downstream tools.
+_NO_SAVE_SUFFIX = re.compile(
+    r"[，,。；;]\s*(?:本轮|暂时|本次)?\s*(?:请)?(?:不要|不用|不必|无需|不|禁止|别)\s*"
+    r"(?:自动)?保存观察点$"
+)
+_FAILURE_STOP_SUFFIX = re.compile(
+    r"[，,。；;]\s*(?:如果|若)(?:定位或导航|导航|定位)失败[，,]\s*"
+    r"(?:请)?(?:停止|停下)(?:并报告(?:具体)?原因)?$"
+)
+
 
 def is_search_request(text: str) -> bool:
     """Detect an explicit search verb only after normal authorization checks."""
@@ -132,6 +143,11 @@ def _search_intent(request: str) -> str:
 def context_action(text: str) -> str:
     """Select a supported current action. Historical language alone never authorizes one."""
     request = command(text)
+    if _SEARCH.match(request) or re.match(
+        r"^(?:(?:自主|自动|现在|再|重新|先)\s*){0,2}(?:移动到|靠近|接近|前往)", request
+    ):
+        request = _NO_SAVE_SUFFIX.sub("", request)
+        request = _FAILURE_STOP_SUFFIX.sub("", request)
     if _STOP.search(request) or _NEGATE.search(request):
         return "blocked"
     if _MEMORY_ONLY.search(request) or is_progress_query(text):
