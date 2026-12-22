@@ -1279,6 +1279,213 @@ def test_arrived_memory_view_blocks_replay_after_no_depth_but_not_partial() -> N
     assert not skill._spatial_memory.saved_observations
 
 
+def _live_drawer(source: str = "visual_memory") -> tuple[NXClosedLoopNavigationSkillContainer, str]:
+    skill = _context_skill()
+    skill._scan_lock = threading.Lock()
+    skill._live_search_enabled = True
+    skill._segment_timeout_sec = 3.0
+    skill._max_odom_age_sec = 4.0
+    nav = skill._navigation_spec
+    nav.on_goal = lambda _: setattr(nav, "reached", False)
+    skill.begin_context_turn("请自主寻找木质抽屉柜", 1, "a" * 64)
+    assert skill.start_navigation_task("木质抽屉柜")["__dimos_tool_image__"]
+    assert skill._task.live_search
+    candidate = skill._add_candidate(skill._task, source, 0.267, {
+        "pos_x": 1.99, "pos_y": -1.32, "rot_z": 0.52, "coordinate_frame": "odom",
+    })
+    assert candidate
+    return skill, candidate.candidate_id
+
+
+@pytest.mark.parametrize("source", ["visual_memory", "saved_location", "frontier"])
+def test_search_live_view_precedes_history_and_frontier(monkeypatch: Any, source: str) -> None:
+    skill, cid = _live_drawer(source)
+    reviews = []
+
+    def visible(model: str, image: Any, target: str, *, preview: bool) -> tuple[str, str]:
+        assert preview and target == "木质抽屉柜"
+        reviews.append(image)
+        return "confirmed", "三层抽屉和把手"
+
+    monkeypatch.setattr("dimos.agents.skills.site_inspection.classify_object", visible)
+    for _ in range(2):
+        result = skill.navigate_to_candidate(cid)
+        assert "navigate_to_visual_point" in result and skill._task.observation_id in result
+    assert reviews == [skill._task.observation]
+    assert not skill._navigation_spec.goals and not skill._task.steps
+    assert not skill._spatial_memory.saved_observations
+
+
+@pytest.mark.parametrize("fault", ["cancel", "timeout", "scene", "motion"])
+def test_search_review_never_dispatches_after_change(monkeypatch: Any, fault: str) -> None:
+    skill, cid = _live_drawer()
+
+    def changed(*args: Any, **kwargs: Any) -> tuple[str, str]:
+        if fault == "cancel":
+            skill.stop_navigation()
+        if fault == "timeout":
+            raise TimeoutError()
+        if fault == "scene":
+            skill._spatial_memory.scene = "new"
+        if fault == "motion":
+            skill._task.moved_during_assessment = True
+        return "not_visible", "未见"
+
+    monkeypatch.setattr("dimos.agents.skills.site_inspection.classify_object", changed)
+    skill.navigate_to_candidate(cid)
+    assert not skill._navigation_spec.goals and not skill._task.active
+
+
+@pytest.mark.parametrize("source", ["visual_memory", "frontier"])
+def test_search_mid_segment_sighting_requires_stopped_frame(monkeypatch: Any, source: str) -> None:
+    skill, cid = _live_drawer(source)
+    task, nav = skill._task, skill._navigation_spec
+    frames = []
+
+    def classify(model: str, image: Any, target: str, **kwargs: Any) -> tuple[str, str]:
+        frames.append(image)
+        return ("not_visible", "未见") if len(frames) == 1 else ("confirmed", "柜体")
+
+    monkeypatch.setattr("dimos.agents.skills.site_inspection.classify_object", classify)
+    original = task.observation
+    assert skill.navigate_to_candidate(cid)["__dimos_yield_segment__"]
+    time.sleep(0.03)
+    passing = FakeImage()
+    skill._on_color_image(passing)
+    deadline = time.monotonic() + 2
+    while not nav.cancelled and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert nav.cancelled
+    nav.reached = True
+    while not skill._agent_spec.event.wait(0.03) and time.monotonic() < deadline:
+        skill._on_odom(PoseStamped(frame_id="odom", position=Vector3(0.06, 0, 0), orientation=Quaternion()))
+    assert skill._agent_spec.event.is_set()
+    assert frames == [original, passing]
+    assert task.last_result["final_pose"].startswith("(0.06,")
+    assert task.last_result["search_sighting"] and task.last_result["status"] == "partial"
+    assert task.active and not task.confirmed_arrival() and task.observation.ts > passing.ts
+    assert nav.cancel_count == 1 and len(nav.goals) == 1
+    assert not task.failed_positions and not task.visited_frontiers
+    assert not skill._spatial_memory.saved_observations
+    assert "full arrival required" in skill.finish_navigation_task("到了", True)
+    assert "navigate_to_visual_point" in skill.navigate_to_candidate(cid)
+    assert len(nav.goals) == 1 and frames[-1] is task.observation
+
+
+def test_search_pause_rejects_missing_odometry(monkeypatch: Any) -> None:
+    skill, cid = _live_drawer("frontier")
+    nav, task = skill._navigation_spec, skill._task
+    initial = task.observation
+    monkeypatch.setattr(
+        "dimos.agents.skills.site_inspection.classify_object",
+        lambda model, image, target, **kw: ("not_visible" if image is initial else "confirmed", "柜体"),
+    )
+    assert skill.navigate_to_candidate(cid)["__dimos_yield_segment__"]
+    time.sleep(0.03)
+    skill._on_color_image(FakeImage())
+    assert skill._agent_spec.event.wait(3)
+    assert nav.cancel_count == 1 and not task.active and task.observation is initial
+    assert "not stable" in task.last_result["reason"] and not task.confirmed_arrival()
+
+
+@pytest.mark.parametrize("change", ["cancel", "segment", "generation", "expired", "stale"])
+def test_search_late_preview_cannot_stop_another_segment(monkeypatch: Any, change: str) -> None:
+    skill, _ = _live_drawer()
+    task = skill._task
+    task.segment_active, task.phase, task.source = True, "navigating", "frontier"
+    task.segment_id, task.cancel = "first", threading.Event()
+    entered, release, hit = threading.Event(), threading.Event(), threading.Event()
+
+    def delayed(*args: Any, **kwargs: Any) -> tuple[str, str]:
+        entered.set()
+        release.wait(2)
+        return "confirmed", "柜体"
+
+    monkeypatch.setattr("dimos.agents.skills.site_inspection.classify_object", delayed)
+    time.sleep(0.02)
+    skill._on_color_image(FakeImage())
+    skill._sample_search_frame(task, task.cancel, hit, task.started)
+    try:
+        assert entered.wait(1)
+        task.scan_after = 0
+        skill._on_color_image(FakeImage(time.time() + 0.01))
+        skill._sample_search_frame(task, task.cancel, hit, task.started)
+        assert task.scan_count == 1
+        if change == "cancel":
+            task.cancel.set()
+        elif change == "segment":
+            task.segment_id = "next"
+        elif change == "generation":
+            skill._human_input_count += 1
+        elif change == "expired":
+            task.deadline = time.monotonic() - 1
+        else:
+            stamp = time.time()
+            monkeypatch.setattr(time, "time", lambda: stamp + 5)
+    finally:
+        release.set()
+        assert skill._scan_lock.acquire(timeout=1)
+        skill._scan_lock.release()
+    assert not hit.is_set() and not skill._navigation_spec.cancelled
+
+
+@pytest.mark.parametrize("flag", ["pit_patrol", "perimeter_route", "inspection", "patrol"])
+def test_search_preview_excludes_surveyed_and_patrol_tasks(flag: str) -> None:
+    skill, _ = _live_drawer()
+    task = skill._task
+    task.segment_active, task.phase, task.source = True, "navigating", "frontier"
+    task.cancel = threading.Event()
+    setattr(task, flag, True)
+    skill._on_color_image(FakeImage(time.time() + 0.01))
+    skill._sample_search_frame(task, task.cancel, threading.Event(), task.started)
+    assert task.scan_count == 0
+
+
+def test_visible_search_with_missing_depth_refreshes_once_then_stops(monkeypatch: Any) -> None:
+    skill, cid = _live_drawer()
+    skill._visual_goal = SimpleNamespace(locate_visual_goal=lambda *_: {
+        "ok": False, "reason": "no_target_surface",
+    })
+    monkeypatch.setattr("dimos.agents.skills.site_inspection.classify_object",
+                        lambda *a, **kw: ("confirmed", "三层抽屉"))
+    task = skill._task
+    for attempt in range(2):
+        obs = task.observation_id
+        assert "no_target_surface" in skill.navigate_to_visual_point(obs, [0.5, 0.45])
+        result = skill.invoke_context_skill(1, "navigate_to_visual_point", [obs, [0.55, 0.52]], {})
+        if not attempt:
+            assert result["__dimos_tool_image__"] and task.observation_id != obs
+            assert "navigate_to_visual_point" in skill.navigate_to_candidate(cid)
+        else:
+            assert result["status"] == "failed" and "no_target_surface" in result["message"]
+    assert not task.active and task.depth_refreshed and not skill._navigation_spec.goals
+    assert not skill._spatial_memory.saved_observations
+
+
+@pytest.mark.parametrize("count,pauses", [(18, 0), (3, 2)])
+def test_live_search_limits_preview_work(count: int, pauses: int) -> None:
+    skill, _ = _live_drawer()
+    task = skill._task
+    task.segment_active, task.phase, task.source = True, "navigating", "frontier"
+    task.cancel = threading.Event()
+    task.scan_count, task.sighting_stops = count, pauses
+    skill._on_color_image(FakeImage(time.time() + 0.01))
+    skill._sample_search_frame(task, task.cancel, threading.Event(), task.started)
+    assert task.scan_count == count
+
+
+def test_drawer_saved_point_inspection_is_not_live_search() -> None:
+    skill = _context_skill()
+    skill._live_search_enabled = True
+    skill.begin_context_turn("去木质抽屉柜观察点，检查三层抽屉是否关闭", 1, "a" * 64)
+    result = skill.start_navigation_task(
+        "木质抽屉柜观察点", "place", inspection=True, inspection_question="检查三层抽屉是否关闭"
+    )
+    assert isinstance(result, dict) and result["__dimos_tool_image__"]
+    assert skill._task.inspection and not skill._task.live_search
+    assert not skill._navigation_spec.goals
+
+
 def _drawer_depth_failure() -> NXClosedLoopNavigationSkillContainer:
     skill = _context_skill()
     skill.begin_context_turn(

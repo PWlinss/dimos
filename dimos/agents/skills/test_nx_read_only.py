@@ -19,8 +19,15 @@ from types import SimpleNamespace
 from dimos.agents.skills import nx_read_only as module
 
 
+def _offline_skill() -> module.NXReadOnlySkill:
+    # The inputs below are fakes. Do not start Module's RPC and LCM transports.
+    skill = module.NXReadOnlySkill.__new__(module.NXReadOnlySkill)
+    skill._model = "test"
+    return skill
+
+
 def test_stationary_inspection_requires_new_frame(monkeypatch):
-    skill = module.NXReadOnlySkill("test")
+    skill = _offline_skill()
     monkeypatch.setattr(
         module, "inspect_question", lambda model, image, location, question: question
     )
@@ -34,7 +41,7 @@ def test_stationary_inspection_requires_new_frame(monkeypatch):
 
 
 def test_status_reports_unknown_sources(monkeypatch):
-    skill = module.NXReadOnlySkill("test")
+    skill = _offline_skill()
     skill._navigation = SimpleNamespace(
         get_navigation_snapshot=lambda: {"phase": "idle", "active": False}
     )
@@ -63,7 +70,7 @@ def test_status_reports_unknown_sources(monkeypatch):
 
 
 def test_status_is_partial_when_a_source_raises(monkeypatch):
-    skill = module.NXReadOnlySkill("test")
+    skill = _offline_skill()
 
     def fail():
         raise RuntimeError("unavailable")

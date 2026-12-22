@@ -679,8 +679,8 @@ class GlobalPlanner(Resource):
         return True
 
     def _find_wide_path(self, goal: Vector3, robot_pos: Vector3) -> Path | None:
-        #        sizes_to_try: list[float] = [2.2, 1.7, 1.3, 1]
-        sizes_to_try: list[float] = [1.1]
+        prefer_wide = not self._known_free_only and self._global_config.planner_prefer_wide_paths
+        sizes_to_try = (1.6, 1.1) if prefer_wide else (1.1,)
 
         for size in sizes_to_try:
             costmap = self._navigation_map.make_gradient_costmap(size)

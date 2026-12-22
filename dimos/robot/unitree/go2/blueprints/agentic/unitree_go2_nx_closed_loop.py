@@ -266,6 +266,8 @@ Wait for each asynchronous result and fresh image. Continue only after an arrive
 report partial or failed motion. After all requested steps, call finish_navigation_task with success=True,
 then report the observed surroundings and outcome. If wording is unsupported, report that without motion.
 Do not use visual, memory, or frontier goals for relative motion.
+Always check the current frame before memory or frontier travel, including after partial steps.
+A moving preview is only a reason to pause. Re-identify the object in the stopped image.
 If the object is visible, choose normalized image coordinates [u,v] and call
 navigate_to_visual_point with that observation_id. Never invent object coordinates or depth.
 Prefer a broad upper-middle solid surface away from edges, handles, floor and occlusion.
@@ -481,7 +483,8 @@ unitree_go2_nx_closed_loop = (
         (NXLoopShadowMapper, "navigation_lidar", "lidar"),
         (NXLoopShadowMapper, "shadow_global_map", "global_map"),
     ] if _corrected_nav else []))
-    .global_config(n_workers=9, **({"planner_require_fresh_inputs": True} if _corrected_nav else {}))
+    .global_config(n_workers=9, planner_prefer_wide_paths=True,
+                   **({"planner_require_fresh_inputs": True} if _corrected_nav else {}))
 )
 
 __all__ = ["NX_CLOSED_LOOP_SYSTEM_PROMPT", "unitree_go2_nx_closed_loop"]

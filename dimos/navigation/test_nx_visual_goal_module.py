@@ -112,6 +112,26 @@ def test_blocked_goal_and_disconnected_path(module_and_pose):
     assert locate(module, pose)["reason"] == "observation_pose_unreachable"
 
 
+def test_alternate_view_stays_in_front_and_does_not_shrink_standoff(module_and_pose: tuple) -> None:
+    module, pose, _, _ = module_and_pose
+    module._costmap.grid[20, 30] = 100
+    assert locate(module, pose)["reason"] == "observation_pose_not_free"
+    row = module.locate_visual_goal("drawer", 0.5, 0.5, NOW, 100, 100, pose, True)
+    assert row["ok"] and 1.0 - 1e-6 <= row["standoff"] <= 1.25 + 1e-6
+    assert abs(row["y"]) > 0.35 and 0 < row["x"] < 2
+    assert abs(row["yaw"]) <= np.pi / 6 + 1e-6
+    module._costmap.grid[:, 25] = -1
+    assert not module.locate_visual_goal("drawer", 0.5, 0.5, NOW, 100, 100, pose, True)["ok"]
+
+
+@pytest.mark.parametrize("occupancy", [100, -1])
+def test_alternate_view_cannot_look_through_barrier(module_and_pose: tuple, occupancy: int) -> None:
+    module, pose, _, _ = module_and_pose
+    module._costmap.grid[:, 36] = occupancy
+    result = module.locate_visual_goal("drawer", 0.5, 0.5, NOW, 100, 100, pose, True)
+    assert result["reason"] == "observation_pose_not_free" and not result["ok"]
+
+
 def test_floor_only_has_explicit_failure(module_and_pose):
     module, pose, _, _ = module_and_pose
     module._map.as_numpy = lambda: (np.array([[2, 0, -0.3]] * 3), None)
@@ -171,7 +191,8 @@ def test_frontier_viewpoints_are_known_clear_and_reachable(module_and_pose):
     for point in result["candidates"]:
         cell = module._costmap.world_to_grid(Vector3(point["x"], point["y"], 0))
         assert module._costmap.grid[int(cell.y), int(cell.x)] == 0
-        assert point["x"] < 3.2
+        # Prefer extra clearance inside the known region beyond the footprint.
+        assert point["x"] <= 2.85
     module._costmap.ts = NOW - 10
     assert not module.frontier_candidates(0.0, 0.0)["ok"]
 

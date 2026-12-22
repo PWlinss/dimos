@@ -102,6 +102,10 @@ class NxVisualGoalModule(Module):
         reachable = (blocked == 0).astype(np.uint8)
         cv2.floodFill(reachable, None, (int(start_cell.x), int(start_cell.y)), 2, flags=4)
         free_y, free_x = np.where(reachable == 2)
+        margin = None
+        if not pit_patrol:
+            clearance = cv2.distanceTransform((blocked == 0).astype(np.uint8), cv2.DIST_L2, 5)
+            margin = np.minimum(clearance[free_y, free_x] * costmap.resolution, 0.40)
         # Frontier cells are unknown cells bordering free space and no occupied cell.
         # Native connected components avoid the Python per-cell wavefront traversal.
         grid = costmap.grid
@@ -124,7 +128,12 @@ class NxVisualGoalModule(Module):
             distances = (free_x-gx)**2 + (free_y-gy)**2
             if not distances.size:
                 break
-            index = int(np.argmin(distances))
+            if margin is None:
+                index = int(np.argmin(distances))
+            else:
+                metres = np.sqrt(distances) * costmap.resolution
+                ranks = np.where(metres <= max(1.5, radius * 3), metres - 1.4 * margin, np.inf)
+                index = int(np.argmin(ranks))
             if math.sqrt(float(distances[index])) * costmap.resolution > max(1.5, radius*3):
                 continue
             point = costmap.grid_to_world(Vector3(float(free_x[index]), float(free_y[index]), 0))
@@ -159,6 +168,7 @@ class NxVisualGoalModule(Module):
         image_width: int,
         image_height: int,
         capture_pose: dict,
+        search_views: bool = False,
     ) -> dict:
         def fail(reason: str) -> dict:
             return {"ok": False, "reason": reason}
@@ -272,6 +282,26 @@ class NxVisualGoalModule(Module):
             def reachable(x: float, y: float) -> bool:
                 return bool(is_free(*start) and min_cost_astar(safe, (x, y), start, use_cpp=False))
 
+            def view_clearance(x: float, y: float, tx: float, ty: float) -> float | None:
+                # Check sight against the raw map, not the inflated footprint.
+                length = math.hypot(tx - x, ty - y)
+                n = math.ceil(length / (0.5 * safe.resolution))
+                if not 0 < n <= 2048:
+                    return None
+                for i in range(n):
+                    t = i / n
+                    if length * (1 - t) <= max(0.15, 1.5 * safe.resolution):
+                        break
+                    gx = math.floor((x + t * (tx - x) - safe.origin.position.x) / safe.resolution)
+                    gy = math.floor((y + t * (ty - y) - safe.origin.position.y) / safe.resolution)
+                    if not (0 <= gx < safe.width and 0 <= gy < safe.height) or costmap.grid[gy, gx] != 0:
+                        return None
+                gx = math.floor((x - safe.origin.position.x) / safe.resolution)
+                gy = math.floor((y - safe.origin.position.y) / safe.resolution)
+                return float(margins[gy, gx] * safe.resolution)
+
+            if search_views:
+                margins = cv2.distanceTransform((inflated == 0).astype(np.uint8), cv2.DIST_L2, 5)
             points, _ = cloud.as_numpy()
             goal = resolve_visual_goal(
                 (u, v),
@@ -282,6 +312,7 @@ class NxVisualGoalModule(Module):
                 is_free,
                 reachable,
                 standoff=standoff,
+                view_clearance=view_clearance if search_views else None,
             )
         except VisualGoalError as exc:
             failure = fail(exc.reason)
@@ -303,7 +334,7 @@ class NxVisualGoalModule(Module):
             "frame_id": self.world_frame_id,
             "target_distance": goal.target_distance,
             "target_odom": goal.target_odom,
-            "standoff": standoff,
+            "standoff": math.hypot(goal.target_odom[0] - x, goal.target_odom[1] - y),
         }
 
 

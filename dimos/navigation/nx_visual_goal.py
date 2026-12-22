@@ -282,6 +282,7 @@ def resolve_visual_goal(
     path_is_reachable: Callable[[float, float], bool],
     *,
     standoff: float = 1.0,
+    view_clearance: Callable[[float, float, float, float], float | None] | None = None,
 ) -> VisualGoal:
     if not math.isfinite(standoff) or standoff <= 0:
         raise VisualGoalError("invalid_standoff")
@@ -292,11 +293,28 @@ def resolve_visual_goal(
     distance_to_target = float(np.linalg.norm(delta))
     if distance_to_target <= standoff:
         raise VisualGoalError("target_within_standoff")
-    xy = target[:2] - delta / distance_to_target * standoff
-    x, y = float(xy[0]), float(xy[1])
-    if not costmap_is_free(x, y):
+    # Stay on the camera side, never closer than the requested separation.
+    bearing = math.atan2(delta[1], delta[0])
+    candidates: list[tuple[float, float, float]] = []
+    for extra in ((0.0, 0.25) if view_clearance else (0.0,)):
+        radius = standoff + extra
+        if radius >= distance_to_target:
+            continue
+        for angle in ((0, -15, 15, -30, 30) if view_clearance else (0,)):
+            yaw = bearing + math.radians(angle)
+            x = float(target[0] - radius * math.cos(yaw))
+            y = float(target[1] - radius * math.sin(yaw))
+            if not costmap_is_free(x, y):
+                continue
+            margin = view_clearance(x, y, float(target[0]), float(target[1])) if view_clearance else 0.0
+            if margin is None or not math.isfinite(margin):
+                continue
+            score = min(margin, 0.40) - abs(angle) * 0.008 - extra * 0.6
+            candidates.append((score, x, y))
+    if not candidates:
         raise VisualGoalError("observation_pose_not_free")
-    if not path_is_reachable(x, y):
-        raise VisualGoalError("observation_pose_unreachable")
-    yaw = math.atan2(target[1] - y, target[0] - x)
-    return VisualGoal(tuple(float(v) for v in target), (x, y, yaw), distance_to_target)
+    for _, x, y in sorted(candidates, key=lambda row: -row[0])[:3]:
+        if path_is_reachable(x, y):
+            yaw = math.atan2(target[1] - y, target[0] - x)
+            return VisualGoal(tuple(float(v) for v in target), (x, y, yaw), distance_to_target)
+    raise VisualGoalError("observation_pose_unreachable")

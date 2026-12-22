@@ -58,7 +58,7 @@ def _describe(rows: list[Row]) -> list[str]:
             hints[_label(row["attempt"].get("reason"))] += 1
         if event in {"tool_error", "feedback_error", "agent_error", "search_cleanup_error"}:
             hints[f"{event}({_label(row.get('error_type'))})"] += 1
-        if event in {"search_correction", "stop_request", "visual_depth_refresh"}:
+        if event in {"search_correction", "stop_request", "visual_depth_refresh", "visual_viewpoint"}:
             hints[event] += 1
         if isinstance(row.get("task_id"), str):
             tasks[row["task_id"]].append(row)
@@ -85,6 +85,17 @@ def _describe(rows: list[Row]) -> list[str]:
                 progress += "  已返程" if phase == "completed" else "  返程未确认"
             lines.append(progress)
         lines.append(f"  分段回执 {len(segments)}  其中 partial {partials}")
+        checks = [r for r in records if r["event"] == "search_view_check"]
+        scans = [r for r in records if r["event"] == "search_scan"]
+        pauses = sum(r["event"] == "search_pause" for r in records)
+        if checks or scans or pauses:
+            hits = sum(r.get("valid") is True and r.get("status") == "confirmed" for r in scans)
+            discarded = sum(r.get("valid") is not True for r in scans)
+            errors = sum(r.get("status") == "unavailable" for r in scans)
+            lines.append(
+                f"  出发前复核 {len(checks)}  途中抽帧 {len(scans)}  有效命中 {hits}"
+                f"  已丢弃 {discarded}  服务不可用 {errors}  请求停看获回执 {pauses}"
+            )
         lines.append(
             f"  目标确认 {_flag(last.get('observed'))}  到达 {_flag(last.get('arrived'))}"
             f"  观察点保存 {_flag(last.get('saved', result.get('saved')))}"

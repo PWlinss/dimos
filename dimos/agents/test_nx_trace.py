@@ -118,6 +118,21 @@ def test_report_separates_dialogue_and_task_evidence() -> None:
     assert "visual_depth_refresh × 1" in summary
 
 
+def test_report_separates_previews_from_verified_arrivals() -> None:
+    events = [
+        {"event": "search_view_check", "status": "not_visible"},
+        {"event": "search_scan", "status": "confirmed", "valid": False},
+        {"event": "search_scan", "status": "unavailable", "valid": True},
+        {"event": "search_scan", "status": "confirmed", "valid": True},
+        {"event": "search_pause"},
+    ]
+    summary = report([json.dumps(dict(row, ts=i+1, session="ab", turn=4, task_id="t")).encode()
+                      for i, row in enumerate(events)])
+    assert "出发前复核 1  途中抽帧 3  有效命中 1" in summary
+    assert "已丢弃 1  服务不可用 1  请求停看获回执 1" in summary
+    assert "目标确认 未知  到达 未知" in summary
+
+
 def test_report_shows_final_patrol_target_without_claiming_return() -> None:
     rows = [
         {"ts": 1, "event": "task_start", "goal": "甲"},
