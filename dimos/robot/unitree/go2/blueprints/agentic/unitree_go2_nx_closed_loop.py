@@ -307,6 +307,10 @@ State queries call get_navigation_state; standalone tag requests use tag_locatio
 _CONTEXT_TOOLS_PROMPT = """\
 This blueprint also provides recall_task_history, remember_current_observation, and repeat_previous_patrol.
 For requested_action=fresh_search, start a new start_navigation_task with the explicit object.
+For a front-view request like 移动到木质抽屉柜正面附近 or 靠近木质抽屉柜 use only 木质抽屉柜
+as goal_type=object, inspection=False. Do not use a saved-place command. A historical
+viewpoint is only a starting view. Check the requested angle and visible details. If
+obstructed, obey any stop instruction. Never claim success from a distant edge.
 Use the complete object description (including color and type) before the first comma as goal,
 without the search verb, article, action, or save label. Keep inspection=False. Do not call
 recall_task_history. If needed, search_memory with the same exact goal only suggests viewpoints.

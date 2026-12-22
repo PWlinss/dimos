@@ -140,14 +140,29 @@ def _search_intent(request: str) -> str:
     )
 
 
+def view_subject(text: str) -> str:
+    """Bind an explicit approach to its named object, excluding view and stop clauses."""
+    request = command(text)
+    match = re.match(r"^(?:(?:自主|自动|现在|再|重新|先)\s*){0,2}(?:移动到|靠近|接近|前往)", request)
+    if not match or not re.search(r"正面|巡检观察|看清.{0,16}(?:结构|把手|部件)|开合状态", request):
+        return ""
+    subject = re.split(r"[，,。；;！？!?\r\n]", request[match.end():], maxsplit=1)[0]
+    subject = re.sub(r"(?:的?正面(?:附近)?|附近|一点)$", "", subject.strip())
+    return subject.strip("「」“”\"' ")
+
+
 def context_action(text: str) -> str:
     """Select a supported current action. Historical language alone never authorizes one."""
     request = command(text)
     if _SEARCH.match(request) or re.match(
         r"^(?:(?:自主|自动|现在|再|重新|先)\s*){0,2}(?:移动到|靠近|接近|前往)", request
     ):
-        request = _NO_SAVE_SUFFIX.sub("", request)
-        request = _FAILURE_STOP_SUFFIX.sub("", request)
+        action = _FAILURE_STOP_SUFFIX.sub("", _NO_SAVE_SUFFIX.sub("", request))
+        if action != request and re.fullmatch(
+            r"(?:(?:自主|自动|现在|再|重新|先)\s*){0,2}(?:移动到|靠近|接近|前往)\s*", action
+        ):
+            return "blocked"
+        request = action
     if _STOP.search(request) or _NEGATE.search(request):
         return "blocked"
     if _MEMORY_ONLY.search(request) or is_progress_query(text):

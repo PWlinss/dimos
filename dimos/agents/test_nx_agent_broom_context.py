@@ -267,7 +267,7 @@ def test_agent_broom_conversation_with_real_tools_and_scene_journal(monkeypatch,
 
         color_request = send("它什么颜色", expected_goals=[])
         assert turns[-1][3]["focus_object"] == "扫把"
-        assert "看到红色扫把" in color_request[-2].content
+        assert "红色扫把" in color_request[-2].content
 
         send("靠近它一点", expected_goals=[1], segment=True)
         assert turns[-1][3]["resolved_target"] == "扫把"
@@ -277,7 +277,11 @@ def test_agent_broom_conversation_with_real_tools_and_scene_journal(monkeypatch,
         send("记住这里", expected_goals=[1])
         saved = spatial.recent_task_events(owner)[0]
         assert saved["saved"] and saved["observation_pose"]["x"] == 1.0
-        assert verifier_frames == [(saved["observed_at"], "扫把")]
+        assert verifier_frames == [
+            (first["observed_at"], "扫把"),
+            (arrival["observed_at"], "扫把"),
+            (saved["observed_at"], "扫把"),
+        ]
         assert saved["observed_at"] > arrival["observed_at"]
         assert len(physical.saved_observations) == 1
 

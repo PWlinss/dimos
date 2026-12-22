@@ -23,12 +23,18 @@ import pytest
 from typing import Any
 
 from dimos.agents.skills.nx_closed_loop import NXClosedLoopNavigationSkillContainer
+from dimos.agents.skills.site_inspection import _parse_visual_classification
 from dimos.msgs.geometry_msgs import PoseStamped, Quaternion, Vector3
 from dimos.navigation.base import NavigationState
 
 
 @pytest.fixture(autouse=True)
 def _scene(monkeypatch: Any, tmp_path: Any) -> None:
+    # Only deterministic verifier responses in offline tests. Failure cases override this.
+    monkeypatch.setattr(
+        "dimos.agents.skills.site_inspection.classify_object",
+        lambda model, image, target: ("confirmed", "本帧清楚显示" + target),
+    )
     monkeypatch.setenv("DIMOS_NX_SCENE_MEMORY", str(tmp_path / "scene"))
     monkeypatch.setenv("DIMOS_NX_NAVIGATION_LOG_DIR", str(tmp_path / "navlogs"))
 
@@ -286,7 +292,11 @@ def test_explicit_search_retains_supported_target_forms(request_text: str, goal:
     assert skill._task.exploration_allowed
 
 
-def test_new_search_may_use_positions_but_never_old_task_claims_or_images() -> None:
+def test_new_search_may_use_positions_but_never_old_task_claims_or_images(monkeypatch: Any) -> None:
+    monkeypatch.setattr(
+        "dimos.agents.skills.site_inspection.classify_object",
+        lambda *_: ("confirmed", "旧画面中扫把的橙色刷头"),
+    )
     owner = "a" * 64
     skill = _context_skill()
     memory = skill._spatial_memory
@@ -349,6 +359,7 @@ def test_object_action_scopes_save_and_conditional_stop(text: str, goal: str) ->
     "前往木质抽屉柜，保持原地不动。暂时不要保存观察点。",
     "寻找木质抽屉柜，取消。若导航失败，请停止。",
     "暂时不要保存观察点。",
+    "靠近，暂时不要保存观察点。",
     "靠近木质抽屉柜，若导航失败，请停止，然后前往大厅。",
 ])
 def test_explicit_stop_is_never_a_navigation_modifier(text: str) -> None:
@@ -447,8 +458,9 @@ def test_context_broom_lifecycle_uses_fresh_goals_and_scoped_historical_evidence
     assert skill.begin_context_turn("记住这里", 6, owner)["ok"]
     assert "核验" in skill.tag_location("扫把观察点")
     assert skill.remember_current_observation()["status"] == "completed"
-    assert verified == [(memory.saved_observations[0].metadata["image_ts"], "扫把")]
-    assert verified[0][0] > arrival_ts
+    assert len(verified) == 3
+    assert verified[1:] == [(arrival_ts, "扫把"), (memory.saved_observations[0].metadata["image_ts"], "扫把")]
+    assert verified[2][0] > arrival_ts
     assert memory.saved_observations[0].position == (1.0, 0.0, 0.0)
     assert isinstance(skill.remember_current_observation(), str)
     assert len(memory.saved_observations) == 1 and len(nav.goals) == 1
@@ -741,6 +753,72 @@ def test_return_needs_same_scene_even_with_identical_coordinates(monkeypatch):
     assert result["status"] == "failed" and "未确认返回" in result["message"]
     assert not skill._spatial_memory.task_events
     assert len(skill._navigation_spec.goals) == 2
+
+
+@pytest.mark.parametrize("fault", ["edge", "missing", "timeout", "drift", "cancel"])
+def test_plain_object_cannot_confirm_without_independent_evidence(monkeypatch: Any, fault: str) -> None:
+    skill = _context_skill()
+    owner = "a" * 64
+    skill.begin_context_turn("寻找紫色沙发，到达后停下", 1, owner)
+    skill.start_navigation_task("紫色沙发")
+    task = skill._task
+    task.last_result = {
+        "status": "arrived", "full_candidate_reached": True,
+        "planner_confirmed_arrival": True, "observation_id": task.observation_id,
+    }
+
+    def classify(model: str, image: Any, query: str) -> tuple[str, str]:
+        assert image is task.observation and query == "紫色沙发"
+        if fault == "timeout":
+            raise TimeoutError
+        if fault == "edge":
+            return "uncertain", "只有右侧局部轮廓"
+        if fault == "missing":
+            return "not_visible", "只有墙角"
+        if fault == "cancel":
+            skill.stop_navigation()
+        if fault == "drift":
+            task.moved_during_assessment = True
+        return "confirmed", "不可采纳的迟到结果"
+
+    monkeypatch.setattr("dimos.agents.skills.site_inspection.classify_object", classify)
+    skill.finish_navigation_task("右侧紫色轮廓肯定是沙发", True)
+    assert task.phase == ("cancelled" if fault == "cancel" else "failed")
+    event = skill._spatial_memory.recent_task_events(owner)[0]
+    assert not event["observed"] and not event["saved"]
+    assert not skill._rememberable_task and not skill._navigation_spec.goals
+    assert "resolved_target" not in skill.begin_context_turn("靠近它一点", 2, owner)["facts"]
+
+
+@pytest.mark.parametrize("suitable", [True, False, None, "true", 1])
+def test_requested_front_view_requires_explicit_evidence(monkeypatch: Any, suitable: Any) -> None:
+    skill = _context_skill()
+    text = "请靠近木质抽屉柜，移动到能看清三层抽屉和把手的正面位置后停下。本轮不保存观察点。"
+    skill.begin_context_turn(text, 1, "a" * 64)
+    skill.start_navigation_task("木质抽屉柜")
+    task = skill._task
+    assert not task.exploration_allowed
+    assert "full arrival" in skill.finish_navigation_task("已看到", True)
+    task.last_result = {
+        "status": "arrived", "full_candidate_reached": True,
+        "planner_confirmed_arrival": True, "observation_id": task.observation_id,
+    }
+    seen = []
+
+    def verify(model: str, image: Any, target: str, *, view_requirement: str) -> tuple[str, str]:
+        seen.append((target, view_requirement))
+        data = {"status": "confirmed", "evidence": "复核画面依据"}
+        if suitable is not None:
+            data["view_suitable"] = suitable
+        return _parse_visual_classification(json.dumps(data), require_view=True)
+
+    monkeypatch.setattr("dimos.agents.skills.site_inspection.classify_object", verify)
+    result = skill.finish_navigation_task("Agent 的猜测", True)
+    assert seen == [("木质抽屉柜", text)]
+    assert result["status"] == ("completed" if suitable is True else "failed")
+    assert "复核画面依据" in result["message"] and "Agent 的猜测" not in result["message"]
+    assert task.evidence_flags()["observed"] == (suitable is True)
+    assert not skill._spatial_memory.saved_observations
 
 
 def test_scene_change_during_named_verification_cannot_write_observation(monkeypatch):
@@ -1195,6 +1273,42 @@ def test_stop_on_localization_failure_never_explores() -> None:
     reply = skill.invoke_context_skill(1, "navigate_to_visual_point", args, {})
     assert reply["status"] == "failed" and "no_target_surface" in reply["message"]
     assert not skill._navigation_spec.goals
+
+
+@pytest.mark.parametrize("lead", ["请靠近木质抽屉柜", "请自主移动到木质抽屉柜正面附近"])
+def test_view_request_binds_target_and_stops_on_blocked_route(lead: str) -> None:
+    skill = _context_skill()
+    text = lead + "，寻找能看清三层抽屉和把手的正面位置。若路径受阻则停下。暂时不要保存观察点。"
+    assert skill.begin_context_turn(text, 1, "a" * 64)["require_search"]
+    assert "Error:" in skill.start_navigation_task("把手")
+    assert "Error:" in skill.start_navigation_task("观察点", "place")
+    assert isinstance(skill.start_navigation_task("木质抽屉柜", inspection=True), str)
+    assert skill._task is None
+    assert skill.start_navigation_task("木质抽屉柜")["__dimos_tool_image__"]
+    assert skill._task.stop_on_failure and not skill._task.exploration_allowed
+    assert "Error:" in skill.search_memory("把手")
+    skill._visual_goal = SimpleNamespace(locate_visual_goal=lambda *_: {
+        "ok": False, "reason": "observation_pose_unreachable",
+    })
+    args = [skill._task.observation_id, [0.5, 0.5]]
+    reply = skill.invoke_context_skill(1, "navigate_to_visual_point", args, {})
+    assert reply["status"] == "failed" and "unreachable" in reply["message"]
+    assert not skill._task.active and not skill._navigation_spec.goals
+
+
+def test_stale_pose_after_projection_sends_no_motion() -> None:
+    skill = _context_skill()
+    skill.begin_context_turn("寻找椅子", 1, "a" * 64)
+    skill.start_navigation_task("椅子")
+
+    def project(*args: Any) -> dict[str, Any]:
+        skill._latest_odom.position.x += 0.25
+        return {"ok": True, "x": 1, "y": 0, "yaw": 0, "frame_id": "odom",
+                "target_odom": [2, 0], "standoff": 1}
+
+    skill._visual_goal = SimpleNamespace(locate_visual_goal=project)
+    assert "位姿" in skill.navigate_to_visual_point(skill._task.observation_id, [0.5, 0.5])
+    assert not skill._task.active and not skill._navigation_spec.goals
 
 
 def test_agent_stop_is_terminal_and_attributed() -> None:
