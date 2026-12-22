@@ -29,7 +29,7 @@ _SECRET = re.compile(
     r"(?i)password|passwd|密码|口令|密钥|令牌|验证码|secret|token|authorization|cookie|api[_ -]?key"
     r"|agentcontext|bearer\s|data:image|base64|private.key|sk-[a-z0-9_-]{10,}"
 )
-_QUEUE: Queue[tuple[str, dict[str, Any]]] = Queue(maxsize=256)
+_QUEUE: Queue[tuple[str, dict[str, Any]] | None] = Queue(maxsize=256)
 _LOCK = Lock()
 _writer: Thread | None = None
 _warned = False
@@ -93,13 +93,27 @@ def _write(run: str, data: dict[str, Any]) -> None:
 
 def _consume() -> None:
     while True:
-        run, data = _QUEUE.get()
+        item = _QUEUE.get()
         try:
-            _write(run, data)
+            if item is None:
+                return
+            _write(*item)
         except Exception:
             _warn()
         finally:
             _QUEUE.task_done()
+
+
+def close_writer() -> None:
+    """Drain the private run log at teardown. The next run can start a new writer."""
+    global _writer
+    with _LOCK:
+        if _writer is not None and _writer.is_alive():
+            _QUEUE.put(None, timeout=2)
+            _writer.join(timeout=5)
+            if _writer.is_alive():
+                raise TimeoutError("NX trace writer did not drain")
+        _writer = None
 
 
 def trace(event: str, owner: str = "", generation: int | None = None, **fields: Any) -> None:
@@ -115,6 +129,6 @@ def trace(event: str, owner: str = "", generation: int | None = None, **fields: 
             if _writer is None or not _writer.is_alive():
                 _writer = Thread(target=_consume, daemon=True, name="nx-trace")
                 _writer.start()
-        _QUEUE.put_nowait((run, data))
+            _QUEUE.put_nowait((run, data))
     except (Full, RuntimeError, TypeError, ValueError, AttributeError):
         _warn()

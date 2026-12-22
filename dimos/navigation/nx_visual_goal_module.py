@@ -287,6 +287,8 @@ class NxVisualGoalModule(Module):
             failure = fail(exc.reason)
             if exc.diagnostics:
                 failure["depth_support"] = exc.diagnostics
+            if exc.retry_hint is not None:
+                failure["retry_hint"] = list(exc.retry_hint)
             return failure
         except (ValueError, TypeError, KeyError):
             return fail("geometry_input_invalid")

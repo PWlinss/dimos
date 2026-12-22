@@ -268,8 +268,10 @@ then report the observed surroundings and outcome. If wording is unsupported, re
 Do not use visual, memory, or frontier goals for relative motion.
 If the object is visible, choose normalized image coordinates [u,v] and call
 navigate_to_visual_point with that observation_id. Never invent object coordinates or depth.
-After no_target_surface follow the tool result. If permitted, retry once on another solid
-part of the object away from occlusion, or finish_navigation_task(success=False, reason=...).
+Prefer a broad upper-middle solid surface away from edges, handles, floor and occlusion.
+After no_target_surface retry only as permitted. A depth proposal is not object evidence:
+check it against the same image before reselecting. If given a fresh image use only its
+new observation_id and re-identify the target. If uncertain, finish_navigation_task(success=False, reason=...).
 Never repeat an already reached viewpoint. stop_navigation always cancels the whole task.
 Do not use it to switch viewpoints, recover, or start a second task.
 For an ordinary named saved place use search_memory. For an explicit exploration, search,

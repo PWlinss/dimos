@@ -30,9 +30,10 @@ import numpy as np
 
 
 class VisualGoalError(ValueError):
-    def __init__(self, reason: str, **diagnostics: int) -> None:
+    def __init__(self, reason: str, **diagnostics: int | float) -> None:
         super().__init__(reason)
         self.diagnostics = diagnostics
+        self.retry_hint: tuple[float, float] | None = None
 
     @property
     def reason(self) -> str:
@@ -100,6 +101,48 @@ class VisualGoal:
     target_distance: float
 
 
+def local_floor_z(
+    cloud: np.ndarray, odom_from_base: np.ndarray, calibration: CameraCalibration
+) -> float | None:
+    """Resolve a zero Go2 ground default only on a well-supported, flat odom floor.
+
+    A measured nonzero base-frame calibration takes precedence. Do not extrapolate
+    a single patch under the camera or assume that odom's origin is on the floor.
+    """
+    if calibration.ground_z_base != 0 or odom_from_base[2, 2] < 0.98:
+        return None
+    delta = cloud[:, :3] - odom_from_base[:3, 3]
+    r2 = np.sum(delta[:, :2] ** 2, axis=1)
+    local = delta[(r2 >= 0.4**2) & (r2 <= 1.5**2) & np.isfinite(delta[:, 2])]
+    levels = []
+    for sx, sy in ((1, 1), (-1, 1), (-1, -1), (1, -1)):
+        sector = local[(local[:, 0] * sx > 0) & (local[:, 1] * sy > 0)]
+        if len(sector) < 24:
+            return None
+        level = float(np.median(sector[:, 2]))
+        if not -0.48 <= level <= -0.18:
+            return None
+        band = sector[np.abs(sector[:, 2] - level) <= 0.105]
+        # Reject isolated obstacles, repeated returns and narrow strips.
+        cells = np.unique(np.floor(band[:, :2] / 0.2), axis=0)
+        if len(band) < 0.6 * len(sector) or len(cells) < 12:
+            return None
+        levels.append(level)
+    if max(levels) - min(levels) > 0.11:
+        return None
+    # Use the upper of the local medians for quantized maps. Odom z is
+    # gravity-aligned; base z alone varies with range when the body pitches.
+    return float(odom_from_base[2, 3] + max(levels))
+
+
+def above_floor_mask(
+    points: np.ndarray, pose: np.ndarray, calibration: CameraCalibration, floor_z: float | None
+) -> np.ndarray:
+    if floor_z is not None:
+        return points[:, 2] > floor_z + 0.12
+    return (points - pose[:3, 3]) @ pose[:3, 2] > calibration.ground_z_base + 0.12
+
+
 def project_points(
     points_odom: np.ndarray,
     image_size: tuple[int, int],
@@ -119,7 +162,9 @@ def project_points(
     optical = base @ optical_from_base[:3, :3].T + optical_from_base[:3, 3]
     mask = np.isfinite(optical).all(axis=1) & (optical[:, 2] > 0.05)
     if not include_ground:
-        mask &= base[:, 2] > calibration.ground_z_base + 0.12
+        mask &= above_floor_mask(
+            points, odom_from_base, calibration, local_floor_z(points, odom_from_base, calibration)
+        )
     points, optical = points[mask], optical[mask]
     if not len(points):
         raise VisualGoalError("no_projectable_points")
@@ -130,6 +175,101 @@ def project_points(
     else:
         pixels, _ = cv2.projectPoints(optical, np.zeros(3), np.zeros(3), k, d if d.size else None)
     return points, optical[:, 2], pixels.reshape(-1, 2)
+
+
+def _surface_indices(
+    distance: np.ndarray, depth: np.ndarray, above: np.ndarray
+) -> np.ndarray:
+    """Expand a sparse foreground return only within its original depth layer."""
+    anchor = None
+    for radius in (4, 8, 12, 16):
+        indices = np.flatnonzero(distance <= radius)
+        support = 0
+        if not len(indices):
+            continue
+        # A dense wall behind one foreground point must never dominate a quantile.
+        if anchor is None:
+            anchor = float(depth[indices].min())
+        selected = indices[above[indices] & (np.abs(depth[indices] - anchor) <= 0.15)]
+        support = len(selected)
+        if support >= 3:
+            # A gap in a sparse panel can expose a dense wall at the click.
+            # Treat a closer surface in the surrounding window as ambiguous.
+            nearer = (distance <= 16) & above & (depth < anchor - 0.30)
+            if np.count_nonzero(nearer) >= 3:
+                raise VisualGoalError(
+                    "no_target_surface", radius_px=radius, projected=len(indices),
+                    supported=support, nearer_points=int(np.count_nonzero(nearer)),
+                )
+            return selected
+        if not support:
+            break
+    raise VisualGoalError(
+        "no_target_surface", radius_px=radius, projected=len(indices), supported=support
+    )
+
+
+def _retry_hint(
+    click: np.ndarray, pixels: np.ndarray, depth: np.ndarray, above: np.ndarray,
+    distance: np.ndarray, size: tuple[int, int],
+) -> tuple[float, float] | None:
+    """Suggest a nearby pixel for visual review only. Never substitute a motion target."""
+    core = distance <= 4
+    if not core.any() or above[core].any():
+        return None
+    # Only search above the rejected floor hit and strictly in front of it.
+    # Require a patch spanning the click column, not a thin edge or a distant wall.
+    nearby = np.flatnonzero(
+        above & (distance <= min(36, size[1] * 0.1)) & (pixels[:, 1] < click[1])
+        & (depth < depth[core].min() - 0.15)
+    )
+    if len(nearby) < 4:
+        return None
+    cluster = nearby[depth[nearby] <= depth[nearby].min() + 0.15]
+    patch = pixels[cluster]
+    if (len(cluster) < 4 or not patch[:, 0].min() < click[0] < patch[:, 0].max()
+            or np.ptp(patch[:, 1]) < 4):
+        return None
+    for idx in cluster[np.argsort(distance[cluster])[:8]]:
+        uv = np.round(pixels[idx] / (np.asarray(size) - 1), 4)
+        if not np.all((uv > 0) & (uv < 1)):
+            continue
+        radial = np.linalg.norm(pixels - uv * (np.asarray(size) - 1), axis=1)
+        try:
+            selected = _surface_indices(radial, depth, above)
+        except VisualGoalError:
+            continue
+        if idx in selected and len(np.intersect1d(selected, cluster)) >= 3:
+            return float(uv[0]), float(uv[1])
+    return None
+
+
+def select_visual_surface(
+    point: tuple[float, float],
+    image_size: tuple[int, int],
+    calibration: CameraCalibration,
+    odom_from_base: np.ndarray,
+    points_odom: np.ndarray,
+) -> np.ndarray:
+    """Return the supported odom points only. This does not check reachability."""
+    uv = np.asarray(point, dtype=float)
+    if uv.shape != (2,) or not np.isfinite(uv).all() or np.any(uv < 0) or np.any(uv > 1):
+        raise VisualGoalError("invalid_normalized_point")
+    points, depth, pixels = project_points(
+        points_odom, image_size, calibration, odom_from_base, include_ground=True
+    )
+    click = uv * (np.asarray(image_size) - 1)
+    distance = np.linalg.norm(pixels - click, axis=1)
+    pose = _rigid(odom_from_base)
+    floor_z = local_floor_z(np.asarray(points_odom), pose, calibration)
+    above = above_floor_mask(points, pose, calibration, floor_z)
+    try:
+        return points[_surface_indices(distance, depth, above)]
+    except VisualGoalError as exc:
+        if floor_z is not None:
+            exc.diagnostics["floor_odom_m"] = round(floor_z, 3)
+            exc.retry_hint = _retry_hint(click, pixels, depth, above, distance, image_size)
+        raise
 
 
 def resolve_visual_goal(
@@ -143,46 +283,11 @@ def resolve_visual_goal(
     *,
     standoff: float = 1.0,
 ) -> VisualGoal:
-    uv = np.asarray(point, dtype=float)
-    if uv.shape != (2,) or not np.isfinite(uv).all() or np.any(uv < 0) or np.any(uv > 1):
-        raise VisualGoalError("invalid_normalized_point")
     if not math.isfinite(standoff) or standoff <= 0:
         raise VisualGoalError("invalid_standoff")
-    points, depth, pixels = project_points(
-        points_odom, image_size, calibration, odom_from_base, include_ground=True
-    )
-    click = uv * (np.asarray(image_size) - 1)
-    distance = np.linalg.norm(pixels - click, axis=1)
-    # Escalating ROI and nearest-quartile front surface are adapted from SuperNav.
-    base_from_odom = np.linalg.inv(_rigid(odom_from_base))
-    anchor = None
-    for radius in (4, 8, 12, 16):
-        indices = np.flatnonzero(distance <= radius)
-        support = 0
-        if not len(indices):
-            continue
-        cutoff = np.quantile(depth[indices], 0.25) + 0.15
-        selected = indices[depth[indices] <= cutoff]
-        in_base = points[selected] @ base_from_odom[:3, :3].T + base_from_odom[:3, 3]
-        selected = selected[in_base[:, 2] > calibration.ground_z_base + 0.12]
-        if anchor is not None:
-            selected = selected[np.abs(depth[selected] - anchor) <= 0.15]
-        support = len(selected)
-        if support >= 3:
-            break
-        if anchor is None:
-            # Widen only around an existing foreground return, never onto a distant wall.
-            if not len(selected):
-                raise VisualGoalError(
-                    "no_target_surface", radius_px=radius, projected=len(indices), supported=0
-                )
-            anchor = float(np.min(depth[selected]))
-    else:
-        raise VisualGoalError(
-            "no_target_surface", radius_px=radius, projected=len(indices), supported=support
-        )
-    target = np.median(points[selected], axis=0)
-    base = _rigid(odom_from_base)[:3, 3]
+    surface = select_visual_surface(point, image_size, calibration, odom_from_base, points_odom)
+    target = np.median(surface, axis=0)
+    base = np.asarray(odom_from_base)[:3, 3]
     delta = target[:2] - base[:2]
     distance_to_target = float(np.linalg.norm(delta))
     if distance_to_target <= standoff:

@@ -3,7 +3,12 @@
 import numpy as np
 import pytest
 
-from dimos.navigation.nx_visual_goal import CameraCalibration, VisualGoalError, resolve_visual_goal
+from dimos.navigation.nx_visual_goal import (
+    CameraCalibration,
+    VisualGoalError,
+    local_floor_z,
+    resolve_visual_goal,
+)
 
 
 def calibration(**changes):
@@ -58,6 +63,67 @@ def test_two_foreground_returns_must_not_snap_to_dense_background() -> None:
         solve(sparse + background)
     assert error.value.diagnostics == {"radius_px": 16, "projected": 14, "supported": 2}
     assert solve(sparse + background + [[2, 0.12, 0]]).target_distance == pytest.approx(np.hypot(2, 0.01))
+
+
+def test_one_close_return_blocks_dense_rear_wall() -> None:
+    with pytest.raises(VisualGoalError, match="no_target_surface") as error:
+        solve([[2, 0, 0]] + [[6, 0.01 * i, 0] for i in range(-16, 17)])
+    assert error.value.diagnostics["supported"] == 1
+    assert error.value.retry_hint is None
+
+
+def test_gap_in_foreground_does_not_select_wall() -> None:
+    wall = [[6, 0.01 * i, 0] for i in range(-8, 9)]
+    panel = [[2, 0.2, z] for z in (-0.05, 0, 0.05)]
+    with pytest.raises(VisualGoalError, match="no_target_surface") as error:
+        solve(wall + panel)
+    assert error.value.diagnostics["nearer_points"] == 3
+
+
+def _flat_floor() -> np.ndarray:
+    return np.array([[i / 10, j / 10, 0.0] for i in range(-14, 15) for j in range(-14, 15)])
+
+
+def test_floor_requires_distributed_consistent_evidence_and_default_height() -> None:
+    pose = np.eye(4)
+    pose[2, 3] = 0.3
+    cal = calibration(ground_z_base=0.0)
+    floor = _flat_floor()
+    assert local_floor_z(floor, pose, cal) == pytest.approx(0)
+    assert local_floor_z(floor, pose, calibration()) is None
+    assert local_floor_z(floor[floor[:, 1] > 0], pose, cal) is None
+    assert local_floor_z(np.repeat(floor[::70], 100, axis=0), pose, cal) is None
+    floor[floor[:, 1] > 0, 2] = -0.14
+    assert local_floor_z(floor, pose, cal) is None
+    pose[2, 3] = 0.12
+    assert local_floor_z(_flat_floor(), pose, cal) is None
+
+
+def test_floor_click_requires_explicit_reselection_and_path_checks() -> None:
+    pose = np.eye(4)
+    pose[2, 3] = 0.3
+    cal = calibration(width=640, height=360, ground_z_base=0.0,
+                      K=[[400, 0, 319.5], [0, 400, 179.5], [0, 0, 1]])
+    floor = np.vstack((_flat_floor(), [[5, y, 0] for y in (-0.01, 0, 0.01)]))
+    panel = [[2, y, z] for y in (-0.015, 0.015) for z in (0.26, 0.30)]
+    cloud = np.vstack((floor, panel))
+    click = (0.5, 203.5 / 359)
+    for data in (floor, cloud):
+        with pytest.raises(VisualGoalError, match="no_target_surface") as error:
+            resolve_visual_goal(click, (640, 360), cal, pose, data,
+                                lambda *_: pytest.fail("no automatic goal"), lambda *_: False)
+        assert error.value.diagnostics["supported"] == 0
+        if data is floor:
+            assert error.value.retry_hint is None
+    hint = error.value.retry_hint
+    assert hint is not None and hint[1] < click[1]
+    args = (hint, (640, 360), cal, pose, cloud)
+    with pytest.raises(VisualGoalError, match="observation_pose_not_free"):
+        resolve_visual_goal(*args, lambda *_: False, lambda *_: True)
+    with pytest.raises(VisualGoalError, match="observation_pose_unreachable"):
+        resolve_visual_goal(*args, lambda *_: True, lambda *_: False)
+    goal = resolve_visual_goal(*args, lambda *_: True, lambda *_: True)
+    assert goal.target_distance == pytest.approx(2, abs=0.01)
 
 
 def test_invalid_or_missing_inputs():

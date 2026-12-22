@@ -117,6 +117,25 @@ def test_floor_only_has_explicit_failure(module_and_pose):
     module._map.as_numpy = lambda: (np.array([[2, 0, -0.3]] * 3), None)
     assert locate(module, pose)["reason"] == "no_target_surface"
 
+def test_floor_hint_is_an_rpc_rejection_and_reselection_rechecks_map(module_and_pose: tuple) -> None:
+    module, pose, calibration, path = module_and_pose
+    calibration.update(width=640, height=360, ground_z_base=0.0,
+                       K=[[400, 0, 319.5], [0, 400, 179.5], [0, 0, 1]])
+    path.write_text(json.dumps(calibration), encoding="utf-8")
+    floor = [[i / 10, j / 10, -0.3] for i in range(-14, 15) for j in range(-14, 15)]
+    panel = [[2, y, z] for y in (-0.015, 0.015) for z in (-0.04, 0)]
+    cloud = np.array(floor + panel + [[5, 0, -0.3]])
+    module._map.as_numpy = lambda: (cloud, None)
+    result = module.locate_visual_goal("drawer", 0.5, 203.5 / 359, NOW, 640, 360, pose)
+    assert not result["ok"] and "target_odom" not in result
+    assert result["depth_support"]["supported"] == 0
+    u, v = json.loads(json.dumps(result))["retry_hint"]
+    assert module.locate_visual_goal("drawer", u, v, NOW, 640, 360, pose)["ok"]
+    module._costmap.grid[:, 25] = -1
+    blocked = module.locate_visual_goal("drawer", u, v, NOW, 640, 360, pose)
+    assert blocked["reason"] == "observation_pose_unreachable"
+
+
 def test_cache_status_and_recovery(module_and_pose):
     module, pose, _, _ = module_and_pose
     module._map.ts = NOW - 4

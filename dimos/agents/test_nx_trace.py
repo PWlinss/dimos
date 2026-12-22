@@ -21,6 +21,22 @@ from dimos.agents import nx_trace
 from dimos.agents.nx_trace_report import report
 
 
+@pytest.fixture(autouse=True)
+def _close_trace(request: pytest.FixtureRequest) -> None:
+    request.addfinalizer(nx_trace.close_writer)
+
+
+def test_writer_drains_and_restarts(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(nx_trace, "_directory", lambda: tmp_path)
+    monkeypatch.setenv("DIMOS_NX_TRACE_RUN", "123")
+    for event in ("visual_rejected", "visual_depth_refresh"):
+        nx_trace.trace(event)
+        nx_trace.close_writer()
+        assert nx_trace._writer is None
+    lines = (tmp_path / "123.jsonl").read_text(encoding="utf-8").splitlines()
+    assert [json.loads(line)["event"] for line in lines] == ["visual_rejected", "visual_depth_refresh"]
+
+
 def test_private_trace(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(nx_trace, "_directory", lambda: tmp_path)
     for run in ("", "../bad"):
@@ -78,6 +94,7 @@ def test_report_separates_dialogue_and_task_evidence() -> None:
             "task_id": "t",
             "attempt": {"reason": "no_target_surface"},
         },
+        {"ts": 5.5, "event": "visual_depth_refresh", "task_id": "t"},
         {"ts": 6, "event": "memory_write", "task_id": "t", "confirmed": True},
         {
             "ts": 7,
@@ -98,6 +115,7 @@ def test_report_separates_dialogue_and_task_evidence() -> None:
     assert "对话 answered" in summary and "目标 扫把  failed" in summary
     assert "到达 是" in summary and "观察点保存 否" in summary and "同名地点" in summary
     assert "partial 1" in summary and "no_target_surface \u00d7 1" in summary
+    assert "visual_depth_refresh × 1" in summary
 
 
 def test_report_shows_final_patrol_target_without_claiming_return() -> None:

@@ -73,7 +73,8 @@ def test_writes_compare_expected_scene_with_current_journal_under_lock():
     assert writes == [point] and memory.recent_task_events(owner)[0]["task_id"] == "a"
 
 
-def test_agent_broom_conversation_with_real_tools_and_scene_journal(monkeypatch, tmp_path):
+def test_agent_broom_conversation_with_real_tools_and_scene_journal(monkeypatch, tmp_path, request):
+    request.addfinalizer(nx_trace.close_writer)
     monkeypatch.setenv("DIMOS_NX_TRACE_RUN", "20261216-000000-1")
     monkeypatch.setattr(nx_trace, "_directory", lambda: tmp_path / "traces")
     scene = tmp_path / "scene"

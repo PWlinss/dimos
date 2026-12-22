@@ -58,7 +58,7 @@ def _describe(rows: list[Row]) -> list[str]:
             hints[_label(row["attempt"].get("reason"))] += 1
         if event in {"tool_error", "feedback_error", "agent_error", "search_cleanup_error"}:
             hints[f"{event}({_label(row.get('error_type'))})"] += 1
-        if event in {"search_correction", "stop_request"}:
+        if event in {"search_correction", "stop_request", "visual_depth_refresh"}:
             hints[event] += 1
         if isinstance(row.get("task_id"), str):
             tasks[row["task_id"]].append(row)

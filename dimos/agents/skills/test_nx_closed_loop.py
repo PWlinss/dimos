@@ -14,6 +14,7 @@
 
 import json
 from collections import OrderedDict
+from collections.abc import Iterator
 import re
 import threading
 import time
@@ -29,7 +30,7 @@ from dimos.navigation.base import NavigationState
 
 
 @pytest.fixture(autouse=True)
-def _scene(monkeypatch: Any, tmp_path: Any) -> None:
+def _scene(monkeypatch: Any, tmp_path: Any) -> Iterator[None]:
     # Only deterministic verifier responses in offline tests. Failure cases override this.
     monkeypatch.setattr(
         "dimos.agents.skills.site_inspection.classify_object",
@@ -37,6 +38,20 @@ def _scene(monkeypatch: Any, tmp_path: Any) -> None:
     )
     monkeypatch.setenv("DIMOS_NX_SCENE_MEMORY", str(tmp_path / "scene"))
     monkeypatch.setenv("DIMOS_NX_NAVIGATION_LOG_DIR", str(tmp_path / "navlogs"))
+    # Some tests intentionally finish with a task awaiting user input. Release
+    # only their deadline waiters after assertions, keeping real expiry behavior.
+    waiters: list[tuple[threading.Event, threading.Thread]] = []
+    expire = NXClosedLoopNavigationSkillContainer._expire_task
+
+    def tracked_expiry(skill: NXClosedLoopNavigationSkillContainer, task: Any) -> None:
+        waiters.append((task.finished, threading.current_thread()))
+        expire(skill, task)
+
+    monkeypatch.setattr(NXClosedLoopNavigationSkillContainer, "_expire_task", tracked_expiry)
+    yield
+    for finished, thread in waiters:
+        finished.set()
+        thread.join(timeout=1)
 
 
 class FakeImage:
@@ -147,6 +162,8 @@ def _skill(
     )
     skill._latest_odom_received_monotonic = time.monotonic()
     skill._latest_image = None
+    # Unit tests must not lazily start the real LCM transform listener.
+    skill._tf = SimpleNamespace(get=lambda *_args, **_kwargs: None)
     skill._latest_image_received_monotonic = None
     skill._skill_started = True
     skill._spatial_memory = FakeSnapshot(locations)
@@ -1259,6 +1276,84 @@ def test_arrived_memory_view_blocks_replay_after_no_depth_but_not_partial() -> N
     assert "no_target_surface" in skill.navigate_to_visual_point(obs, [0.79, 0.59])
     assert task.phase == "failed" and not task.active
     assert task.steps == len(skill._navigation_spec.goals) == 1
+    assert not skill._spatial_memory.saved_observations
+
+
+def _drawer_depth_failure() -> NXClosedLoopNavigationSkillContainer:
+    skill = _context_skill()
+    skill.begin_context_turn(
+        "请靠近木质抽屉柜，移动到能看清三层抽屉和把手的正面位置后停下。若路径受阻则停下。本轮不保存观察点。",
+        1, "a" * 64,
+    )
+    assert skill.start_navigation_task("木质抽屉柜")["__dimos_tool_image__"]
+    skill._visual_goal = SimpleNamespace(locate_visual_goal=lambda *_: {
+        "ok": False, "reason": "no_target_surface", "retry_hint": [0.5844, 0.4486],
+    })
+    return skill
+
+
+def test_drawer_only_one_stationary_refresh_no_automatic_approach() -> None:
+    skill = _drawer_depth_failure()
+    task = skill._task
+    old = task.observation_id
+    first = skill.navigate_to_visual_point(old, [0.57, 0.48])
+    assert "Depth-only proposal [0.5844, 0.4486]" in first
+    assert "retry instructions" in skill.observe()
+    assert "different" in skill.navigate_to_visual_point(old, [0.57, 0.48])
+    assert not task.depth_refreshed
+    result = skill.invoke_context_skill(1, "navigate_to_visual_point", [old, [0.57, 0.53]], {})
+    assert result["__dimos_tool_image__"] and task.depth_refreshed
+    assert task.observe_calls == 1 and "retry instructions" in skill.observe()
+    new = task.observation_id
+    assert new != old and new in result["text"] and not task.unsupported_image_points
+    assert "stale" in skill.navigate_to_visual_point(old, [0.58, 0.44])
+    assert "full arrival required" in skill.finish_navigation_task("已到达", True)
+    assert "no_target_surface" in skill.navigate_to_visual_point(new, [0.57, 0.48])
+    failure = skill.invoke_context_skill(1, "navigate_to_visual_point", [new, [0.57, 0.53]], {})
+    assert failure["status"] == "failed" and not task.active
+    assert not skill._navigation_spec.goals and not skill._spatial_memory.saved_observations
+
+
+def test_drawer_refresh_respects_existing_observation_budget() -> None:
+    skill = _drawer_depth_failure()
+    task = skill._task
+    task.observe_calls = skill._max_observations_per_task
+    old = task.observation_id
+    skill.navigate_to_visual_point(old, [0.57, 0.48])
+    result = skill.navigate_to_visual_point(old, [0.57, 0.53])
+    assert "no_target_surface" in result and not task.active and not task.depth_refreshed
+    assert not skill._navigation_spec.goals
+
+
+@pytest.mark.parametrize("condition", ["timeout", "old", "movement", "height", "scene", "cancel", "no_tf"])
+def test_drawer_refresh_fails_closed(condition: str) -> None:
+    skill = _drawer_depth_failure()
+    task = skill._task
+    obs = task.observation_id
+    skill.navigate_to_visual_point(obs, [0.57, 0.48])
+    capture = skill._wait_for_post_result_image
+
+    def changed(*args: Any) -> Any:
+        if condition == "timeout":
+            return None
+        if condition == "old":
+            return task.observation
+        if condition == "movement":
+            task.moved_during_assessment = True
+        if condition == "height":
+            skill._on_odom(PoseStamped(frame_id="odom", position=Vector3(0, 0, -0.18),
+                                       orientation=Quaternion()))
+        if condition == "scene":
+            skill._spatial_memory.scene = "different"
+        if condition == "cancel":
+            skill.stop_navigation()
+        if condition == "no_tf":
+            skill._tf = SimpleNamespace(get=lambda *_args, **_kw: None)
+        return capture(*args)
+
+    skill._wait_for_post_result_image = changed
+    assert isinstance(skill.navigate_to_visual_point(obs, [0.57, 0.53]), str)
+    assert not task.active and not skill._navigation_spec.goals
     assert not skill._spatial_memory.saved_observations
 
 

@@ -140,6 +140,7 @@ class _Task:
     observation_name: str = ""
     view_requirement: str = ""
     unsupported_image_points: set[tuple[float, float]] = field(default_factory=set)
+    depth_refreshed: bool = False
     last_result: dict[str, Any] = field(default_factory=dict)
     attempts: list[dict[str, Any]] = field(default_factory=list)
     verification: str = "not_checked"
@@ -1460,6 +1461,37 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             self._invalidate_callback(task.task_id)
             return self._terminal_payload(f"{task.query}: {result}", task.phase)
 
+    def _refresh_depth_observation(self, task: _Task, previous_id: str) -> str | dict[str, Any]:
+        """Wait outside the task lock. A new frame grants no motion or arrival."""
+        image = self._wait_for_post_result_image(time.monotonic(), task.finished)
+        with self._task_lock:
+            if (self._valid_task() is not task or task.observation_id != previous_id
+                    or task.phase != "assessing" or task.segment_active or task.finished.is_set()):
+                return "Error: visual observation changed or task ended; no motion sent."
+            previous_pose = task.observation_pose
+            if (image is None or task.observation is None or not image.ts > task.observation.ts
+                    or task.moved_during_assessment or not self._stationary_for_save()
+                    or not previous_pose or not self._observation_pose_is_current(previous_pose)
+                    or not self._scene_current(task.context_scene)):
+                return self._close_without_motion(
+                    task, "no_target_surface：未获得同场景、同位姿的新画面，未下发移动。"
+                )
+            observation_id = self._freeze_observation(task, image)
+            if (not task.fresh_observation() or not task.observation_pose
+                    or abs(task.observation_pose["z"] - previous_pose["z"]) > 0.1
+                    or not self._observation_pose_is_current(task.observation_pose)):
+                return self._close_without_motion(task, "no_target_surface：新画面或位姿无效，未下发移动。")
+            task.phase = "observing"
+            trace("visual_depth_refresh", task.context_owner, task.input_generation,
+                  task_id=task.task_id, previous_id=previous_id, observation_id=observation_id)
+            return {
+                "__dimos_tool_image__": True,
+                "text": f"no_target_surface twice. New observation_id={observation_id}. No motion sent. "
+                        "Use only this new frame. Reselect a solid part of the same visible object "
+                        "with navigate_to_visual_point or finish unsuccessfully. No further refresh.",
+                "image": image.agent_encode(),
+            }
+
     @skill
     def navigate_to_visual_point(self, observation_id: str, point: list[float]) -> str | dict[str, Any]:
         """Use a normalized image point from the current observation to approach a visible object.
@@ -1513,6 +1545,14 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                                       "observation_id": observation_id, "image_point": sample})
                 if isinstance(result.get("depth_support"), dict):
                     task.attempts[-1]["depth_support"] = result["depth_support"]
+                hint = result.get("retry_hint")
+                proposal = ""
+                if (reason == "no_target_surface" and isinstance(hint, list) and len(hint) == 2
+                        and all(type(v) in (float, int) and 0 < v < 1 for v in hint)
+                        and tuple(hint) != sample and tuple(hint) not in task.unsupported_image_points):
+                    task.attempts[-1]["retry_hint"] = hint
+                    proposal = (f" Depth-only proposal {hint} in this image. Use it ONLY if visually "
+                                "inside the same solid target. It does not identify the object.")
                 trace("visual_rejected", task.context_owner, task.input_generation,
                       task_id=task.task_id, attempt=task.attempts[-1])
                 if reason == "map_stale":
@@ -1526,13 +1566,27 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                     if len(task.unsupported_image_points) < 2:
                         return ("Error: no_target_surface; no motion sent. Retry once on a different solid "
                                 "part of this object, away from floor, edges and occluders. Never repeat "
-                                "an arrived viewpoint. If uncertain, finish_navigation_task(success=False).")
+                                "an arrived viewpoint. If uncertain, finish_navigation_task(success=False)."
+                                + proposal)
                     if not recover_depth:
-                        return self._close_without_motion(
-                            task, "no_target_surface：同帧两个选点均缺少可靠深度，未下发移动。"
-                        )
+                        if not (task.context_scene and task.context_action == "direct"
+                                and task.goal_type == "object" and task.view_requirement
+                                and not task.exploration_allowed and not task.depth_refreshed
+                                and task.observe_calls < self._max_observations_per_task
+                                and task.steps == 0 and task.phase == "observing"
+                                and task.fresh_observation() and self._stationary_for_save()
+                                and self._observation_pose_is_current(pose)):
+                            return self._close_without_motion(
+                                task, "no_target_surface：同帧两个选点均缺少可靠深度，未下发移动。"
+                            )
+                        task.depth_refreshed = True
+                        task.observe_calls += 1
+                        task.phase = "assessing"
+                        task.moved_during_assessment = False
                 else:
                     return f"Error: {reason}; no motion sent."
+            if not recover_depth:
+                return self._refresh_depth_observation(task, observation_id)
             # Fetch candidates outside the task lock. Never move automatically on a depth failure.
             alternatives = self._search_frontiers(expected_task=task)
             if isinstance(alternatives, str):
@@ -2765,6 +2819,10 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 return "Error: the navigation task was cancelled."
             if task.segment_active:
                 return "Error: wait for the navigation segment result before observing."
+            if task.view_requirement and task.steps == 0 and (
+                task.depth_refreshed or task.unsupported_image_points
+            ):
+                return "Error: use the current visual retry instructions or finish unsuccessfully."
             if task.observe_calls >= self._max_observations_per_task:
                 return "Error: per-task observation limit reached; do not retry."
             task.observe_calls += 1
@@ -3301,7 +3359,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             if task is not None and task.active and task.phase == "assessing" and task.observation_pose:
                 pose = task.observation_pose
                 yaw = odom.orientation.to_euler().z
-                if (not all(math.isfinite(v) for v in (odom.position.x, odom.position.y, yaw))
+                if (not all(math.isfinite(v) for v in (odom.position.x, odom.position.y, odom.position.z, yaw))
+                        or abs(odom.position.z - pose["z"]) > 0.1
                         or odom.frame_id != pose["frame_id"] or math.hypot(odom.position.x - pose["x"], odom.position.y - pose["y"]) > 0.1
                         or abs(math.atan2(math.sin(yaw - pose["yaw"]), math.cos(yaw - pose["yaw"]))) > 0.1):
                     task.moved_during_assessment = True
