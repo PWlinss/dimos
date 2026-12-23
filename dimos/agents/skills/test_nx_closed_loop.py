@@ -1471,6 +1471,26 @@ def test_visible_search_with_missing_depth_refreshes_once_then_stops(monkeypatch
     assert not skill._spatial_memory.saved_observations
 
 
+def test_uncertain_after_depth_rejection_does_not_leave_for_memory(monkeypatch: Any) -> None:
+    skill, cid = _live_drawer()
+    skill._visual_goal = SimpleNamespace(locate_visual_goal=lambda *_: {
+        "ok": False, "reason": "no_target_surface",
+    })
+    monkeypatch.setattr("dimos.agents.skills.site_inspection.classify_object",
+                        lambda *a, **kw: ("uncertain", "无法确认"))
+    task = skill._task
+    old = task.observation_id
+    skill.navigate_to_visual_point(old, [0.52, 0.50])
+    assert "no motion" in skill.navigate_to_candidate(cid).lower()
+    result = skill.navigate_to_visual_point(old, [0.52, 0.45])
+    assert result["__dimos_tool_image__"] and task.observation_id != old
+    assert "no motion" in skill.navigate_to_candidate(cid).lower()
+    assert "retry instructions" in skill.observe()
+    skill.navigate_to_visual_point(task.observation_id, [0.53, 0.48])
+    skill.navigate_to_visual_point(task.observation_id, [0.51, 0.52])
+    assert not task.active and not skill._navigation_spec.goals
+
+
 @pytest.mark.parametrize("count,pauses", [(18, 0), (3, 2)])
 def test_live_search_limits_preview_work(count: int, pauses: int) -> None:
     skill, _ = _live_drawer()
@@ -1506,6 +1526,24 @@ def _drawer_depth_failure() -> NXClosedLoopNavigationSkillContainer:
         "ok": False, "reason": "no_target_surface", "retry_hint": [0.5844, 0.4486],
     })
     return skill
+
+
+@pytest.mark.parametrize("reason", ["image_time_tf_unavailable", "current_tf_unavailable"])
+def test_transform_recovery_never_substitutes_current_pose(reason: str) -> None:
+    skill = _drawer_depth_failure()
+    task = skill._task
+    old = task.observation_id
+    skill._visual_goal.locate_visual_goal = lambda *_: {
+        "ok": False, "reason": reason, "timing": {"image_age_s": 12.5},
+    }
+    reply = skill.navigate_to_visual_point(old, [0.32, 0.36])
+    assert task.attempts[-1]["timing"]["image_age_s"] == 12.5
+    if reason == "image_time_tf_unavailable":
+        assert reply["__dimos_tool_image__"] and reason in reply["text"]
+        assert task.observation_id != old and task.depth_refreshed
+        assert "stale" in skill.navigate_to_visual_point(old, [0.32, 0.36])
+        reply = skill.navigate_to_visual_point(task.observation_id, [0.32, 0.36])
+    assert reason in reply and not task.active and not skill._navigation_spec.goals
 
 
 def _drawer_projection(x: float, y: float = 0.0) -> dict[str, Any]:
@@ -1585,6 +1623,42 @@ def test_lost_visual_target_fails_closed_at_first_checkpoint(monkeypatch, status
     assert task.phase == "failed" and status in task.last_result["reason"]
     assert "Error" in skill.navigate_to_candidate(task.candidate_id)
     assert len(skill._navigation_spec.goals) == 1 and not task.observed_at
+
+
+@pytest.mark.parametrize("first,quality", [
+    ("confirmed", "confirmed"), ("not_visible", "confirmed"), ("not_visible", "uncertain"),
+    ("uncertain", "not_visible"), ("confirmed", "unavailable"),
+])
+def test_plain_find_stopped_view_is_not_arrival_or_permission_to_save(
+    monkeypatch: Any, first: str, quality: str,
+) -> None:
+    skill, _ = _live_drawer()
+    task, nav = skill._task, skill._navigation_spec
+    skill._visual_goal = SimpleNamespace(locate_visual_goal=lambda *_: _drawer_projection(2.90))
+    skill._settle_search_pause = lambda *_: True
+    skill._sample_search_frame = lambda *_: None
+    nav.reached = False
+    nav.get_state = lambda: (NavigationState.IDLE if nav.cancelled or not nav.goals
+                             else NavigationState.FOLLOWING_PATH)
+
+    def drive(goal: PoseStamped) -> None:
+        skill._latest_odom.position.x = task.travelled_distance = 1.02
+
+    nav.on_goal = drive
+    frames = []
+
+    def assess(model: str, image: Any, query: str, **kwargs: Any) -> tuple[str, str]:
+        frames.append(image)
+        return (quality if kwargs.get("view_requirement") else first), "抽屉和把手"
+
+    monkeypatch.setattr("dimos.agents.skills.site_inspection.classify_object", assess)
+    assert skill.navigate_to_visual_point(task.observation_id, [0.57, 0.48])["__dimos_yield_segment__"]
+    assert skill._agent_spec.event.wait(2), task.last_result
+    assert len(frames) == 2 and (frames[0] is frames[1]) == (first == "confirmed")
+    assert task.phase == ("completed" if quality == "confirmed" else "failed")
+    assert task.evidence_flags() == {"observed": quality == "confirmed", "arrived": False, "saved": False}
+    assert not skill._rememberable_task and not skill._spatial_memory.saved_observations
+    assert len(nav.goals) == 1 and nav.cancelled
 
 
 def test_obstacle_at_checkpoint_cannot_be_replayed(monkeypatch):

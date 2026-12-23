@@ -90,6 +90,9 @@ def test_stale_tf_and_map_rejected(module_and_pose):
     module._tf.image_tf.ts = NOW - 0.11
     assert locate(module, pose)["reason"] == "image_time_tf_unavailable"
     module._tf.image_tf.ts = NOW
+    module._tf.current_tf.ts = NOW - 0.6
+    assert locate(module, pose)["reason"] == "current_tf_unavailable"
+    module._tf.current_tf.ts = NOW
     module._map.ts = NOW - 3.1
     assert locate(module, pose)["reason"] == "map_stale"
     module._map.ts = NOW
@@ -150,6 +153,7 @@ def test_floor_hint_is_an_rpc_rejection_and_reselection_rechecks_map(module_and_
     result = module.locate_visual_goal("drawer", 0.5, 203.5 / 359, NOW, 640, 360, pose)
     assert not result["ok"] and "target_odom" not in result
     assert result["depth_support"]["supported"] == 0
+    assert result["timing"]["map_minus_image_s"] == pytest.approx(module._map.ts - NOW)
     u, v = json.loads(json.dumps(result))["retry_hint"]
     assert module.locate_visual_goal("drawer", u, v, NOW, 640, 360, pose)["ok"]
     module._costmap.grid[:, 25] = -1

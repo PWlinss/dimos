@@ -207,13 +207,15 @@ class NxVisualGoalModule(Module):
             }
         tf = self.tf.get(self.world_frame_id, "base_link", image_ts, 0.1)
         current = self.tf.get(self.world_frame_id, "base_link")
-        if (
-            tf is None
-            or abs(tf.ts - image_ts) > 0.1
-            or current is None
-            or not 0 <= now - current.ts <= 0.5
-        ):
-            return fail("image_time_tf_unavailable")
+        timing = {
+            "image_age_s": round(now - image_ts, 3),
+            "map_age_s": round(now - cloud.ts, 3),
+            "map_minus_image_s": round(cloud.ts - image_ts, 3),
+        }
+        if current is None or not 0 <= now - current.ts <= 0.5:
+            return {**fail("current_tf_unavailable"), "timing": timing}
+        if tf is None or not abs(tf.ts - image_ts) <= 0.1:
+            return {**fail("image_time_tf_unavailable"), "timing": timing}
         try:
             mat = tf.to_matrix()
             yaw = tf.rotation.to_euler().z
@@ -320,6 +322,7 @@ class NxVisualGoalModule(Module):
             )
         except VisualGoalError as exc:
             failure = fail(exc.reason)
+            failure["timing"] = timing
             if exc.diagnostics:
                 failure["depth_support"] = exc.diagnostics
             if exc.retry_hint is not None:

@@ -209,28 +209,64 @@ def _surface_indices(
     )
 
 
+def _regional_support(
+    click: np.ndarray, pixels: np.ndarray, depth: np.ndarray, above: np.ndarray,
+    distance: np.ndarray, size: tuple[int, int],
+) -> np.ndarray | None:
+    """Fill sparse sampling gaps only around a measured, above-floor foreground seed."""
+    radius = min(26.0, min(size) * 0.075)
+    core = np.flatnonzero(distance <= 8)
+    if radius <= 16 or not len(core):
+        return None
+    # Never replace a central foreground hit with a better sampled layer.
+    inner = core[distance[core] <= 4]
+    seed_ring = inner if len(inner) else core
+    seed = seed_ring[np.argmin(depth[seed_ring])]
+    anchor = depth[seed]
+    if not above[seed] or np.any(
+        (distance <= max(radius, _foreground_guard(size))) & (depth < anchor - 0.15)
+    ):
+        return None
+    indices = np.flatnonzero((distance <= radius) & above & (np.abs(depth - anchor) <= 0.15))
+    if len(indices) < 5 or np.ptp(depth[indices]) > 0.20:
+        return None
+    # Repeated returns, a line, a side edge and a patch entirely above/below
+    # the click cannot establish four independent surrounding regions.
+    offsets = pixels[indices] - click
+    if not all(np.any((sx * offsets[:, 0] >= 2) & (sy * offsets[:, 1] >= 2))
+               for sx, sy in ((1, 1), (-1, 1), (-1, -1), (1, -1))):
+        return None
+    return indices
+
+
 def _retry_hint(
     click: np.ndarray, pixels: np.ndarray, depth: np.ndarray, above: np.ndarray,
     distance: np.ndarray, size: tuple[int, int],
 ) -> tuple[float, float] | None:
     """Suggest a nearby pixel for visual review only. Never substitute a motion target."""
+    radius = min(44.0, size[1] * 0.125)
+    # Bound all trial projections to one local window including the veto halo.
+    local = distance <= radius + _foreground_guard(size) + 1
+    pixels, depth, above, distance = pixels[local], depth[local], above[local], distance[local]
     core = distance <= 4
-    if not core.any() or above[core].any():
+    nearby = above & (distance <= radius)
+    if core.any() and not above[core].any():
+        nearby &= (pixels[:, 1] < click[1]) & (depth < depth[core].min() - 0.15)
+    if not nearby.any():
         return None
-    # Only search above the rejected floor hit and strictly in front of it.
-    # Require a patch spanning the click column, not a thin edge or a distant wall.
-    nearby = np.flatnonzero(
-        above & (distance <= min(36, size[1] * 0.1)) & (pixels[:, 1] < click[1])
-        & (depth < depth[core].min() - 0.15)
-    )
-    if len(nearby) < 4:
+    # A sparse seed or a background veto can also benefit from a re-click.
+    # Never skip a nearer return to propose a denser layer behind it.
+    front = float(depth[nearby].min())
+    if core.any() and front > depth[core].min() + 0.15:
         return None
-    cluster = nearby[depth[nearby] <= depth[nearby].min() + 0.15]
+    cluster = np.flatnonzero(nearby & (depth <= front + 0.15))
     patch = pixels[cluster]
     if (len(cluster) < 4 or not patch[:, 0].min() < click[0] < patch[:, 0].max()
-            or np.ptp(patch[:, 1]) < 4):
+            or np.ptp(patch[:, 1]) < 4 or len(np.unique(np.floor(patch / 3), axis=0)) < 4):
         return None
     for idx in cluster[np.argsort(distance[cluster])[:8]]:
+        if distance[idx] > min(36, size[1] * 0.1):
+            break
         uv = np.round(pixels[idx] / (np.asarray(size) - 1), 4)
         if not np.all((uv > 0) & (uv < 1)):
             continue
@@ -271,8 +307,13 @@ def select_visual_surface(
     try:
         return points[_surface_indices(distance, depth, above, guard_px=_foreground_guard(image_size))]
     except VisualGoalError as exc:
+        if (floor_z is not None or calibration.ground_z_base != 0) and 0 < exc.diagnostics["supported"] < 3:
+            region = _regional_support(click, pixels, depth, above, distance, image_size)
+            if region is not None:
+                return points[region]
         if floor_z is not None:
             exc.diagnostics["floor_odom_m"] = round(floor_z, 3)
+        if floor_z is not None or calibration.ground_z_base != 0:
             exc.retry_hint = _retry_hint(click, pixels, depth, above, distance, image_size)
         raise
 
@@ -314,7 +355,11 @@ def resolve_visual_goal(
             margin = view_clearance(x, y, float(target[0]), float(target[1])) if view_clearance else 0.0
             if margin is None or not math.isfinite(margin):
                 continue
-            score = min(margin, 0.40) - abs(angle) * 0.008 - extra * 0.6
+            # Lateral viewpoints can require a sharp turn away from the target
+            # during approach even though the final yaw faces it.
+            approach = math.atan2(y - base[1], x - base[0])
+            turn = abs(math.remainder(yaw - approach, math.tau))
+            score = min(margin, 0.40) - abs(angle) * 0.008 - extra * 0.6 - turn * 0.25
             candidates.append((score, x, y))
     if not candidates:
         raise VisualGoalError("observation_pose_not_free")

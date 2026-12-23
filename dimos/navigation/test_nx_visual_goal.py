@@ -5,6 +5,7 @@ import pytest
 
 from dimos.navigation.nx_visual_goal import (
     CameraCalibration,
+    VisualGoal,
     VisualGoalError,
     local_floor_z,
     resolve_visual_goal,
@@ -137,6 +138,47 @@ def test_floor_click_requires_explicit_reselection_and_path_checks() -> None:
         resolve_visual_goal(*args, lambda *_: True, lambda *_: False)
     goal = resolve_visual_goal(*args, lambda *_: True, lambda *_: True)
     assert goal.target_distance == pytest.approx(2, abs=0.01)
+
+
+def _regional_goal(offsets: list[tuple[float, float, float]]) -> VisualGoal:
+    cal = calibration(width=640, height=360,
+                      K=[[400, 0, 319.5], [0, 400, 179.5], [0, 0, 1]])
+    points = np.asarray([[z, -u * z / 400, -v * z / 400] for u, v, z in offsets])
+    return resolve_visual_goal((0.5, 0.5), (640, 360), cal, np.eye(4),
+                               points, lambda *_: True, lambda *_: True)
+
+
+def test_sparse_panel_needs_a_seed_and_surrounding_same_layer() -> None:
+    panel = [(u, v, 2.0) for u in (-14, 14) for v in (-14, 14)]
+    seed = [(0, 0, 2.0)]
+    assert _regional_goal(seed + panel).target_distance == pytest.approx(2)
+    for invalid in (seed + panel[:3] * 3, seed + [(u, v, 4.0) for u, v, _ in panel],
+                    seed + panel + [(21, 0, 1.5)], seed + [(0, 18, 2.0)] * 6):
+        with pytest.raises(VisualGoalError, match="no_target_surface"):
+            _regional_goal(invalid)
+
+
+def test_vetoed_wall_suggests_only_verified_foreground_for_manual_reselection() -> None:
+    wall = [(0, 0, 3.8), (1, 0, 3.8), (-1, 0, 3.8)]
+    panel = [(u, v, 2.0) for u in (-4, 4) for v in (7, 14)]
+    with pytest.raises(VisualGoalError, match="no_target_surface") as error:
+        _regional_goal(wall + panel)
+    assert error.value.diagnostics["nearer_points"] == 4
+    hint = error.value.retry_hint
+    assert hint is not None and 0.51 < hint[1] < 0.55
+    with pytest.raises(VisualGoalError) as occluded:
+        _regional_goal(wall + panel + [(0, 0, 1.0)])
+    assert occluded.value.retry_hint is None
+
+
+def test_near_equal_clearance_prefers_approach_facing_the_target() -> None:
+    points = np.array([[2.7, 0, 0], [2.7, 0.01, 0], [2.7, -0.01, 0]])
+    goal = resolve_visual_goal(
+        (0.5, 0.5), (100, 100), calibration(), np.eye(4), points,
+        lambda *_: True, lambda *_: True,
+        view_clearance=lambda x, y, *_: 0.2 if abs(y) < 0.01 else 0.35,
+    )
+    assert goal.observation_pose == pytest.approx((1.7, 0, 0))
 
 
 def test_invalid_or_missing_inputs():
