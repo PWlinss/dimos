@@ -253,13 +253,14 @@ def _regional_support(
 
 
 def _retry_hint(
-    click: np.ndarray, pixels: np.ndarray, depth: np.ndarray, above: np.ndarray,
+    click: np.ndarray, points: np.ndarray, pixels: np.ndarray, depth: np.ndarray, above: np.ndarray,
     distance: np.ndarray, size: tuple[int, int],
 ) -> tuple[float, float] | None:
     """Suggest a nearby pixel for visual review only. Never substitute a motion target."""
     radius = min(44.0, size[1] * 0.125)
     # Bound all trial projections to one local window including the veto halo.
     local = distance <= radius + _foreground_guard(size) + 1
+    points = points[local]
     pixels, depth, above, distance = pixels[local], depth[local], above[local], distance[local]
     core = distance <= 4
     nearby = above & (distance <= radius)
@@ -277,20 +278,39 @@ def _retry_hint(
     if (len(cluster) < 4 or not patch[:, 0].min() < click[0] < patch[:, 0].max()
             or np.ptp(patch[:, 1]) < 4 or len(np.unique(np.floor(patch / 3), axis=0)) < 4):
         return None
-    for idx in cluster[np.argsort(distance[cluster])[:8]]:
+    # Sample distinct image cells, so repeated returns at a seam do not
+    # exhaust the trial budget. Score compact 3-D neighborhoods, never a
+    # denser surface behind the foreground. The output is only a re-click hint.
+    ordered = cluster[np.argsort(distance[cluster], kind="stable")]
+    _, first = np.unique(np.floor(pixels[ordered] / 3), axis=0, return_index=True)
+    best: tuple[float, float] | None = None
+    best_score = -math.inf
+    scale = np.asarray(size) - 1
+    center_x = float(np.median(patch[:, 0]))
+    for idx in ordered[np.sort(first)[:24]]:
         if distance[idx] > min(36, size[1] * 0.1):
             break
-        uv = np.round(pixels[idx] / (np.asarray(size) - 1), 4)
+        uv = np.round(pixels[idx] / scale, 4)
         if not np.all((uv > 0) & (uv < 1)):
             continue
-        radial = np.linalg.norm(pixels - uv * (np.asarray(size) - 1), axis=1)
+        radial = np.linalg.norm(pixels - uv * scale, axis=1)
         try:
             selected = _surface_indices(radial, depth, above, guard_px=_foreground_guard(size))
         except VisualGoalError:
             continue
-        if idx in selected and len(np.intersect1d(selected, cluster)) >= 3:
-            return float(uv[0]), float(uv[1])
-    return None
+        if idx not in selected:
+            continue
+        support = np.intersect1d(selected, cluster)
+        nearby_3d = support[np.linalg.norm(points[support] - points[idx], axis=1) <= 0.15]
+        coverage = len(np.unique(np.floor(pixels[nearby_3d] / 3), axis=0))
+        if coverage < 3:
+            continue
+        # Prefer close, well-supported returns away from lateral edges.
+        score = min(coverage, 6) - distance[idx] / 5 - abs(pixels[idx, 0] - center_x) / 6
+        if score > best_score:
+            best_score = score
+            best = float(uv[0]), float(uv[1])
+    return best
 
 
 def _foreground_guard(size: tuple[int, int]) -> float:
@@ -327,7 +347,7 @@ def select_visual_surface(
         if floor_z is not None:
             exc.diagnostics["floor_odom_m"] = round(floor_z, 3)
         if floor_z is not None or calibration.ground_z_base != 0:
-            exc.retry_hint = _retry_hint(click, pixels, depth, above, distance, image_size)
+            exc.retry_hint = _retry_hint(click, points, pixels, depth, above, distance, image_size)
         raise
 
 
@@ -378,12 +398,12 @@ def resolve_visual_goal(
             score = min(margin, 0.40) - abs(angle) * 0.008 - extra * 0.6 - turn * 0.25
             candidates.append((score, x, y))
     summary = {"footprint_blocked": footprint_blocked, "sight_blocked": sight_blocked,
-               "path_checks": min(3, len(candidates)), "target_distance_m": round(distance_to_target, 3),
+               "path_checks": len(candidates), "target_distance_m": round(distance_to_target, 3),
                "target_x": round(float(target[0]), 3), "target_y": round(float(target[1]), 3),
                "surface_points": len(surface)}
     if not candidates:
         raise VisualGoalError("observation_pose_not_free", **summary)
-    for _, x, y in sorted(candidates, key=lambda row: -row[0])[:3]:
+    for _, x, y in sorted(candidates, key=lambda row: -row[0]):
         if path_is_reachable(x, y):
             yaw = math.atan2(target[1] - y, target[0] - x)
             return VisualGoal(tuple(float(v) for v in target), (x, y, yaw), distance_to_target)

@@ -1326,7 +1326,9 @@ def _live_drawer(source: str = "visual_memory") -> tuple[NXClosedLoopNavigationS
 def test_search_live_view_precedes_history_and_frontier(monkeypatch: Any, source: str) -> None:
     skill, cid = _live_drawer(source)
     with patch("dimos.agents.skills.site_inspection.classify_object", return_value=("uncertain", "不清楚")):
-        assert "two-frame" in skill.finish_navigation_task("已经找到", True)
+        reply = skill.finish_navigation_task("已经找到", True)
+        assert reply["__dimos_tool_image__"] and skill._task.observation_id in reply["text"]
+        assert reply["image"] == skill._task.observation.agent_encode()
     reviews = []
 
     def visible(model: str, image: Any, target: str, *, preview: bool) -> tuple[str, str]:
@@ -1337,7 +1339,7 @@ def test_search_live_view_precedes_history_and_frontier(monkeypatch: Any, source
     monkeypatch.setattr("dimos.agents.skills.site_inspection.classify_object", visible)
     for _ in range(2):
         result = skill.navigate_to_candidate(cid)
-        assert "navigate_to_visual_point" in result and skill._task.observation_id in result
+        assert "finish_navigation_task" in result and skill._task.observation_id in result
     assert reviews == [skill._task.observation]
     assert not skill._navigation_spec.goals and not skill._task.steps
     assert not skill._spatial_memory.saved_observations
@@ -1350,7 +1352,7 @@ def test_find_only_two_different_stopped_images_without_projection(manual: bool)
     skill.begin_context_turn("请自主寻找木质抽屉柜。", 1, "a" * 64)
     confirmations = [("confirmed", "抽屉与把手")] * 2
     if manual:
-        confirmations.insert(0, ("not_visible", "未见"))
+        confirmations[:0] = [("not_visible", "未见")] * 2
     with patch("dimos.agents.skills.site_inspection.classify_object", side_effect=confirmations) as verify:
         reply = skill.invoke_context_skill(1, "start_navigation_task", ["木质抽屉柜"], {})
         if manual:
@@ -1369,12 +1371,12 @@ def test_find_only_stopped_review_fails_closed(fault: str) -> None:
     skill, _ = _live_drawer()
     task = skill._task
     if fault == "budget":
-        task.observe_calls = skill._max_observations_per_task
+        task.sighting_recaptures = 2 * (skill._step_budget(task) + 1)
     if fault == "duplicate":
         skill._wait_for_post_result_image = lambda *_: task.observation
 
     def verify(*args: Any, **kwargs: Any) -> tuple[str, str]:
-        if task.observe_calls:
+        if task.sighting_recaptures > 1:
             if fault == "cancel":
                 skill.stop_navigation()
             elif fault == "motion":
@@ -1699,7 +1701,7 @@ def test_wall_projection_after_sparse_click_never_starts_motion() -> None:
 
 def _visual_checkpoint(
     monkeypatch: Any, status: str = "confirmed", blocked: str = "", *, resume_error: str = "",
-    stop_ack: bool = True,
+    stop_ack: bool = True, recovery: str = "",
 ) -> NXClosedLoopNavigationSkillContainer:
     skill = _drawer_depth_failure()
     task, nav = skill._task, skill._navigation_spec
@@ -1736,12 +1738,29 @@ def _visual_checkpoint(
             return False
 
         nav.set_goal = dispatch
-    monkeypatch.setattr("dimos.agents.skills.site_inspection.classify_object",
-                        lambda *args, **kw: (status, "stopped frame"))
+    frames: list[float] = []
+    arrivals: list[float] = []
+
+    def review(model: str, image: FakeImage, target: str, **kw: Any) -> tuple[str, str]:
+        if kw.get("view_requirement"):
+            arrivals.append(image.ts)
+            return "confirmed", "三层抽屉及把手"
+        frames.append(image.ts)
+        if recovery and len(frames) == 2 and recovery == "movement":
+            task.moved_during_assessment = True
+        if recovery and len(frames) > 1:
+            return ("not_visible" if recovery == "miss" and len(frames) == 3 else "confirmed", "柜体")
+        return status, "stopped frame"
+
+    monkeypatch.setattr("dimos.agents.skills.site_inspection.classify_object", review)
     assert skill.navigate_to_visual_point(task.observation_id, [0.48, 0.55])["__dimos_yield_segment__"]
     assert skill._agent_spec.event.wait(2), task.last_result
     assert nav.stop_on_blocked and nav.radius == 0.35
-    if status == "confirmed" and not blocked and not resume_error:
+    if recovery:
+        assert len(set(frames)) == len(frames) == {"ok": 3, "movement": 2, "miss": 3}[recovery]
+    if (status == "confirmed" or recovery == "ok") and not blocked and not resume_error:
+        assert len(arrivals) == 1 and arrivals[0] > frames[-1]
+        assert len(frames) == (3 if recovery else 2)
         assert nav.known_free_flags == [True, True] and len(nav.goals) == 2
         assert len(set(candidate_ids)) == 2
     else:
@@ -1760,7 +1779,7 @@ def test_lost_visual_target_fails_closed_at_first_checkpoint(monkeypatch, status
 
 @pytest.mark.parametrize("first,quality", [
     ("confirmed", "confirmed"), ("not_visible", "confirmed"), ("not_visible", "uncertain"),
-    ("uncertain", "not_visible"), ("confirmed", "unavailable"),
+    ("uncertain", "not_visible"), ("confirmed", "unavailable"), ("uncertain", "confirmed"),
 ])
 def test_plain_find_stopped_view_is_not_arrival_or_permission_to_save(
     monkeypatch: Any, first: str, quality: str,
@@ -1782,15 +1801,14 @@ def test_plain_find_stopped_view_is_not_arrival_or_permission_to_save(
 
     def assess(model: str, image: Any, query: str, **kwargs: Any) -> tuple[str, str]:
         frames.append(image)
-        return (quality if len(frames) == 2 else first), "抽屉和把手"
+        return (first if len(frames) == 1 else quality), "抽屉和把手"
 
     monkeypatch.setattr("dimos.agents.skills.site_inspection.classify_object", assess)
     assert skill.navigate_to_visual_point(task.observation_id, [0.57, 0.48])["__dimos_yield_segment__"]
     assert skill._agent_spec.event.wait(2), task.last_result
-    assert len(frames) == (2 if first == "confirmed" else 1)
-    if len(frames) == 2:
-        assert frames[0].ts < frames[1].ts
-    observed = first == quality == "confirmed"
+    assert len(frames) == (3 if first != "confirmed" and quality == "confirmed" else 2)
+    assert all(a.ts < b.ts for a, b in zip(frames, frames[1:]))
+    observed = quality == "confirmed"
     assert task.phase == ("completed" if observed else "failed")
     assert task.evidence_flags() == {"observed": observed, "arrived": False, "saved": False}
     assert not skill._rememberable_task and not skill._spatial_memory.saved_observations
@@ -3740,3 +3758,105 @@ def test_named_perimeter_requires_operator_survey_for_the_same_target(monkeypatc
     })
     assert skill.start_pit_perimeter()["__dimos_yield_segment__"]
     assert skill._task.perimeter_forbidden
+
+
+@pytest.mark.parametrize("votes,success", [
+    (["confirmed", "not_visible", "confirmed"], True),
+    (["confirmed", "uncertain", "confirmed"], True),
+    (["not_visible", "confirmed", "confirmed"], True),
+    (["confirmed", "uncertain", "not_visible"], False),
+    (["confirmed", "not_visible", "unavailable"], False),
+])
+def test_static_sighting_deciding_vote(votes: list[str], success: bool) -> None:
+    skill = _context_skill()
+    skill._live_search_enabled = True
+    skill.begin_context_turn("请自主寻找木质抽屉柜", 1, "a" * 64)
+    with patch("dimos.agents.skills.site_inspection.classify_object",
+               side_effect=[(v, "结构") for v in votes]) as verify:
+        response = skill.invoke_context_skill(1, "start_navigation_task", ["木质抽屉柜"], {})
+    assert response["status"] == ("completed" if success else "failed")
+    assert len({call.args[1].ts for call in verify.call_args_list}) == 3
+    assert all("view_requirement" not in call.kwargs for call in verify.call_args_list)
+    assert skill._task.observe_calls == 0 and not skill._navigation_spec.goals
+    assert skill._task.evidence_flags() == {"observed": success, "arrived": False, "saved": False}
+
+
+@pytest.mark.parametrize("point", [[331, 468], [1.01, 0], [False, 0], [0.5], [float("nan"), 0], None])
+def test_invalid_point_never_reaches_geometry_and_stops_repetition(point: Any) -> None:
+    skill = _drawer_depth_failure()
+    task = skill._task
+    with patch.object(skill._visual_goal, "locate_visual_goal") as project:
+        for n in range(2):
+            result = skill.invoke_context_skill(1, "navigate_to_visual_point", [task.observation_id, point], {})
+            if not n:
+                assert "[0,1]" in result and task.active
+        assert result["status"] == "failed" and "invalid_point_format" in result["message"]
+        assert not project.called and not task.active and not skill._navigation_spec.goals
+
+
+def test_point_can_be_corrected_without_guessing_pixel_scale() -> None:
+    skill = _drawer_depth_failure()
+    task = skill._task
+    skill.navigate_to_visual_point(task.observation_id, [331, 468])
+    assert "Retry once" in skill.navigate_to_visual_point(task.observation_id, [0.33, 0.46])
+    result = skill.invoke_context_skill(1, "navigate_to_visual_point", [task.observation_id, [0.33, 0.46]], {})
+    assert "repeated_rejected_point" in result["message"]
+    assert not task.active and len(task.attempts) == 1
+
+
+@pytest.mark.parametrize("x,edge,status", [(0.05, "left", "uncertain"), (0.97, "right", "confirmed")])
+def test_edge_reviews_without_translation(x: float, edge: str, status: str) -> None:
+    skill, _ = _live_drawer()
+    task = skill._task
+    with patch("dimos.agents.skills.site_inspection.classify_object",
+               return_value=(status, "局部")) as check:
+        result = skill.invoke_context_skill(1, "navigate_to_visual_point", [task.observation_id, [x, 0.5]], {})
+    assert result["status"] == ("failed" if status == "uncertain" else "completed")
+    assert check.call_count == 2 and all(c.kwargs["edge"] == edge for c in check.call_args_list)
+    assert not skill._navigation_spec.goals and not task.attempts and not task.active
+
+
+@pytest.mark.parametrize("existing", [[], ["Home"], ["家", "家"]])
+def test_tag_home_ends_turn_and_never_duplicates(existing: list[str]) -> None:
+    skill = _context_skill(locations=[{"name": n} for n in existing])
+    skill.begin_context_turn("标记当前位置为家", 1, "a" * 64)
+    reply = skill.invoke_context_skill(1, "tag_location", [], {"location_name": "家"})
+    assert reply["dimos_terminal"] and reply["status"] == ("failed" if existing else "completed")
+    assert len(skill._spatial_memory.saved_observations) == int(not existing)
+    assert not skill._navigation_spec.goals and skill._task is None
+
+
+def test_memory_selection_retains_distinct_views_and_limits_local_turns() -> None:
+    skill, _ = _live_drawer()
+    task = skill._task
+    rows = [{"id": str(n), "similarity": 0.27, "metadata": {
+        "pos_x": x, "pos_y": -1.2, "rot_z": yaw, "coordinate_frame": "odom",
+    }} for n, (x, yaw) in enumerate([(1.01, 3.12), (0.91, -3.12), (1.02, 0), (1, 1.6), (2, 0)])]
+    skill._spatial_memory.query_by_text = lambda *a, **kw: rows
+    skill._spatial_memory.search_visualization = lambda *_: [dict(r, thumbnail="preview") for r in rows]
+    result = skill.search_memory(task.query)
+    assert result.count("yaw_deg=") == 3
+    assert "1.01," in result and "1.02," in result and "2.00," in result
+    assert not skill._navigation_spec.goals
+
+
+@pytest.mark.parametrize("status", ["not_visible", "uncertain"])
+@pytest.mark.parametrize("recovery", ["ok", "movement", "miss"])
+def test_checkpoint_recovery_requires_two_fresh_confirmations(monkeypatch: pytest.MonkeyPatch, status: str, recovery: str) -> None:
+    skill = _visual_checkpoint(monkeypatch, status, recovery=recovery)
+    task = skill._task
+    assert not task.active and not skill._spatial_memory.saved_observations
+    if recovery == "ok":
+        first, second = skill._navigation_spec.goals
+        assert first.position.x == second.position.x and first.position.y == second.position.y
+        assert task.confirmed_arrival() and task.phase == "completed"
+    else:
+        assert task.phase == "failed" and not task.observed_at
+
+
+@pytest.mark.parametrize("alias", ["家", "HOME"])
+def test_list_exposes_ambiguous_home_without_modifying_records(alias: str) -> None:
+    skill = _context_skill(locations=[{"name": "家"}, {"name": alias}])
+    skill.begin_context_turn("列出已保存的地点", 1, "a" * 64)
+    assert "「家」2 条" in skill.list_saved_places()
+    assert not skill._spatial_memory.saved_observations and not skill._navigation_spec.goals

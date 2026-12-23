@@ -164,7 +164,10 @@ def test_alternate_view_cannot_look_through_barrier(module_and_pose: tuple, occu
     module._costmap.grid[:, 36] = occupancy
     result = module.locate_visual_goal("drawer", 0.5, 0.5, NOW, 100, 100, pose, True)
     assert result["reason"] == "observation_pose_not_free" and not result["ok"]
-    assert result["view_checks"]["sight_blocked"] > 0
+    checks = result["view_checks"]
+    key = "sight_unknown" if occupancy < 0 else "sight_occupied"
+    assert checks[key] == checks["sight_blocked"] > 0
+    assert checks["astar_calls"] == 0
 
 
 def test_floor_only_has_explicit_failure(module_and_pose):
@@ -282,3 +285,26 @@ def test_pit_frontier_uses_strict_planner_clearance(module_and_pose):
         assert path is not None
         smoothed = smooth_resample_path(path, PoseStamped(position=goal), 0.1)
         assert known_free_path(module._costmap, smoothed, module._global_config.robot_rotation_diameter / 2)
+
+
+@pytest.mark.parametrize("case", ["blocked", "disconnected", "budget"])
+def test_path_screening_and_budget(module_and_pose: tuple, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    module, pose, _, _ = module_and_pose
+    if case == "blocked":
+        module._costmap.grid[20, 20] = 100
+    elif case == "disconnected":
+        # Leave a full footprint on both sides of the separating wall.
+        module._map.as_numpy = lambda: (POINTS + [1.5, 0, 0], None)
+        module._costmap.grid[:, 31] = -1
+    calls = []
+    monkeypatch.setattr("dimos.navigation.nx_visual_goal_module.min_cost_astar",
+                        lambda *a, **kw: calls.append(a))
+    result = module.locate_visual_goal("drawer", 0.5, 0.5, NOW, 100, 100, pose, True)
+    assert not result["ok"] and result["reason"] == "observation_pose_unreachable"
+    checks = result["view_checks"]
+    assert checks["start_blocked"] == int(case == "blocked")
+    assert checks["astar_calls"] == len(calls) == (3 if case == "budget" else 0)
+    if case == "budget":
+        assert checks["astar_skipped"] == checks["path_checks"] - 3 > 0
+    elif case == "disconnected":
+        assert checks["disconnected"] == checks["path_checks"] > 0

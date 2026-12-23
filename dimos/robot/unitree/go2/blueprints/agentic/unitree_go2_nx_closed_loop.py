@@ -268,8 +268,12 @@ then report the observed surroundings and outcome. If wording is unsupported, re
 Do not use visual, memory, or frontier goals for relative motion.
 Always check the current frame before memory or frontier travel, including after partial steps.
 A moving preview is only a reason to pause. Re-identify the object in the stopped image.
-If the object is visible, choose normalized image coordinates [u,v] and call
+For a plain find request, a clear sighting in a stopped image is enough to request verification
+with finish_navigation_task(success=True, reason=...). Do not approach just to prove a sighting.
+Never equate this with front-view arrival, permission to save, or inspection.
+If approach is needed, choose normalized full-image fractions [u,v] in [0,1] and call
 navigate_to_visual_point with that observation_id. Never invent object coordinates or depth.
+Never submit pixels or 0-1000 units. Correct invalid input once, never repeat it.
 Prefer a broad upper-middle solid surface away from edges, handles, floor and occlusion.
 After no_target_surface retry only as permitted. A depth proposal is not object evidence:
 check it against the same image before reselecting. If given a fresh image use only its
@@ -308,7 +312,8 @@ For area exploration report observed partial coverage and why it stopped, such a
 frontier or the step/time limit. Stop requests take priority. Do not use raw velocities
 or unlisted motion tools.
 List requests call list_saved_places without starting a navigation task.
-State queries call get_navigation_state; standalone tag requests use tag_location.
+State queries call get_navigation_state. A standalone tag_location ends the turn.
+Never call finish_navigation_task for a tag.
 """
 
 _CONTEXT_TOOLS_PROMPT = """\

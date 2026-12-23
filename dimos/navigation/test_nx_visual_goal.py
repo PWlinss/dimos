@@ -221,3 +221,38 @@ def test_camera_models(model, d):
     assert solve(
         [[2, 0, 0], [2, 0.01, 0], [2, -0.01, 0]], calibration(model=model, D=d)
     ).target_distance == pytest.approx(2)
+
+
+def test_screened_views_do_not_hide_fourth_reachable_view() -> None:
+    checked = []
+
+    def reachable(x: float, y: float) -> bool:
+        checked.append((x, y))
+        return len(checked) == 4
+
+    result = resolve_visual_goal(
+        (0.5, 0.5), (100, 100), calibration(), np.eye(4),
+        np.array([[2.7, y, 0] for y in (0, 0.01, -0.01)]),
+        lambda *_: True, reachable, view_clearance=lambda *_: 0.35,
+    )
+    assert len(checked) == 4 and result.observation_pose[:2] == checked[-1]
+
+
+def test_repeated_returns_do_not_exhaust_reselection_trials() -> None:
+    # Eight repeated near hits must not consume all the candidate slots.
+    wall = [(0, 0, 4.0)] * 3
+    clutter = [(0, -10, 2.0)] * 8
+    panel = [(u, v, 2.0) for u in (-4, 4) for v in (20, 27)]
+    with pytest.raises(VisualGoalError, match="no_target_surface") as error:
+        _regional_goal(wall + clutter + panel)
+    hint = error.value.retry_hint
+    assert hint is not None and hint[1] > 0.54
+
+
+def test_same_depth_but_spatially_isolated_points_do_not_suggest_a_surface() -> None:
+    wall = [(0, 0, 10.0)] * 3
+    # These four foreground returns are close in pixels but over 15 cm apart in 3-D.
+    panel = [(u, v, 8.0) for u in (-4, 4) for v in (-7, -15)]
+    with pytest.raises(VisualGoalError, match="no_target_surface") as error:
+        _regional_goal(wall + panel)
+    assert error.value.retry_hint is None

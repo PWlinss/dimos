@@ -113,6 +113,7 @@ def classify_pit(model: str, image: Image) -> tuple[str, str]:
 
 def classify_object(
     model: str, image: Image, target: str, *, view_requirement: str = "", preview: bool = False,
+    edge: str = "",
 ) -> tuple[str, str]:
     """Classify one frame. Moving previews may only request a stopped observation."""
     llm = init_chat_model(
@@ -126,6 +127,18 @@ def classify_object(
         "只输出 JSON 对象，status 取 confirmed、not_visible 或 uncertain，evidence 写简短可见依据。"
     )
     request = {"target": target}
+    images = list(image.agent_encode())
+    if not view_requirement:
+        prompt += (
+            "这是目标辨认。先搜索全图，包括两侧。主体和关键结构足够辨认时，"
+            "即使偏离中心或斜拍也可确认。不要求达到巡检距离。仅有局部轮廓仍须判 uncertain。"
+        )
+        if edge in ("left", "right"):
+            height, width = image.data.shape[:2]
+            span = max(1, width // 3)
+            crop = image.crop(0 if edge == "left" else width - span, 0, span, height)
+            prompt += "第二张图是第一张图边缘的同帧裁剪，仅辅助辨认。裁剪不得补足原图缺失的部件。"
+            images.extend(crop.agent_encode())
     if view_requirement:
         request["view_requirement"] = view_requirement
         prompt += (
@@ -136,7 +149,7 @@ def classify_object(
         SystemMessage(content=prompt),
         HumanMessage(content=[
             {"type": "text", "text": json.dumps(request, ensure_ascii=False)},
-            *image.agent_encode(),
+            *images,
         ]),
     ])
     return _parse_visual_classification(response.content, require_view=bool(view_requirement))

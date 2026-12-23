@@ -286,15 +286,41 @@ class NxVisualGoalModule(Module):
                 ts=costmap.ts,
             )
 
-            def is_free(x: float, y: float) -> bool:
+            def grid_cell(x: float, y: float) -> tuple[int, int]:
                 gx = math.floor((x - safe.origin.position.x) / safe.resolution)
                 gy = math.floor((y - safe.origin.position.y) / safe.resolution)
+                return gy, gx
+
+            def is_free(x: float, y: float) -> bool:
+                gy, gx = grid_cell(x, y)
                 return 0 <= gx < safe.width and 0 <= gy < safe.height and safe.grid[gy, gx] == 0
 
             start = (float(mat[0, 3]), float(mat[1, 3]))
 
+            diagnostics = {
+                "start_blocked": int(not is_free(*start)), "astar_calls": 0,
+                "sight_unknown": 0, "sight_occupied": 0, "sight_outside": 0,
+                "disconnected": 0, "astar_skipped": 0,
+            }
+            components = None
+
             def reachable(x: float, y: float) -> bool:
-                return bool(is_free(*start) and min_cost_astar(safe, (x, y), start, use_cpp=False))
+                nonlocal components
+                if diagnostics["start_blocked"]:
+                    return False
+                if search_views:
+                    # Screen disconnected views before spending the A* budget.
+                    if components is None:
+                        _, components = cv2.connectedComponents((safe.grid == 0).astype(np.uint8), connectivity=8)
+                    # Both cells already passed is_free using these exact indices.
+                    if components[grid_cell(*start)] != components[grid_cell(x, y)]:
+                        diagnostics["disconnected"] += 1
+                        return False
+                if diagnostics["astar_calls"] >= 3:
+                    diagnostics["astar_skipped"] += 1
+                    return False
+                diagnostics["astar_calls"] += 1
+                return bool(min_cost_astar(safe, (x, y), start, use_cpp=False))
 
             def view_clearance(x: float, y: float, tx: float, ty: float) -> float | None:
                 # Check sight against the raw map, not the inflated footprint.
@@ -308,7 +334,12 @@ class NxVisualGoalModule(Module):
                         break
                     gx = math.floor((x + t * (tx - x) - safe.origin.position.x) / safe.resolution)
                     gy = math.floor((y + t * (ty - y) - safe.origin.position.y) / safe.resolution)
-                    if not (0 <= gx < safe.width and 0 <= gy < safe.height) or costmap.grid[gy, gx] != 0:
+                    if not (0 <= gx < safe.width and 0 <= gy < safe.height):
+                        diagnostics["sight_outside"] += 1
+                        return None
+                    if costmap.grid[gy, gx] != 0:
+                        key = "sight_unknown" if costmap.grid[gy, gx] < 0 else "sight_occupied"
+                        diagnostics[key] += 1
                         return None
                 gx = math.floor((x - safe.origin.position.x) / safe.resolution)
                 gy = math.floor((y - safe.origin.position.y) / safe.resolution)
@@ -332,7 +363,7 @@ class NxVisualGoalModule(Module):
             failure = fail(exc.reason)
             failure["timing"] = timing
             if exc.reason in ("observation_pose_not_free", "observation_pose_unreachable"):
-                failure["view_checks"] = exc.diagnostics
+                failure["view_checks"] = {**exc.diagnostics, **diagnostics}
             elif exc.diagnostics:
                 failure["depth_support"] = exc.diagnostics
             if exc.retry_hint is not None:
@@ -355,6 +386,7 @@ class NxVisualGoalModule(Module):
             "z": float(mat[2, 3]),
             "yaw": goal_yaw,
             "frame_id": self.world_frame_id,
+            "view_checks": diagnostics,
             "target_distance": goal.target_distance,
             "target_odom": goal.target_odom,
             "footprint_radius_m": radius,

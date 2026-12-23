@@ -68,3 +68,22 @@ def test_inspect_question_answerable(monkeypatch):
     image = SimpleNamespace(agent_encode=lambda: [{"type": "image"}])
     result = site_inspection.inspect_question("model", image, "A", "门是否关闭")
     assert "门已关闭" in result and "门与门框贴合" in result
+
+
+@pytest.mark.parametrize("edge,start", [("left", 0), ("right", 600)])
+def test_side_detail_is_part_of_one_vote(monkeypatch: pytest.MonkeyPatch, edge: str, start: int) -> None:
+    calls = []
+
+    def crop(x: int, y: int, w: int, h: int) -> SimpleNamespace:
+        assert (x, y, w, h) == (start, 0, 300, 480)
+        return SimpleNamespace(agent_encode=lambda: [{"type": "text", "text": "crop"}])
+
+    def invoke(messages: list) -> SimpleNamespace:
+        calls.append(messages)
+        return SimpleNamespace(content='{"status":"confirmed","evidence":"抽屉"}')
+
+    monkeypatch.setattr(site_inspection, "init_chat_model", lambda *a, **kw: SimpleNamespace(invoke=invoke))
+    image = SimpleNamespace(data=SimpleNamespace(shape=(480, 900, 3)), crop=crop,
+                            agent_encode=lambda: [{"type": "text", "text": "full"}])
+    assert site_inspection.classify_object("model", image, "柜子", preview=True, edge=edge)[0] == "confirmed"
+    assert len(calls) == 1 and [v["text"] for v in calls[0][1].content[1:]] == ["full", "crop"]
