@@ -19,7 +19,12 @@ from dimos.core.stream import In
 from dimos.msgs.nav_msgs import OccupancyGrid
 from dimos.msgs.sensor_msgs.PointCloud2 import PointCloud2
 from dimos.msgs.geometry_msgs import Vector3
-from dimos.navigation.nx_visual_goal import CameraCalibration, VisualGoalError, resolve_visual_goal
+from dimos.navigation.nx_visual_goal import (
+    MAX_PROJECTION_AGE_S,
+    CameraCalibration,
+    VisualGoalError,
+    resolve_visual_goal,
+)
 from dimos.navigation.replanning_a_star.min_cost_astar import min_cost_astar
 from dimos.navigation.replanning_a_star.path_clearance import known_free_blocked
 from dimos.utils.logging_config import setup_logger
@@ -186,9 +191,12 @@ class NxVisualGoalModule(Module):
             not observation_id
             or not math.isfinite(image_ts)
             or image_ts <= 0
-            or not 0 <= now - image_ts <= 15.0
+            or image_ts > now
         ):
             return fail("observation_stale")
+        if now - image_ts >= MAX_PROJECTION_AGE_S:
+            return {**fail("projection_frame_expired"),
+                    "timing": {"image_age_s": round(now - image_ts, 3)}}
         cloud, costmap = self._map, self._costmap
         if cloud is None or costmap is None:
             return fail("map_unavailable")
@@ -323,13 +331,21 @@ class NxVisualGoalModule(Module):
         except VisualGoalError as exc:
             failure = fail(exc.reason)
             failure["timing"] = timing
-            if exc.diagnostics:
+            if exc.reason in ("observation_pose_not_free", "observation_pose_unreachable"):
+                failure["view_checks"] = exc.diagnostics
+            elif exc.diagnostics:
                 failure["depth_support"] = exc.diagnostics
             if exc.retry_hint is not None:
                 failure["retry_hint"] = list(exc.retry_hint)
             return failure
         except (ValueError, TypeError, KeyError):
             return fail("geometry_input_invalid")
+        finished = time.time()
+        if not 0 <= finished - image_ts < MAX_PROJECTION_AGE_S:
+            return {**fail("projection_frame_expired"),
+                    "timing": {"image_age_s": round(finished - image_ts, 3)}}
+        if not 0 <= finished - cloud.ts <= 3.0 or not 0 <= finished - costmap.ts <= 3.0:
+            return fail("map_stale")
         x, y, goal_yaw = goal.observation_pose
         return {
             "ok": True,

@@ -28,6 +28,9 @@ from typing import Callable
 import cv2
 import numpy as np
 
+MAX_PROJECTION_AGE_S = 8.0
+_DEPTH_TOLERANCE_M = 0.15
+
 
 class VisualGoalError(ValueError):
     def __init__(self, reason: str, **diagnostics: int | float) -> None:
@@ -182,6 +185,7 @@ def _surface_indices(
 ) -> np.ndarray:
     """Expand a sparse foreground return only within its original depth layer."""
     anchor = None
+    nearer_count = 0
     for radius in (4, 8, 12, 16):
         indices = np.flatnonzero(distance <= radius)
         support = 0
@@ -190,23 +194,32 @@ def _surface_indices(
         # A dense wall behind one foreground point must never dominate a quantile.
         if anchor is None:
             anchor = float(depth[indices].min())
-        selected = indices[above[indices] & (np.abs(depth[indices] - anchor) <= 0.15)]
+        selected = indices[above[indices] & (np.abs(depth[indices] - anchor) <= _DEPTH_TOLERANCE_M)]
         support = len(selected)
         if support >= 3:
             # A gap in a sparse panel can expose a dense wall at the click.
             # Treat a closer surface in the surrounding window as ambiguous.
             nearer = (distance <= guard_px) & above & (depth < anchor - 0.30)
-            if np.count_nonzero(nearer) >= 3:
-                raise VisualGoalError(
-                    "no_target_surface", radius_px=radius, projected=len(indices),
-                    supported=support, nearer_points=int(np.count_nonzero(nearer)),
-                )
+            count = int(np.count_nonzero(nearer))
+            if count >= 3:
+                nearer_count = count
+                break
             return selected
         if not support:
             break
-    raise VisualGoalError(
-        "no_target_surface", radius_px=radius, projected=len(indices), supported=support
-    )
+    # These counts partition the final sampling disk. The foreground veto
+    # uses its own guard radius and must not be added to the disk total.
+    above_count = int(np.count_nonzero(above[indices]))
+    details = {
+        "radius_px": radius, "projected": len(indices), "supported": support,
+        "height_rejected": len(indices) - above_count, "depth_rejected": above_count - support,
+        "depth_tolerance_m": _DEPTH_TOLERANCE_M,
+    }
+    if anchor is not None:
+        details["reference_depth_m"] = round(anchor, 3)
+    if nearer_count:
+        details["nearer_points"] = nearer_count
+    raise VisualGoalError("no_target_surface", **details)
 
 
 def _regional_support(
@@ -227,7 +240,7 @@ def _regional_support(
         (distance <= max(radius, _foreground_guard(size))) & (depth < anchor - 0.15)
     ):
         return None
-    indices = np.flatnonzero((distance <= radius) & above & (np.abs(depth - anchor) <= 0.15))
+    indices = np.flatnonzero((distance <= radius) & above & (np.abs(depth - anchor) <= _DEPTH_TOLERANCE_M))
     if len(indices) < 5 or np.ptp(depth[indices]) > 0.20:
         return None
     # Repeated returns, a line, a side edge and a patch entirely above/below
@@ -342,6 +355,7 @@ def resolve_visual_goal(
     # Stay on the camera side, never closer than the requested separation.
     bearing = math.atan2(delta[1], delta[0])
     candidates: list[tuple[float, float, float]] = []
+    footprint_blocked = sight_blocked = 0
     for extra in ((0.0, 0.25) if view_clearance else (0.0,)):
         radius = standoff + extra
         if radius >= distance_to_target:
@@ -351,9 +365,11 @@ def resolve_visual_goal(
             x = float(target[0] - radius * math.cos(yaw))
             y = float(target[1] - radius * math.sin(yaw))
             if not costmap_is_free(x, y):
+                footprint_blocked += 1
                 continue
             margin = view_clearance(x, y, float(target[0]), float(target[1])) if view_clearance else 0.0
             if margin is None or not math.isfinite(margin):
+                sight_blocked += 1
                 continue
             # Lateral viewpoints can require a sharp turn away from the target
             # during approach even though the final yaw faces it.
@@ -361,10 +377,14 @@ def resolve_visual_goal(
             turn = abs(math.remainder(yaw - approach, math.tau))
             score = min(margin, 0.40) - abs(angle) * 0.008 - extra * 0.6 - turn * 0.25
             candidates.append((score, x, y))
+    summary = {"footprint_blocked": footprint_blocked, "sight_blocked": sight_blocked,
+               "path_checks": min(3, len(candidates)), "target_distance_m": round(distance_to_target, 3),
+               "target_x": round(float(target[0]), 3), "target_y": round(float(target[1]), 3),
+               "surface_points": len(surface)}
     if not candidates:
-        raise VisualGoalError("observation_pose_not_free")
+        raise VisualGoalError("observation_pose_not_free", **summary)
     for _, x, y in sorted(candidates, key=lambda row: -row[0])[:3]:
         if path_is_reachable(x, y):
             yaw = math.atan2(target[1] - y, target[0] - x)
             return VisualGoal(tuple(float(v) for v in target), (x, y, yaw), distance_to_target)
-    raise VisualGoalError("observation_pose_unreachable")
+    raise VisualGoalError("observation_pose_unreachable", **summary)

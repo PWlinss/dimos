@@ -127,8 +127,7 @@ class WebsocketVisModule(Module):
         self._uvicorn_server_thread: threading.Thread | None = None
         self.sio: socketio.AsyncServer | None = None
         self.app = None
-        self._broadcast_loop = None
-        self._broadcast_thread = None
+        self._broadcast_loop: asyncio.AbstractEventLoop | None = None
         self._uvicorn_server: uvicorn.Server | None = None
 
         self.vis_state = {}  # type: ignore[var-annotated]
@@ -146,27 +145,30 @@ class WebsocketVisModule(Module):
             f"WebSocket visualization module initialized on port {port}, GPS goal tracking enabled"
         )
 
-    def _start_broadcast_loop(self) -> None:
-        def websocket_vis_loop() -> None:
-            self._broadcast_loop = asyncio.new_event_loop()  # type: ignore[assignment]
-            asyncio.set_event_loop(self._broadcast_loop)
-            try:
-                self._broadcast_loop.run_forever()  # type: ignore[attr-defined]
-            except Exception as e:
-                logger.error(f"Broadcast loop error: {e}")
-            finally:
-                self._broadcast_loop.close()  # type: ignore[attr-defined]
+    async def _start_broadcast(self) -> None:
+        # Engine.IO queues and their waiting senders belong to Uvicorn's loop.
+        self._camera_lock = threading.Lock()
+        self._pending_camera: Any = None
+        self._camera_scheduled = False
+        self._camera_sender: asyncio.Task[None] | None = None
+        self._broadcast_loop = asyncio.get_running_loop()
 
-        self._broadcast_thread = threading.Thread(target=websocket_vis_loop, daemon=True)  # type: ignore[assignment]
-        self._broadcast_thread.start()  # type: ignore[attr-defined]
+    async def _stop_broadcast(self) -> None:
+        self._broadcast_loop = None
+        if self._camera_sender is not None:
+            self._camera_sender.cancel()
+            await asyncio.gather(self._camera_sender, return_exceptions=True)
+        with self._camera_lock:
+            self._pending_camera = None
+            self._camera_scheduled = False
+        if self.sio is not None:
+            await self.sio.shutdown()
 
     @rpc
     def start(self) -> None:
         super().start()
 
         self._create_server()
-
-        self._start_broadcast_loop()
 
         self._uvicorn_server_thread = threading.Thread(target=self._run_uvicorn_server, daemon=True)
         self._uvicorn_server_thread.start()
@@ -219,19 +221,6 @@ class WebsocketVisModule(Module):
         if self._uvicorn_server:
             self._uvicorn_server.should_exit = True
 
-        if self.sio and self._broadcast_loop and not self._broadcast_loop.is_closed():
-
-            async def _disconnect_all() -> None:
-                await self.sio.disconnect()
-
-            asyncio.run_coroutine_threadsafe(_disconnect_all(), self._broadcast_loop)
-
-        if self._broadcast_loop and not self._broadcast_loop.is_closed():
-            self._broadcast_loop.call_soon_threadsafe(self._broadcast_loop.stop)
-
-        if self._broadcast_thread and self._broadcast_thread.is_alive():
-            self._broadcast_thread.join(timeout=1.0)
-
         if self._uvicorn_server_thread and self._uvicorn_server_thread.is_alive():
             self._uvicorn_server_thread.join(timeout=2.0)
 
@@ -283,7 +272,9 @@ class WebsocketVisModule(Module):
 
         starlette_app = Starlette(routes=routes)
 
-        self.app = socketio.ASGIApp(self.sio, starlette_app)
+        self.app = socketio.ASGIApp(
+            self.sio, starlette_app, on_startup=self._start_broadcast, on_shutdown=self._stop_broadcast
+        )
 
         # Register SocketIO event handlers
         @self.sio.event  # type: ignore[untyped-decorator]
@@ -462,8 +453,59 @@ class WebsocketVisModule(Module):
         }
 
     def _emit(self, event: str, data: Any) -> None:
-        if self._broadcast_loop and not self._broadcast_loop.is_closed():
-            asyncio.run_coroutine_threadsafe(self.sio.emit(event, data), self._broadcast_loop)
+        loop = self._broadcast_loop
+        if loop is None or loop.is_closed() or self.sio is None:
+            return
+        if event != "camera_frame":
+            # Preserve every map delta, path and control update independently.
+            send = self.sio.emit(event, data)
+            try:
+                asyncio.run_coroutine_threadsafe(send, loop)
+            except RuntimeError:
+                send.close()
+                if not loop.is_closed():
+                    raise
+            return
+        # Coalesce before crossing threads, including when the ASGI loop is busy.
+        with self._camera_lock:
+            if loop is not self._broadcast_loop:
+                return
+            self._pending_camera = data
+            if self._camera_scheduled:
+                return
+            self._camera_scheduled = True
+            try:
+                loop.call_soon_threadsafe(self._start_camera_sender)
+            except RuntimeError:
+                self._camera_scheduled = False
+                self._pending_camera = None
+                if not loop.is_closed():
+                    raise
+
+    def _start_camera_sender(self) -> None:
+        if self._broadcast_loop is asyncio.get_running_loop():
+            self._camera_sender = asyncio.create_task(self._send_latest_camera())
+
+    async def _send_latest_camera(self) -> None:
+        assert self.sio is not None
+        while self._broadcast_loop is not None:
+            with self._camera_lock:
+                frame, self._pending_camera = self._pending_camera, None
+                if frame is None:
+                    self._camera_scheduled = False
+                    return
+            try:
+                # Socket.IO emit enqueues rather than waiting for network delivery.
+                # Skip a backed-up transport for this frame only, never drain its queue.
+                skip = []
+                for sid, engine_id in self.sio.manager.get_participants("/", None):
+                    transport = self.sio.eio.sockets.get(engine_id)
+                    if transport is None or transport.queue.qsize() >= 2:
+                        skip.append(sid)
+                await self.sio.emit("camera_frame", frame, skip_sid=skip)
+            except Exception:
+                logger.exception("Camera broadcast failed")
+            await asyncio.sleep(0)
 
 
 websocket_vis = WebsocketVisModule.blueprint

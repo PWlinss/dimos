@@ -100,6 +100,31 @@ def test_stale_tf_and_map_rejected(module_and_pose):
     assert locate(module, pose)["reason"] == "map_stale"
 
 
+@pytest.mark.parametrize("age", [8.0, 10.996])
+def test_projection_expired_before_tf_lookup(module_and_pose, age):
+    module, pose, _, _ = module_and_pose
+    result = module.locate_visual_goal("old", 0.5, 0.5, NOW - age, 100, 100, pose)
+    assert result["reason"] == "projection_frame_expired"
+    assert result["timing"]["image_age_s"] == age and not module._tf.requests
+
+
+@pytest.mark.parametrize("delay,reason", [(3.1, "map_stale"), (8.0, "projection_frame_expired")])
+def test_expiry_during_path_check_never_returns_a_goal(module_and_pose, monkeypatch, delay, reason):
+    from dimos.navigation import nx_visual_goal_module as runtime
+
+    module, pose, _, _ = module_and_pose
+    resolve = runtime.resolve_visual_goal
+
+    def delayed(*args, **kwargs):
+        goal = resolve(*args, **kwargs)
+        monkeypatch.setattr(runtime.time, "time", lambda: NOW + delay)
+        return goal
+
+    monkeypatch.setattr(runtime, "resolve_visual_goal", delayed)
+    result = locate(module, pose)
+    assert not result["ok"] and result["reason"] == reason and "x" not in result
+
+
 def test_changed_pose_rejected(module_and_pose):
     module, pose, _, _ = module_and_pose
     module._tf.current_tf.translation = Vector3(0.11, 0, 0)
@@ -109,10 +134,15 @@ def test_changed_pose_rejected(module_and_pose):
 def test_blocked_goal_and_disconnected_path(module_and_pose):
     module, pose, _, _ = module_and_pose
     module._costmap.grid[20, 30] = 100  # target observation point (1, 0)
-    assert locate(module, pose)["reason"] == "observation_pose_not_free"
+    blocked = locate(module, pose)
+    assert blocked["reason"] == "observation_pose_not_free"
+    assert blocked["view_checks"]["footprint_blocked"] > 0
+    assert blocked["view_checks"]["path_checks"] == 0 and "depth_support" not in blocked
     module._costmap.grid[:] = 0
     module._costmap.grid[:, 25] = -1  # unknown wall x=0.5 separates free start and goal
-    assert locate(module, pose)["reason"] == "observation_pose_unreachable"
+    disconnected = locate(module, pose)
+    assert disconnected["reason"] == "observation_pose_unreachable"
+    assert disconnected["view_checks"]["path_checks"] == 1
 
 
 def test_alternate_view_stays_in_front_and_does_not_shrink_standoff(module_and_pose: tuple) -> None:
@@ -134,6 +164,7 @@ def test_alternate_view_cannot_look_through_barrier(module_and_pose: tuple, occu
     module._costmap.grid[:, 36] = occupancy
     result = module.locate_visual_goal("drawer", 0.5, 0.5, NOW, 100, 100, pose, True)
     assert result["reason"] == "observation_pose_not_free" and not result["ok"]
+    assert result["view_checks"]["sight_blocked"] > 0
 
 
 def test_floor_only_has_explicit_failure(module_and_pose):

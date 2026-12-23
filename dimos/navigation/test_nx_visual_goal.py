@@ -62,8 +62,28 @@ def test_two_foreground_returns_must_not_snap_to_dense_background() -> None:
     background = [[4, 0.24, 0]] * 12
     with pytest.raises(VisualGoalError, match="no_target_surface") as error:
         solve(sparse + background)
-    assert error.value.diagnostics == {"radius_px": 16, "projected": 14, "supported": 2}
+    assert error.value.diagnostics == {
+        "radius_px": 16, "projected": 14, "supported": 2,
+        "height_rejected": 0, "depth_rejected": 12, "depth_tolerance_m": 0.15,
+        "reference_depth_m": 2.0,
+    }
     assert solve(sparse + background + [[2, 0.12, 0]]).target_distance == pytest.approx(np.hypot(2, 0.01))
+
+
+def test_depth_rejection_separates_low_points_from_other_layers() -> None:
+    with pytest.raises(VisualGoalError, match="no_target_surface") as error:
+        solve([[2, 0, 0], [2.14, 0, 0], [2.16, 0, 0], [2, 0, -0.3]])
+    info = error.value.diagnostics
+    assert info["reference_depth_m"] == 2.0 and info["supported"] == 2
+    assert info["height_rejected"] == info["depth_rejected"] == 1
+    assert info["projected"] == 4
+
+
+def test_zero_projected_points_has_no_reference_depth() -> None:
+    with pytest.raises(VisualGoalError, match="no_target_surface") as error:
+        solve([[2, 1, 0]])
+    assert error.value.diagnostics["projected"] == 0
+    assert "reference_depth_m" not in error.value.diagnostics
 
 
 def test_one_close_return_blocks_dense_rear_wall() -> None:

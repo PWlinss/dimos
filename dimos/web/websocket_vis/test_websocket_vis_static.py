@@ -68,3 +68,80 @@ def test_generic_websocket_connect_accepts_auth_and_scopes_initial_state() -> No
     asyncio.run(connect("new-client", {}, {"agentContext": "a" * 64}))
 
     module.sio.emit.assert_awaited_once_with("full_state", {"map": "ready"}, room="new-client")
+
+
+def test_camera_coalesces_on_server_loop_without_delaying_other_events(monkeypatch) -> None:
+    monkeypatch.setattr(web_module.Module, "__init__", lambda self: None)
+    web = web_module.WebsocketVisModule()
+    web._create_server()
+
+    async def exercise() -> None:
+        await web._start_broadcast()
+        started, release, control, latest = (asyncio.Event() for _ in range(4))
+        frames, updates = [], []
+        slow = asyncio.Queue()
+        slow.put_nowait("map")
+        slow.put_nowait("agent")
+        web.sio.manager.get_participants = lambda *_: [("slow", "s"), ("fast", "f")]
+        web.sio.eio.sockets = {
+            "s": SimpleNamespace(queue=slow), "f": SimpleNamespace(queue=asyncio.Queue()),
+        }
+
+        async def emit(event, data, **kwargs):
+            assert asyncio.get_running_loop() is web._broadcast_loop
+            if event == "camera_frame":
+                frames.append((data, kwargs["skip_sid"]))
+                if data == 1:
+                    started.set()
+                    await release.wait()
+                else:
+                    latest.set()
+            else:
+                updates.append((event, data, kwargs))
+                if len(updates) == 2:
+                    control.set()
+
+        web.sio.emit = emit
+        try:
+            await asyncio.to_thread(web._emit, "camera_frame", 1)
+            await asyncio.wait_for(started.wait(), 1)
+            for i in range(2, 101):
+                web._emit("camera_frame", i)
+            web._emit("costmap", "delta")
+            web._emit("agent_idle", True)
+            await asyncio.wait_for(control.wait(), 1)
+            assert updates == [("costmap", "delta", {}), ("agent_idle", True, {})]
+            assert frames == [(1, ["slow"])] and slow.qsize() == 2
+            assert slow.get_nowait() == "map" and slow.get_nowait() == "agent"
+            release.set()
+            await asyncio.wait_for(latest.wait(), 1)
+            assert frames == [(1, ["slow"]), (100, [])]
+        finally:
+            await web._stop_broadcast()
+        web._emit("camera_frame", 101)
+        assert web._broadcast_loop is None and web._pending_camera is None
+
+    asyncio.run(exercise())
+
+
+def test_camera_shutdown_cancels_pending_send(monkeypatch) -> None:
+    monkeypatch.setattr(web_module.Module, "__init__", lambda self: None)
+    web = web_module.WebsocketVisModule()
+    web._create_server()
+
+    async def exercise() -> None:
+        await web._start_broadcast()
+        entered = asyncio.Event()
+
+        async def delayed(*args, **kwargs):
+            entered.set()
+            await asyncio.Event().wait()
+
+        web.sio.emit = delayed
+        web._emit("camera_frame", 1)
+        await asyncio.wait_for(entered.wait(), 1)
+        web._emit("camera_frame", 2)
+        await web._stop_broadcast()
+        assert web._camera_sender.cancelled() and web._pending_camera is None
+
+    asyncio.run(exercise())

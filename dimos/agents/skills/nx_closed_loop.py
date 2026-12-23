@@ -52,6 +52,7 @@ from dimos.msgs.geometry_msgs import PoseStamped, Quaternion, Vector3
 from dimos.msgs.geometry_msgs.Vector3 import make_vector3
 from dimos.msgs.sensor_msgs import Image
 from dimos.navigation.base import NavigationState
+from dimos.navigation.nx_visual_goal import MAX_PROJECTION_AGE_S
 from dimos.spec.utils import Spec
 from dimos.types.robot_location import RobotLocation
 
@@ -146,6 +147,7 @@ class _Task:
     depth_refreshed: bool = False
     depth_refresh_frame: str | None = None
     live_search: bool = False
+    find_only: bool = False
     scan_count: int = 0
     scan_stamp: float = 0.0
     scan_after: float = 0.0
@@ -153,6 +155,7 @@ class _Task:
     reviewed_frame: str | None = None
     visible_frame: str | None = None
     uncertain_frame: str | None = None
+    view_failure: str = ""
     last_result: dict[str, Any] = field(default_factory=dict)
     attempts: list[dict[str, Any]] = field(default_factory=list)
     verification: str = "not_checked"
@@ -1011,6 +1014,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         task.observation = image
         task.observation_pose = None
         task.unsupported_image_points.clear()
+        task.view_failure = ""
         try:
             tf = self.tf.get(self._goal_frame_id, "base_link", image.ts, time_tolerance=0.1)
             if tf is not None:
@@ -1123,6 +1127,14 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 and direct_search and task.exploration_allowed and task.goal_type == "object"
                 and not (task.pit_patrol or task.patrol or task.inspection or task.relative_request)
             )
+            task.find_only = bool(
+                task.live_search and not task.observation_name and not task.view_requirement
+                and not re.search(r"靠近|接近|走到|移动|前往|到达|保存|巡检|绕行|观察点", task.query)
+                and re.fullmatch(
+                    r"(?:自主|自动)?(?:寻找|搜寻|搜索|查找|找)" + re.escape(task.query.casefold()),
+                    command(self._last_human_input),
+                )
+            )
         image = self._wait_for_post_result_image(task.started, task.finished)
         with self._task_lock:
             if self._valid_task() is not task:
@@ -1134,11 +1146,100 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 self._record_terminal(task)
                 return f"Task {task.task_id} failed: no fresh camera image."
             observation_id = self._freeze_observation(task, image)
-            return {
-                "__dimos_tool_image__": True,
-                "text": f"Task {task.task_id}, observation_id={observation_id}. No memory search or motion. Select a visible target or search memory if needed.",
-                "image": image.agent_encode(),
-            }
+            if task.find_only:
+                task.phase = "assessing"
+                task.moved_during_assessment = False
+        if task.find_only:
+            terminal = self._review_stationary_sighting(task, image)
+            if terminal is not None:
+                return terminal
+        return {
+            "__dimos_tool_image__": True,
+            "text": f"Task {task.task_id}, observation_id={observation_id}. No memory search or motion. Select a visible target or search memory if needed.",
+            "image": image.agent_encode(),
+        }
+
+    def _review_stationary_sighting(self, task: _Task, image: Image) -> str | dict[str, Any] | None:
+        """Two fresh images can confirm sighting, never arrival or a saved place."""
+        from dimos.agents.skills.site_inspection import classify_object
+
+        cancel = task.cancel
+
+        def current() -> bool:
+            return bool(
+                self._valid_task() is task and task.phase == "assessing"
+                and task.observation is image and not task.finished.is_set()
+                and task.cancel is cancel and (cancel is None or not cancel.is_set())
+            )
+
+        location = "停稳后" if task.steps else "起点"
+        for index in range(2):
+            with self._task_lock:
+                if not current():
+                    return "Error: search cancelled or superseded."
+                if not self._stationary_image_matches(task):
+                    return self._close_without_motion(task, f"{location}画面、场景或静止位姿无效，未继续移动。")
+            try:
+                status, evidence = classify_object(
+                    self._verifier_model, image, task.query, preview=True,
+                    view_requirement="看清目标主体和能区分类别的结构，目标无遮挡且符合指定外观。证据不足时不得确认。",
+                )
+            except Exception:
+                status, evidence = "unavailable", ""
+            with self._task_lock:
+                if not current():
+                    return "Error: search cancelled or superseded."
+                trace("search_stopped_view", task.context_owner, task.input_generation,
+                      task_id=task.task_id, observation_id=task.observation_id,
+                      image_ts=image.ts, sample=index + 1, status=status, steps=task.steps)
+                if not self._stationary_image_matches(task):
+                    return self._close_without_motion(task, "复核时画面过期、场景或位姿变化，未继续移动。")
+                if not index and status in ("not_visible", "uncertain") and not task.steps:
+                    task.phase = "observing"
+                    return None
+                if status != "confirmed":
+                    return self._close_without_motion(task, f"{location}视觉复核未通过（{status}），未继续移动。")
+                if index:
+                    movement = "未到原导航点" if task.steps else "未移动"
+                    if task.confirmed_arrival():
+                        movement = "已到本段导航点"
+                    message = f"{location}连续两帧确认「{task.query}」，{movement}、未保存观察点。依据：{evidence}"
+                    task.active = False
+                    task.phase = "completed"
+                    task.verification = "visual_confirmed"
+                    task.observed_at = image.ts
+                    task.evidence = "visual_verifier: " + evidence
+                    task.last_result.setdefault("status", "observed")
+                    task.last_result.update(terminal_reason=message, observation_id=task.observation_id,
+                                            allowed_next_actions=[])
+                    self._record_terminal(task)
+                    return self._terminal_payload(message, task.phase)
+                if task.observe_calls >= self._max_observations_per_task:
+                    return self._close_without_motion(task, "缺少第二帧复核预算，未继续移动。")
+                task.observe_calls += 1
+            fresh = self._wait_for_post_result_image(time.monotonic(), task.finished)
+            with self._task_lock:
+                if not current():
+                    return "Error: search cancelled or superseded."
+                previous = task.observation_pose
+                if (fresh is None or not fresh.ts > image.ts or not previous
+                        or not self._stationary_image_matches(task)):
+                    return self._close_without_motion(task, "未取得同一静止位置的第二帧，未继续移动。")
+                image = fresh
+                self._freeze_observation(task, image)
+                if (not task.observation_pose or abs(task.observation_pose["z"] - previous["z"]) > 0.1
+                        or not self._observation_pose_is_current(previous)):
+                    return self._close_without_motion(task, "第二帧位姿缺失或变化，未继续移动。")
+        return None
+
+    def _stationary_image_matches(self, task: _Task) -> bool:
+        pose = task.observation_pose
+        return bool(
+            not task.segment_active and not task.moved_during_assessment
+            and task.fresh_observation() and pose and pose.get("ts") == task.observation.ts
+            and self._stationary_for_save() and self._scene_current(task.context_scene)
+            and self._observation_pose_is_current(pose)
+        )
 
     @skill
     def start_pit_perimeter(self) -> Any:
@@ -1514,6 +1615,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 return self._close_without_motion(task, f"{reason}：新画面或位姿无效，未下发移动。")
             task.phase = "observing"
             task.depth_refresh_frame = observation_id
+            if reason in ("observation_pose_not_free", "observation_pose_unreachable"):
+                task.view_failure = reason
             trace("visual_depth_refresh", task.context_owner, task.input_generation,
                   task_id=task.task_id, previous_id=previous_id, observation_id=observation_id, reason=reason)
             return {
@@ -1556,7 +1659,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         if recover_depth and len(task.unsupported_image_points) >= 2:
             return "Error: no_target_surface. Use a safe frontier candidate or finish unsuccessfully."
         if sample in task.unsupported_image_points:
-            return "Error: this point has no depth support in the current frame. Choose a different safe viewpoint."
+            return "Error: rejected point in the current frame. Choose a different solid point on the same object."
         image, pose = task.observation, task.observation_pose
         if image is None or pose is None:
             return "Error: observation lacks image or capture pose; no motion sent."
@@ -1569,6 +1672,12 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         except Exception as exc:
             logging.getLogger(__name__).warning("Visual localization RPC failed (%s)", type(exc).__name__)
             return "Error: visual localization service unavailable; no motion sent."
+        # The RPC reply itself may have been delayed after path validation.
+        if result.get("ok") and task.context_scene:
+            age = time.time() - image.ts
+            if not -0.1 <= age < MAX_PROJECTION_AGE_S:
+                result = {"ok": False, "reason": "projection_frame_expired",
+                          "timing": {"image_age_s": round(age, 3)}}
         if not result.get("ok"):
             with self._task_lock:
                 if (self._valid_task() is not task or observation_id != task.observation_id
@@ -1581,6 +1690,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                     task.attempts[-1]["depth_support"] = result["depth_support"]
                 if isinstance(result.get("timing"), dict):
                     task.attempts[-1]["timing"] = result["timing"]
+                if isinstance(result.get("view_checks"), dict):
+                    task.attempts[-1]["view_checks"] = result["view_checks"]
                 hint = result.get("retry_hint")
                 proposal = ""
                 if (reason == "no_target_surface" and isinstance(hint, list) and len(hint) == 2
@@ -1602,16 +1713,34 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                     task.stop_on_failure and reason in ("observation_pose_not_free", "observation_pose_unreachable")
                 ):
                     return self._close_without_motion(task, f"{reason}：目标定位或路径检查失败，已按要求停止。")
-                if reason == "image_time_tf_unavailable":
-                    # Never extrapolate an expired transform. Share the one-frame
-                    # depth retry budget and invalidate the previous image ID.
+                if (task.context_scene and task.goal_type == "object"
+                        and reason in ("observation_pose_not_free", "observation_pose_unreachable")):
+                    task.view_failure = reason
+                if task.view_failure and reason in ("observation_pose_not_free",
+                        "observation_pose_unreachable", "no_target_surface"):
+                    task.unsupported_image_points.add(sample)
+                    if len(task.unsupported_image_points) < 2:
+                        return (f"Error: {reason}; no motion sent. Retry once on a different solid "
+                                "part of this object or finish unsuccessfully. Do not leave for memory.")
+                    if reason == "no_target_surface" and task.depth_refreshed:
+                        return self._close_without_motion(
+                            task, f"no_target_surface：换帧后仍缺少可靠深度。此前观察位检查失败"
+                                  f"（{task.view_failure}），未继续移动。"
+                        )
+                    reason = task.view_failure
+                if reason in ("image_time_tf_unavailable", "projection_frame_expired",
+                              "observation_pose_not_free", "observation_pose_unreachable"):
+                    # Never extrapolate an expired transform or retry repeatedly
+                    # against a rejected pose and the same observation.
                     if not (task.context_scene and task.context_action == "direct"
                             and task.goal_type == "object" and (task.live_search or task.view_requirement)
                             and task.visual_binding is None and not task.depth_refreshed
                             and task.observe_calls < self._max_observations_per_task
                             and task.fresh_observation() and self._stationary_for_save()
                             and self._observation_pose_is_current(pose)):
-                        return self._close_without_motion(task, f"{reason}：画面对应位姿缺失，已停止。")
+                        detail = ("没有通过地图和视线检查的观察位" if reason.startswith("observation_pose_")
+                                  else "选点图像或对应位姿已过期")
+                        return self._close_without_motion(task, f"{reason}：{detail}，已停止。")
                     task.depth_refreshed = True
                     task.observe_calls += 1
                     task.phase = "assessing"
@@ -1624,6 +1753,10 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                                 "For cabinets prefer the interior of an upper or middle panel. Never repeat "
                                 "an arrived viewpoint. If uncertain, finish_navigation_task(success=False)."
                                 + proposal)
+                    if task.depth_refresh_frame == observation_id:
+                        return self._close_without_motion(
+                            task, "no_target_surface：换帧后两次选点仍无可靠深度，未继续移动。"
+                        )
                     if not recover_depth:
                         if not (task.context_scene and task.context_action == "direct"
                                 and task.goal_type == "object" and task.view_requirement
@@ -1641,7 +1774,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                         task.moved_during_assessment = False
                 else:
                     return f"Error: {reason}; no motion sent."
-            if reason == "image_time_tf_unavailable" or not recover_depth:
+            if reason != "no_target_surface" or not recover_depth:
                 return self._refresh_depth_observation(task, observation_id, reason)
             if task.live_search:
                 # A missing depth return does not mean the object disappeared.
@@ -2126,6 +2259,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             if (not obs or image is None or not task.fresh_observation()
                     or not self._observation_pose_is_current(pose)):
                 return "Error: obtain a fresh stationary observation before moving; no motion sent."
+            if task.view_failure or task.depth_refresh_frame == obs:
+                return self._visible_search_instruction(task)
             review = task.reviewed_frame != obs
             if review:
                 previous = task.phase
@@ -2173,8 +2308,11 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
 
     @staticmethod
     def _visible_search_instruction(task: _Task) -> str | None:
+        if task.view_failure or (task.depth_refresh_frame and task.depth_refresh_frame == task.observation_id):
+            return (f"{task.view_failure or 'Depth refresh'}: no motion sent. "
+                    "Use navigate_to_visual_point on this same object or finish unsuccessfully.")
         if (task.uncertain_frame and task.uncertain_frame == task.observation_id
-                and (task.unsupported_image_points or task.depth_refresh_frame == task.observation_id)):
+                and task.unsupported_image_points):
             return ("Target uncertain after depth rejection. No motion sent. "
                     "Recheck the same object with navigate_to_visual_point or finish unsuccessfully.")
         if task.visible_frame and task.visible_frame == task.observation_id:
@@ -2247,6 +2385,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 return "Error: approach requires new visual localization."
             if task.segment_active:
                 return "Error: a navigation segment is already active."
+            if task.view_failure and candidate.source != "visual":
+                return "Error: rejected observation pose; no motion sent. Recheck the same target or stop."
             if task.live_search and candidate.source in ("visual_memory", "saved_location", "frontier"):
                 refusal = self._visible_search_instruction(task)
                 if refusal:
@@ -2810,8 +2950,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 )
                 if task.active and task.steps >= self._step_budget(task):
                     actions = ["finish", "stop"]
-                if tracking and task.active:
-                    actions = ["verify", "stop"] if full_reached else ["relocalize", "stop"]
+                if (tracking or (sighting and task.find_only)) and task.active:
+                    actions = ["verify", "stop"] if full_reached or task.find_only else ["relocalize", "stop"]
                 travelled = task.travelled_distance
                 task.last_result = {
                     "task_id": task.task_id,
@@ -2853,13 +2993,24 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                     f"yaw_delta_rad={task.last_result['yaw_delta_rad']}, "
                     f"path_progress=unavailable, remaining_distance={remaining}, allowed_next_actions={actions}."
                 )
-                if tracking and task.active:
+                if (tracking or (sighting and task.find_only)) and task.active:
                     task.phase = "assessing"
                     task.moved_during_assessment = False
                     task.verifying_arrival = full_reached
                 elif not task.pit_patrol or not task.active:
                     self._send_agent_message(message, image)
                 task.segment_active = False
+        if current_task and (sighting or tracking) and task.find_only and task.active:
+            self._review_stationary_sighting(task, image)
+            with self._task_lock:
+                if (self._task is not task or self._turn_fenced or task.cancel is not cancel
+                        or cancel.is_set() or task.input_generation != self._human_input_count):
+                    return
+                task.verifying_arrival = False
+                if task.phase in ("completed", "failed"):
+                    reason = task.last_result.get("terminal_reason") or task.last_result.get("reason")
+                    self._send_agent_message(reason, None)
+            return
         if current_task and tracking and task.active:
             self._review_visual_segment(task, cancel, image, full_reached)
             return
@@ -2928,72 +3079,19 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 if task.phase in ("completed", "failed"):
                     self._send_agent_message(result, None)
             return
-        # Only a plain find request may finish with sight alone. Explicit
-        # approaches, saving and inspections still require planner arrival.
-        with self._task_lock:
-            find_only = bool(
-                task.live_search and not task.observation_name and not task.view_requirement
-                and re.fullmatch(r"请?(?:自主)?(?:寻找|搜索|查找)" + re.escape(task.query) + r"[。！!]?",
-                                 self._last_human_input.strip())
-            )
         try:
             status, _ = classify_object(self._verifier_model, image, task.query, preview=True)
         except Exception:
             status = "unavailable"
-        quality, evidence = "skipped", ""
-        if find_only and status in ("confirmed", "not_visible", "uncertain"):
-            with self._task_lock:
-                check = self._checkpoint_image_current(task, cancel, image)
-                if check and status != "confirmed":
-                    check = task.observe_calls < self._max_observations_per_task
-                    if check:
-                        task.observe_calls += 1
-            if check and status != "confirmed":
-                # A lost preview permits one stationary recapture, never a turn
-                # or a new translation. A miss cannot resume the previous goal.
-                fresh = self._wait_for_post_result_image(time.monotonic(), cancel)
-                with self._task_lock:
-                    check = bool(fresh is not None and fresh.ts > image.ts
-                                 and self._checkpoint_image_current(task, cancel, image))
-                    if check and fresh is not None:
-                        previous_pose = task.observation_pose
-                        image = fresh
-                        self._freeze_observation(task, image)
-                        check = bool(self._checkpoint_image_current(task, cancel, image)
-                                     and previous_pose and task.observation_pose
-                                     and abs(task.observation_pose["z"] - previous_pose["z"]) <= 0.1)
-            if check:
-                try:
-                    quality, evidence = classify_object(
-                        self._verifier_model, image, task.query, preview=True,
-                        view_requirement="主体完整清晰，关键结构足够区分目标，无遮挡，能在当前位置确认。",
-                    )
-                except Exception:
-                    quality = "unavailable"
         with self._task_lock:
             if (self._valid_task() is not task or task.cancel is not cancel or cancel.is_set()
                     or task.observation is not image or task.phase != "assessing"):
                 return
             trace("visual_recheck", task.context_owner, task.input_generation, task_id=task.task_id,
-                  observation_id=task.observation_id, status=status, quality=quality)
-            current = self._checkpoint_image_current(task, cancel, image)
-            if current and quality == "confirmed":
-                message = self._finish_stop_error(task)
-                if not message:
-                    message = f"途中停稳后已确认「{task.query}」，未到原导航点，未保存观察点。依据：{evidence}"
-                    task.active = False
-                    task.phase = "completed"
-                    task.verification = "visual_confirmed"
-                    task.observed_at = image.ts
-                    task.evidence = "visual_verifier: " + evidence
-                    task.last_result.update(terminal_reason=message, observation_id=task.observation_id)
-                    self._record_terminal(task)
-                self._send_agent_message(message, None)
-                return
-            if (not current or status != "confirmed" or quality in ("unavailable", "not_visible")
-                    or (find_only and quality == "skipped")):
+                  observation_id=task.observation_id, status=status)
+            if not self._checkpoint_image_current(task, cancel, image) or status != "confirmed":
                 message = self._close_without_motion(
-                    task, f"途中停稳复核未通过（{status}，{quality}），无法可靠跟踪同一目标，已停止接近。"
+                    task, f"途中停稳复核未通过（{status}），无法可靠跟踪同一目标，已停止接近。"
                 )
                 self._send_agent_message(message, image)
                 return
@@ -3316,7 +3414,9 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 return "Error: wait for the navigation segment result before observing."
             if task.visual_binding is not None:
                 return "Error: use the verified stopped frame; do not replace it via observe."
-            if task.live_search and task.depth_refresh_frame and task.depth_refresh_frame == task.observation_id:
+            if task.view_failure or (task.live_search and (
+                task.unsupported_image_points or task.depth_refresh_frame == task.observation_id
+            )):
                 return "Error: use the current visual retry instructions or finish unsuccessfully."
             if task.view_requirement and task.steps == 0 and (
                 task.depth_refreshed or task.unsupported_image_points
@@ -3517,6 +3617,17 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 return self._finished_result(task, result)
             if not task.observation_name and not reason.strip():
                 return "Error: object completion requires a reason based on the latest image."
+            image = task.observation if task.find_only else None
+            if task.find_only:
+                if task.segment_active or image is None or task.phase != "observing":
+                    return "Error: pure search success requires two fresh stopped images."
+                task.phase = "assessing"
+                task.moved_during_assessment = False
+        if image is not None:
+            reviewed = self._review_stationary_sighting(task, image)
+            if reviewed is None:
+                return "Error: two-frame verification not confirmed. Continue within budget or finish unsuccessfully."
+            return reviewed
         result = self._finish_object_observation(task)
         return self._finished_result(task, result)
 
