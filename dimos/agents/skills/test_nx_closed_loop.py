@@ -1526,24 +1526,24 @@ def test_wall_projection_after_sparse_click_never_starts_motion() -> None:
     assert not skill._navigation_spec.goals
 
 
-def _visual_checkpoint(monkeypatch, status="confirmed", blocked=""):
+def _visual_checkpoint(
+    monkeypatch: Any, status: str = "confirmed", blocked: str = "", *, resume_error: str = "",
+    stop_ack: bool = True,
+) -> NXClosedLoopNavigationSkillContainer:
     skill = _drawer_depth_failure()
     task, nav = skill._task, skill._navigation_spec
-    skill._visual_goal.locate_visual_goal = lambda *_: _drawer_projection(3.44)
+    skill._visual_goal.locate_visual_goal = lambda *_: _drawer_projection(2.90)
     skill._settle_search_pause = lambda *_: True
 
-    def fresh_post_stop_frame(result_time, cancel):
-        image = FakeImage(time.time() + 0.01)
-        skill._latest_image = image
-        skill._latest_image_received_monotonic = time.monotonic()
-        return image
-    skill._wait_for_post_result_image = fresh_post_stop_frame
     nav.reached = False
     nav.get_state = lambda: (NavigationState.IDLE if nav.cancelled or nav.reached or not nav.goals
                              else NavigationState.FOLLOWING_PATH)
     nav.get_blocked_reason = lambda: blocked
 
-    def drive(goal):
+    candidate_ids: list[str] = []
+
+    def drive(goal: PoseStamped) -> None:
+        candidate_ids.append(task.candidate_id)
         nav.cancelled = False
         if len(nav.goals) == 1:
             nav.reached = False
@@ -1553,14 +1553,26 @@ def _visual_checkpoint(monkeypatch, status="confirmed", blocked=""):
             skill._latest_odom = goal
 
     nav.on_goal = drive
+    if resume_error:
+        first_goal = nav.set_goal
+
+        def dispatch(goal: PoseStamped, **kwargs: Any) -> bool:
+            if not nav.goals:
+                return first_goal(goal, **kwargs)
+            nav.cancel_goal = lambda: stop_ack
+            if resume_error == "rpc":
+                raise TimeoutError
+            return False
+
+        nav.set_goal = dispatch
     monkeypatch.setattr("dimos.agents.skills.site_inspection.classify_object",
                         lambda *args, **kw: (status, "stopped frame"))
     assert skill.navigate_to_visual_point(task.observation_id, [0.48, 0.55])["__dimos_yield_segment__"]
-    skill._checkpoint_previous_candidate_id = task.candidate_id
-    assert skill._agent_spec.event.wait(2)
+    assert skill._agent_spec.event.wait(2), task.last_result
     assert nav.stop_on_blocked and nav.radius == 0.35
-    if status == "confirmed" and not blocked:
+    if status == "confirmed" and not blocked and not resume_error:
         assert nav.known_free_flags == [True, True] and len(nav.goals) == 2
+        assert len(set(candidate_ids)) == 2
     else:
         assert nav.known_free_flags == [True] and len(nav.goals) == 1 and nav.cancelled
     return skill
@@ -1580,12 +1592,53 @@ def test_obstacle_at_checkpoint_cannot_be_replayed(monkeypatch):
     assert skill._task.phase == "failed" and "obstacle_found" in skill._task.last_result["reason"]
 
 
+def test_checkpoint_missing_pose_stops_before_visual_review(monkeypatch: Any) -> None:
+    skill = _drawer_depth_failure()
+    nav, task = skill._navigation_spec, skill._task
+    skill._visual_goal.locate_visual_goal = lambda *_: _drawer_projection(2.9)
+    skill._settle_search_pause = lambda *_: True
+    checks = []
+
+    def drive(goal: PoseStamped) -> None:
+        skill._tf = SimpleNamespace(get=lambda *args, **kwargs: None)
+        nav.reached = False
+        skill._latest_odom.position.x = task.travelled_distance = 1.02
+
+    nav.on_goal = drive
+    nav.get_state = lambda: (NavigationState.IDLE if nav.cancelled or not nav.goals
+                             else NavigationState.FOLLOWING_PATH)
+    monkeypatch.setattr("dimos.agents.skills.site_inspection.classify_object",
+                        lambda *args, **kwargs: checks.append(args))
+    assert skill.navigate_to_visual_point(task.observation_id, [0.48, 0.55])["__dimos_yield_segment__"]
+    assert skill._agent_spec.event.wait(2)
+    assert not checks and nav.cancelled and len(nav.goals) == 1
+    assert task.phase == "failed" and "pose changed" in task.last_result["reason"]
+
+
+@pytest.mark.parametrize("error", ["rejected", "rpc"])
+@pytest.mark.parametrize("stop_ack", [True, False])
+def test_checkpoint_dispatch_failure_reports_once(monkeypatch: Any, error: str, stop_ack: bool) -> None:
+    skill = _visual_checkpoint(monkeypatch, resume_error=error, stop_ack=stop_ack)
+    task = skill._task
+    assert task.phase == "failed" and not task.active and not task.segment_active
+    assert task.steps == 2 and task.last_result["stop_confirmed"] is stop_ack
+    assert skill._context_stop_required is not stop_ack
+    assert len(skill._agent_spec.messages) == 1
+    feedback = skill._agent_spec.messages[0].additional_kwargs
+    assert feedback["dimos_navigation_status"] == "failed"
+    assert task.last_result["reason"] in feedback["dimos_navigation_terminal"]
+    if not stop_ack:
+        assert "现场接管" in feedback["dimos_navigation_terminal"]
+    assert not task.observed_at and not skill._spatial_memory.saved_observations
+
+
 def test_confirmed_checkpoint_automatically_resumes_same_safe_visual_goal(monkeypatch):
     skill = _visual_checkpoint(monkeypatch)
     nav, task = skill._navigation_spec, skill._task
     assert task.last_result["status"] == "arrived" and not task.active
     assert len(nav.goals) == 2 and nav.known_free_flags == [True, True]
-    assert task.candidate_id != skill._checkpoint_previous_candidate_id
+    assert nav.goals[0].position.x == nav.goals[1].position.x
+    assert nav.goals[0].position.y == nav.goals[1].position.y
     assert nav.stop_on_blocked and task.confirmed_arrival()
     assert task.verification == "visual_confirmed" and not task.observed_at is None
     assert len(skill._agent_spec.messages) == 1
