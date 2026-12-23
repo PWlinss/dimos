@@ -84,6 +84,7 @@ def test_agent_broom_conversation_with_real_tools_and_scene_journal(monkeypatch,
     owner, stranger = "a" * 64, "b" * 64
     home = {"name": "家", "position": {"x": 0, "y": 0}, "coordinate_frame": "odom"}
     skill = _context_skill(locations=[home])
+    skill._settle_search_pause = lambda *_: True  # No odometry stream in this RPC fixture.
     skill.config = skill.default_config()
     physical = skill._spatial_memory
     nav = skill._navigation_spec
@@ -120,6 +121,7 @@ def test_agent_broom_conversation_with_real_tools_and_scene_journal(monkeypatch,
             "z": 0.0,
             "yaw": 0.0,
             "target_odom": [1.5, 0.0],
+            "footprint_radius_m": 0.35,
             "standoff": 0.5,
             "frame_id": "odom",
         }
@@ -178,7 +180,6 @@ def test_agent_broom_conversation_with_real_tools_and_scene_journal(monkeypatch,
     responses.append(AIMessage(content="它是红色。"))
     tool("start_navigation_task", goal="扫把")
     tool("navigate_to_visual_point", observation_id="", point=[0.5, 0.5])
-    finish("到达后仍能看见红色扫把")
     tool("remember_current_observation")
     place("家")
     place("扫把观察点")
@@ -271,6 +272,8 @@ def test_agent_broom_conversation_with_real_tools_and_scene_journal(monkeypatch,
         assert "红色扫把" in color_request[-2].content
 
         send("靠近它一点", expected_goals=[1], segment=True)
+        assert "红色扫把" in published[-1].content
+        assert not any(g == 3 and name == "finish_navigation_task" for g, name, _ in invocations)
         assert turns[-1][3]["resolved_target"] == "扫把"
         arrival = spatial.recent_task_events(owner)[0]
         assert arrival["observed"] and arrival["arrived"] and not arrival["saved"]

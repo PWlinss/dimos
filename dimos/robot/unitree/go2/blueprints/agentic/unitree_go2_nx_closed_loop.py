@@ -281,8 +281,11 @@ or request to go somewhere unvisited, if the target is unseen use search_frontie
 Historical poses are viewpoints,
 not object positions. Select a candidate and use navigate_to_candidate; do not infer success.
 Wait for the asynchronous segment result and its fresh image; do not poll or start overlapping
-segments. Each result identifies its task, segment and observation. After a safe partial
-segment inspect the latest image and continue to the same candidate_id if safe. Partial
+segments. Each result identifies its task, segment and observation. Visual goals are single-use.
+At a visual checkpoint, re-identify the SAME target in the stopped frame and call
+navigate_to_visual_point with the NEW observation_id on the center of a solid face, never
+the top edge, wall, floor or handle. If lost or unclear, finish unsuccessfully. Full visual
+arrival is verified automatically. Only nonvisual routes may reuse a safe candidate_id. Partial
 arrival cannot complete an approach. Search for a different candidate only
 when the current one is unsuitable. Never retry an unchanged failed target. Do not wait for
 user input to continue a safe partial segment. Respect task and recovery budgets.
@@ -291,8 +294,8 @@ is reached; if not, use navigate_to_visual_point on the visible object. For an o
 finish_navigation_task(success=True, reason=your visual assessment).
 finish_navigation_task also verifies and saves the requested named observation when the user
 explicitly asks to save one. Start this task with the exact object description from the user's
-message. After status=partial, continue to the same candidate if safe, select another safe
-viewpoint, or finish with success=False. A visible object during a partial segment is insufficient
+message. After status=partial follow the allowed actions or finish with success=False.
+A visible object during a partial segment is insufficient
 to save a named observation. After a confirmed full arrival use the image from that segment,
 without replacing it via observe or saving separately through tag_location. At the step limit
 the full arrival image can still be verified.

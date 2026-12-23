@@ -117,6 +117,7 @@ def test_alternate_view_stays_in_front_and_does_not_shrink_standoff(module_and_p
     module._costmap.grid[20, 30] = 100
     assert locate(module, pose)["reason"] == "observation_pose_not_free"
     row = module.locate_visual_goal("drawer", 0.5, 0.5, NOW, 100, 100, pose, True)
+    assert row["footprint_radius_m"] >= 0.35
     assert row["ok"] and 1.0 - 1e-6 <= row["standoff"] <= 1.25 + 1e-6
     assert abs(row["y"]) > 0.35 and 0 < row["x"] < 2
     assert abs(row["yaw"]) <= np.pi / 6 + 1e-6

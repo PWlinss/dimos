@@ -178,7 +178,7 @@ def project_points(
 
 
 def _surface_indices(
-    distance: np.ndarray, depth: np.ndarray, above: np.ndarray
+    distance: np.ndarray, depth: np.ndarray, above: np.ndarray, *, guard_px: float = 16,
 ) -> np.ndarray:
     """Expand a sparse foreground return only within its original depth layer."""
     anchor = None
@@ -195,7 +195,7 @@ def _surface_indices(
         if support >= 3:
             # A gap in a sparse panel can expose a dense wall at the click.
             # Treat a closer surface in the surrounding window as ambiguous.
-            nearer = (distance <= 16) & above & (depth < anchor - 0.30)
+            nearer = (distance <= guard_px) & above & (depth < anchor - 0.30)
             if np.count_nonzero(nearer) >= 3:
                 raise VisualGoalError(
                     "no_target_surface", radius_px=radius, projected=len(indices),
@@ -236,12 +236,17 @@ def _retry_hint(
             continue
         radial = np.linalg.norm(pixels - uv * (np.asarray(size) - 1), axis=1)
         try:
-            selected = _surface_indices(radial, depth, above)
+            selected = _surface_indices(radial, depth, above, guard_px=_foreground_guard(size))
         except VisualGoalError:
             continue
         if idx in selected and len(np.intersect1d(selected, cluster)) >= 3:
             return float(uv[0]), float(uv[1])
     return None
+
+
+def _foreground_guard(size: tuple[int, int]) -> float:
+    # Scale only the veto window. Never borrow supports from a distant pixel.
+    return min(48.0, max(16.0, 0.05 * min(size)))
 
 
 def select_visual_surface(
@@ -264,7 +269,7 @@ def select_visual_surface(
     floor_z = local_floor_z(np.asarray(points_odom), pose, calibration)
     above = above_floor_mask(points, pose, calibration, floor_z)
     try:
-        return points[_surface_indices(distance, depth, above)]
+        return points[_surface_indices(distance, depth, above, guard_px=_foreground_guard(image_size))]
     except VisualGoalError as exc:
         if floor_z is not None:
             exc.diagnostics["floor_odom_m"] = round(floor_z, 3)

@@ -80,6 +80,19 @@ def test_gap_in_foreground_does_not_select_wall() -> None:
     assert error.value.diagnostics["nearer_points"] == 3
 
 
+def test_high_resolution_click_above_cabinet_rejects_wall_without_snapping_to_cabinet():
+    cal = calibration(width=1280, height=720, K=[[600, 0, 639.5], [0, 600, 359.5], [0, 0, 1]])
+    wall = [[3.8, 0.01 * i, 0] for i in range(-6, 7)]
+    cabinet = [[2.5, y, -0.11] for y in (-0.01, 0, 0.01)]  # 26 px below click
+    with pytest.raises(VisualGoalError, match="no_target_surface") as error:
+        resolve_visual_goal((0.5, 0.5), (1280, 720), cal, np.eye(4),
+                            np.asarray(wall + cabinet), lambda *_: True, lambda *_: True)
+    assert error.value.diagnostics["nearer_points"] == 3
+    goal = resolve_visual_goal((0.5, 0.5 + 26 / 719), (1280, 720), cal, np.eye(4),
+                               np.asarray(wall + cabinet), lambda *_: True, lambda *_: True)
+    assert goal.target_distance == pytest.approx(2.5)
+
+
 def _flat_floor() -> np.ndarray:
     return np.array([[i / 10, j / 10, 0.0] for i in range(-14, 15) for j in range(-14, 15)])
 

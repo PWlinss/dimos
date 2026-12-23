@@ -128,11 +128,16 @@ class ReplanningAStarPlanner(Module, NavigationInterface):
     def set_goal(
         self, goal: PoseStamped, known_free_only: bool = False,
         forbidden_boundary=None, footprint_radius_m: float | None = None,
+        stop_on_blocked: bool = False,
     ) -> bool:
         return self._planner.handle_goal_request(
             goal, known_free_only=known_free_only, forbidden_boundary=forbidden_boundary,
-            footprint_radius_m=footprint_radius_m,
+            footprint_radius_m=footprint_radius_m, stop_on_blocked=stop_on_blocked,
         )
+
+    @rpc
+    def get_blocked_reason(self) -> str:
+        return self._planner.get_blocked_reason()
 
     @rpc
     def set_direct_goal(self, goal: PoseStamped) -> bool:

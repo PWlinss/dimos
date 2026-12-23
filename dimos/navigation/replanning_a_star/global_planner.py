@@ -104,6 +104,8 @@ class GlobalPlanner(Resource):
         self._navigation_map = NavigationMap(self._global_config)
         self._forbidden_polygon: Polygon | None = None
         self._footprint_radius_m = global_config.robot_rotation_diameter / 2
+        self._stop_on_blocked = False
+        self._blocked_reason = ""
         self._local_planner = LocalPlanner(
             self._global_config, self._navigation_map, self._goal_tolerance
         )
@@ -161,13 +163,17 @@ class GlobalPlanner(Resource):
     def handle_goal_request(
         self, goal: PoseStamped, known_free_only: bool = False,
         forbidden_boundary=None, footprint_radius_m: float | None = None,
+        stop_on_blocked: bool = False,
     ) -> bool:
         with self._command_lock:
-            return self._handle_goal_request(goal, known_free_only, forbidden_boundary, footprint_radius_m)
+            return self._handle_goal_request(
+                goal, known_free_only, forbidden_boundary, footprint_radius_m, stop_on_blocked
+            )
 
     def _handle_goal_request(
         self, goal: PoseStamped, known_free_only: bool = False,
         forbidden_boundary=None, footprint_radius_m: float | None = None,
+        stop_on_blocked: bool = False,
     ) -> bool:
         if footprint_radius_m is not None and not known_free_only:
             raise ValueError("surveyed footprint requires a known-free route")
@@ -183,6 +189,8 @@ class GlobalPlanner(Resource):
         with self._lock:
             self._replan_reason = None
             self._current_goal = goal
+            self._stop_on_blocked = stop_on_blocked
+            self._blocked_reason = ""
             self._known_free_only = known_free_only
             self._forbidden_polygon = forbidden
             self._footprint_radius_m = radius
@@ -227,6 +235,8 @@ class GlobalPlanner(Resource):
             self._current_goal = goal
             self._goal_reached = False
             self._direct = True
+            self._stop_on_blocked = False
+            self._blocked_reason = ""
             self._direct_status = "running"
             token = object()
             self._direct_token = token
@@ -363,6 +373,8 @@ class GlobalPlanner(Resource):
         with self._lock:
             if expected_direct is not None and self._direct_token is not expected_direct:
                 return
+            if self._stop_on_blocked and self._blocked_reason:
+                arrived = False
             if arrived and self._known_free_only and not self._known_free_arrival():
                 logger.warning("Arrival no longer confirmed by fresh, known-free geometry.")
                 arrived = False
@@ -397,6 +409,11 @@ class GlobalPlanner(Resource):
             if state is NavigationState.IDLE and self._current_goal is not None and not self._direct:
                 return NavigationState.PLANNING
         return state
+
+    def get_blocked_reason(self) -> str:
+        """Survive cancellation at a segment boundary, reset only on a new goal."""
+        with self._lock:
+            return self._blocked_reason
 
     def is_goal_reached(self) -> bool:
         with self._lock:
@@ -480,7 +497,7 @@ class GlobalPlanner(Resource):
             deviation = self._local_planner.get_distance_to_path()
             if deviation is not None and deviation > self._max_path_deviation:
                 logger.info(
-                    "Robot veered off track. Replanning.",
+                    "Robot veered off track.",
                     deviation=round(deviation, 2),
                     threshold=self._max_path_deviation,
                 )
@@ -500,7 +517,7 @@ class GlobalPlanner(Resource):
                 and time.perf_counter() - last_stuck_check > self._stuck_time_window
                 and self._position_tracker.is_stuck()
             ):
-                logger.info("Robot is stuck. Replanning.")
+                logger.info("Robot is stuck.")
                 self._replan_path(expected_goal=current_goal)
                 last_stuck_check = time.perf_counter()
 
@@ -509,6 +526,11 @@ class GlobalPlanner(Resource):
             goal = self._current_goal
             if goal is None or self._direct:
                 return
+            if self._stop_on_blocked:
+                if self._blocked_reason:
+                    return
+                if stop_message != "arrived":
+                    self._blocked_reason = str(stop_message)
             self._replan_reason = goal, stop_message
         # Signal the monitoring thread to do the replanning. This is so we don't have two
         # threads which could be replanning at the same time.
@@ -532,7 +554,7 @@ class GlobalPlanner(Resource):
             logger.info("Arrived at goal.")
             self.cancel_goal(arrived=True)
         elif stop_message == "obstacle_found":
-            logger.info("Replanning path due to obstacle found.")
+            logger.info("Local planner detected an obstacle.")
             self._replan_path()
         elif stop_message == "error":
             logger.info("Failure in navigation.")
@@ -548,6 +570,13 @@ class GlobalPlanner(Resource):
                     expected_goal is not None and self._current_goal is not expected_goal
                 ):
                     return
+                stop = self._stop_on_blocked and self._current_goal is not None
+                if stop and not self._blocked_reason:
+                    self._blocked_reason = "stuck_or_deviation"
+            if stop:
+                logger.info("Stopping instead of replanning as requested.")
+                self.cancel_goal()
+                return
             self._replan_normal_path()
 
     def _replan_normal_path(self) -> None:

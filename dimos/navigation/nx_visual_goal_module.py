@@ -256,14 +256,18 @@ class NxVisualGoalModule(Module):
             standoff = float(os.environ.get("DIMOS_NX_VISUAL_STANDOFF_M", "1.0"))
             if not math.isfinite(radius) or radius <= 0:
                 return fail("invalid_footprint_radius")
-            cells = math.ceil(radius / costmap.resolution)
-            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * cells + 1, 2 * cells + 1))
             # Conservative free-space policy: nonzero costs and unknown are blocked.
             # This threshold may be tuned only after validating the deployed costmap semantics;
             # unknown must remain blocked. Footprint and standoff are independently configurable.
-            blocked = (costmap.grid != 0).astype(np.uint8)
-            # Outside the map is unknown, including near the boundary.
-            inflated = cv2.dilate(blocked, kernel, borderType=cv2.BORDER_CONSTANT, borderValue=1)
+            if search_views:
+                # Check the same footprint and unknown-space margin used at dispatch.
+                radius = max(radius, self._global_config.robot_rotation_diameter / 2)
+                inflated = known_free_blocked(costmap, radius)
+            else:
+                cells = math.ceil(radius / costmap.resolution)
+                kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * cells + 1, 2 * cells + 1))
+                blocked = (costmap.grid != 0).astype(np.uint8)
+                inflated = cv2.dilate(blocked, kernel, borderType=cv2.BORDER_CONSTANT, borderValue=1)
             safe = OccupancyGrid(
                 grid=np.where(inflated, 100, 0).astype(np.int8),
                 resolution=costmap.resolution,
@@ -334,6 +338,7 @@ class NxVisualGoalModule(Module):
             "frame_id": self.world_frame_id,
             "target_distance": goal.target_distance,
             "target_odom": goal.target_odom,
+            "footprint_radius_m": radius,
             "standoff": math.hypot(goal.target_odom[0] - x, goal.target_odom[1] - y),
         }
 

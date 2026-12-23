@@ -86,6 +86,39 @@ def _open_grid() -> OccupancyGrid:
     return OccupancyGrid(grid=np.zeros((100, 100), dtype=np.int8), resolution=0.05, frame_id="world")
 
 
+@pytest.mark.parametrize("reason", ["obstacle_found", "error", "stuck_or_deviation"])
+def test_stop_on_blockage_is_scoped_to_one_goal(monkeypatch, reason):
+    planner = GlobalPlanner(global_config)
+    monkeypatch.setattr(planner, "_plan_path", lambda: True)
+    replans = []
+    monkeypatch.setattr(planner, "_replan_normal_path", lambda: replans.append(True))
+    goal = _point(3, 2)
+    assert planner.handle_goal_request(goal, stop_on_blocked=True)
+    if reason == "stuck_or_deviation":
+        planner._replan_path(expected_goal=goal)
+    else:
+        planner._on_stopped_navigating(reason)
+        planner._handle_stop_message(reason, expected_goal=goal)
+    assert planner._current_goal is None and not planner.is_goal_reached()
+    assert planner.get_blocked_reason() == reason and not replans
+    replacement = _point(2, 3)
+    assert planner.handle_goal_request(replacement)
+    planner._replan_path(expected_goal=goal)
+    assert not replans and planner.get_blocked_reason() == ""
+    planner._replan_path(expected_goal=replacement)
+    assert replans == [True]
+
+
+def test_segment_cancel_cannot_erase_blocked_event_or_convert_it_to_arrival(monkeypatch):
+    planner = GlobalPlanner(global_config)
+    monkeypatch.setattr(planner, "_plan_path", lambda: True)
+    assert planner.handle_goal_request(_point(3, 2), stop_on_blocked=True)
+    planner._on_stopped_navigating("obstacle_found")
+    planner._on_stopped_navigating("arrived")
+    planner.cancel_goal(arrived=True)
+    assert not planner.is_goal_reached() and planner.get_blocked_reason() == "obstacle_found"
+
+
 def test_survey_radius_covers_adjacent_cells_on_approach_tracking_and_arrival(monkeypatch):
     planner = GlobalPlanner(global_config)
     grid = _open_grid()
