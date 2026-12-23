@@ -41,6 +41,7 @@ class NxVisualGoalModule(Module):
         self.world_frame_id = world_frame_id
         self._global_config = cfg
         self._map: PointCloud2 | None = None
+        self._previous_map: PointCloud2 | None = None
         self._costmap: OccupancyGrid | None = None
         self._map_updates = 0
         self._costmap_updates = 0
@@ -53,7 +54,7 @@ class NxVisualGoalModule(Module):
         self._disposables.add(Disposable(self.global_costmap.subscribe(self._on_costmap)))
 
     def _on_map(self, value: PointCloud2) -> None:
-        self._map = value
+        self._previous_map, self._map = self._map, value
         self._map_updates += 1
 
     def _on_costmap(self, value: OccupancyGrid) -> None:
@@ -174,6 +175,7 @@ class NxVisualGoalModule(Module):
         image_height: int,
         capture_pose: dict,
         search_views: bool = False,
+        front_view: bool = False,
     ) -> dict:
         def fail(reason: str) -> dict:
             return {"ok": False, "reason": reason}
@@ -197,7 +199,7 @@ class NxVisualGoalModule(Module):
         if now - image_ts >= MAX_PROJECTION_AGE_S:
             return {**fail("projection_frame_expired"),
                     "timing": {"image_age_s": round(now - image_ts, 3)}}
-        cloud, costmap = self._map, self._costmap
+        cloud, costmap, previous = self._map, self._costmap, self._previous_map
         if cloud is None or costmap is None:
             return fail("map_unavailable")
         if cloud.frame_id != self.world_frame_id or costmap.frame_id != self.world_frame_id:
@@ -213,6 +215,11 @@ class NxVisualGoalModule(Module):
                 "cloud_ts": cloud.ts, "cloud_age": now - cloud.ts,
                 "costmap_ts": costmap.ts, "costmap_age": now - costmap.ts,
             }
+        if front_view and (
+            not search_views or previous is None or previous.frame_id != self.world_frame_id
+            or not 0 <= now - previous.ts <= 3.0 or not previous.ts < cloud.ts
+        ):
+            return fail("surface_history_unavailable")
         tf = self.tf.get(self.world_frame_id, "base_link", image_ts, 0.1)
         current = self.tf.get(self.world_frame_id, "base_link")
         timing = {
@@ -300,7 +307,8 @@ class NxVisualGoalModule(Module):
             diagnostics = {
                 "start_blocked": int(not is_free(*start)), "astar_calls": 0,
                 "sight_unknown": 0, "sight_occupied": 0, "sight_outside": 0,
-                "disconnected": 0, "astar_skipped": 0,
+                "disconnected": 0, "astar_skipped": 0, "sight_near_target": 0,
+                "map_samples": 2 if front_view else 1,
             }
             components = None
 
@@ -340,6 +348,10 @@ class NxVisualGoalModule(Module):
                     if costmap.grid[gy, gx] != 0:
                         key = "sight_unknown" if costmap.grid[gy, gx] < 0 else "sight_occupied"
                         diagnostics[key] += 1
+                        # An occupied cell close to the target might be its face.
+                        # Keep rejecting it: the occupancy grid has no object labels.
+                        if key == "sight_occupied" and length * (1 - t) <= 0.35:
+                            diagnostics["sight_near_target"] += 1
                         return None
                 gx = math.floor((x - safe.origin.position.x) / safe.resolution)
                 gy = math.floor((y - safe.origin.position.y) / safe.resolution)
@@ -348,6 +360,9 @@ class NxVisualGoalModule(Module):
             if search_views:
                 margins = cv2.distanceTransform((inflated == 0).astype(np.uint8), cv2.DIST_L2, 5)
             points, _ = cloud.as_numpy()
+            prior = previous.as_numpy()[0] if front_view and previous is not None else None
+            if front_view and prior is None:
+                return fail("surface_history_unavailable")
             goal = resolve_visual_goal(
                 (u, v),
                 (image_width, image_height),
@@ -358,6 +373,8 @@ class NxVisualGoalModule(Module):
                 reachable,
                 standoff=standoff,
                 view_clearance=view_clearance if search_views else None,
+                previous_cloud=prior,
+                check_stationary=front_view,
             )
         except VisualGoalError as exc:
             failure = fail(exc.reason)
@@ -377,6 +394,8 @@ class NxVisualGoalModule(Module):
                     "timing": {"image_age_s": round(finished - image_ts, 3)}}
         if not 0 <= finished - cloud.ts <= 3.0 or not 0 <= finished - costmap.ts <= 3.0:
             return fail("map_stale")
+        if front_view and (previous is None or not 0 <= finished - previous.ts <= 3.0):
+            return fail("surface_history_unavailable")
         x, y, goal_yaw = goal.observation_pose
         return {
             "ok": True,
@@ -387,6 +406,8 @@ class NxVisualGoalModule(Module):
             "yaw": goal_yaw,
             "frame_id": self.world_frame_id,
             "view_checks": diagnostics,
+            "stationary": goal.stationary,
+            "min_standoff": standoff,
             "target_distance": goal.target_distance,
             "target_odom": goal.target_odom,
             "footprint_radius_m": radius,

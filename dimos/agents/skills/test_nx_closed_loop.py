@@ -3860,3 +3860,97 @@ def test_list_exposes_ambiguous_home_without_modifying_records(alias: str) -> No
     skill.begin_context_turn("列出已保存的地点", 1, "a" * 64)
     assert "「家」2 条" in skill.list_saved_places()
     assert not skill._spatial_memory.saved_observations and not skill._navigation_spec.goals
+
+
+def test_truncated_id_resends_current_frame_once_without_moving() -> None:
+    skill = _drawer_depth_failure()
+    task = skill._task
+    original = task.observation_id
+    with patch.object(skill._visual_goal, "locate_visual_goal") as project:
+        response = skill.navigate_to_visual_point(original[:-4], [0.82, 0.45])
+        assert original in response["text"] and response["image"] == task.observation.agent_encode()
+        assert "stale" in skill.navigate_to_visual_point(original[:-4], [0.82, 0.45])
+        assert "stale" in skill.navigate_to_visual_point("f" * 32, [0.82, 0.45])
+        assert not project.called and not skill._navigation_spec.goals and not task.attempts
+
+
+def _stationary_projection() -> dict[str, Any]:
+    return {**_drawer_projection(1.15), "x": 0.0, "stationary": True, "min_standoff": 1.0,
+            "standoff": 1.15, "view_checks": {"map_samples": 2, "start_blocked": 0,
+            "sight_occupied": 0, "sight_unknown": 0, "sight_outside": 0}}
+
+
+def test_stationary_view_then_explicit_save_has_no_planner_arrival() -> None:
+    skill = _drawer_depth_failure()
+    task = skill._task
+    with patch.object(skill._visual_goal, "locate_visual_goal", return_value=_stationary_projection()) as rpc, patch(
+        "dimos.agents.skills.site_inspection.classify_object", return_value=("confirmed", "三层及把手")
+    ) as verify:
+        result = skill.navigate_to_visual_point(task.observation_id, [0.56, 0.45])
+        assert rpc.call_args.args[-1] is True
+        assert result["status"] == "completed" and "未移动" in result["message"]
+        assert task.evidence_flags() == {"arrived": False, "observed": True, "saved": False}
+        assert not skill._spatial_memory.saved_observations and not skill._navigation_spec.goals
+        assert task.stationary_view and not task.steps and not task.confirmed_arrival()
+        assert skill.begin_context_turn("记住这里为「木质抽屉柜观察点」", 2, "a" * 64)["ok"]
+        assert skill.remember_current_observation()["status"] == "completed"
+        assert len({c.args[1].ts for c in verify.call_args_list}) == 3
+        assert all(c.kwargs.get("view_requirement") for c in verify.call_args_list)
+    assert skill._task.evidence_flags() == {"arrived": False, "observed": True, "saved": True}
+    assert len(skill._spatial_memory.saved_observations) == 1
+    assert not skill._navigation_spec.goals
+
+
+@pytest.mark.parametrize("fault", ["too_close", "too_far", "blocked", "unknown", "duplicate",
+                                   "move", "scene", "uncertain", "partial", "mismatch"])
+def test_stationary_view_never_bypasses_geometry_or_fresh_images(fault: str) -> None:
+    skill = _drawer_depth_failure()
+    task = skill._task
+    row = _stationary_projection()
+    if fault in ("too_close", "too_far"):
+        row["target_odom"][0] = 0.97 if fault == "too_close" else 1.26
+    if fault == "blocked":
+        row["view_checks"]["start_blocked"] = 1
+    if fault == "unknown":
+        row["view_checks"]["sight_unknown"] = 1
+    if fault == "partial":
+        task.steps = 1
+    if fault == "mismatch":
+        row["frame_id"] = "map"
+    if fault == "duplicate":
+        skill._wait_for_post_result_image = lambda *_: task.observation
+    calls = []
+
+    def verify(*args: Any, **kwargs: Any) -> tuple[str, str]:
+        calls.append(args)
+        if fault == "move":
+            task.moved_during_assessment = True
+        elif fault == "scene":
+            skill._spatial_memory.scene = "changed"
+        elif fault == "uncertain" and len(calls) == 2:
+            return "uncertain", "遮挡"
+        return "confirmed", "把手"
+
+    skill._visual_goal.locate_visual_goal = lambda *_: row
+    with patch("dimos.agents.skills.site_inspection.classify_object", side_effect=verify):
+        result = skill.invoke_context_skill(1, "navigate_to_visual_point", [task.observation_id, [0.5, 0.45]], {})
+    assert result["status"] == "failed" and not task.active
+    assert not skill._rememberable_task and not task.observed_at and not skill._navigation_spec.goals
+
+
+def test_early_background_rejection_does_not_claim_obstacle_or_move() -> None:
+    skill = _drawer_depth_failure()
+    skill._visual_goal.locate_visual_goal = lambda *_: {"ok": False, "reason": "visual_range"}
+    obs = skill._task.observation_id
+    assert "Retry once" in skill.navigate_to_visual_point(obs, [0.8, 0.5])
+    assert "visual_range" in skill.navigate_to_visual_point(obs, [0.8, 0.45])
+    assert not skill._task.active and not skill._navigation_spec.goals
+
+
+def test_confirmed_front_arrival_can_be_saved_in_a_separate_turn(monkeypatch: Any) -> None:
+    skill = _visual_checkpoint(monkeypatch)
+    assert skill._task.evidence_flags() == {"arrived": True, "observed": True, "saved": False}
+    assert skill.begin_context_turn("记住这里为「木质抽屉柜观察点」", 2, "a" * 64)["ok"]
+    assert skill.remember_current_observation()["status"] == "completed"
+    assert skill._task.evidence_flags() == {"arrived": True, "observed": True, "saved": True}
+    assert len(skill._spatial_memory.saved_observations) == 1

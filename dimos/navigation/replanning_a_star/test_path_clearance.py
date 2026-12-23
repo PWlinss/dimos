@@ -265,3 +265,51 @@ def test_aligned_first_point_tracks_last_and_cannot_cut_a_corner(blocked: bool) 
             assert commands and not stopped
     finally:
         local.stop_planning()
+
+
+def test_known_free_route_ends_at_continuous_goal(monkeypatch: Any) -> None:
+    planner = GlobalPlanner(global_config)
+    planner.handle_global_costmap(_open_grid())
+    planner.handle_odom(_point(1.4, 2.0))
+    routes = []
+    monkeypatch.setattr(planner._local_planner, "start_planning", lambda path, **kw: routes.append(path))
+    goal = _point(1.683645, 3.086125)
+    assert planner.handle_goal_request(goal, known_free_only=True)
+    assert routes[0].poses[-1].position.x == pytest.approx(goal.position.x)
+    assert routes[0].poses[-1].position.y == pytest.approx(goal.position.y)
+
+
+@pytest.mark.parametrize("update", ["settle", "cancel", "unknown", "stale", "far"])
+def test_arrival_recheck_never_resumes_motion(monkeypatch: Any, update: str) -> None:
+    planner = GlobalPlanner(global_config)
+    grid = _open_grid()
+    planner.handle_global_costmap(grid)
+    goal = _point(2, 2)
+    planner._current_goal = goal
+    planner._known_free_only = True
+    planner.handle_odom(_point(2, 1.787))
+    waits = []
+
+    def poll(delay: float) -> bool:
+        waits.append(delay)
+        if update == "cancel":
+            planner.cancel_goal()
+        elif update != "far":
+            planner.handle_odom(_point(2, 1.804))
+            if update == "unknown":
+                grid.grid[40, 40] = CostValues.UNKNOWN
+            if update == "stale":
+                planner._map_received -= 4
+        return False
+
+    monkeypatch.setattr(planner._stop_planner, "wait", poll)
+    monkeypatch.setattr(planner._local_planner, "start_planning", lambda *_: pytest.fail("motion"))
+    planner._recheck_stopped_arrival(goal)
+    if update == "unknown":
+        planner.handle_global_costmap(_open_grid())
+    planner._handle_stop_message("arrived", expected_goal=goal)
+    assert planner.is_goal_reached() is (update == "settle")
+    assert 1 <= len(waits) <= 5
+    assert planner.get_blocked_reason() == {
+        "stale": "arrival_map_stale", "unknown": "arrival_footprint_not_free", "far": "arrival_distance",
+    }.get(update, "")

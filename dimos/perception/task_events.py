@@ -97,7 +97,7 @@ def _event(value: Any, recorded_at: float) -> dict[str, Any]:
     for key in ("evidence", "result"):
         if value.get(key) is not None:
             event[key] = _text(value[key], 1200, shorten=True)
-    for key in ("observed", "arrived", "saved"):
+    for key in ("observed", "arrived", "saved", "stationary_view"):
         if key in value:
             if type(value[key]) is not bool:
                 raise ValueError("invalid task outcome")

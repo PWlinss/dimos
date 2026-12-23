@@ -272,7 +272,11 @@ For a plain find request, a clear sighting in a stopped image is enough to reque
 with finish_navigation_task(success=True, reason=...). Do not approach just to prove a sighting.
 Never equate this with front-view arrival, permission to save, or inspection.
 If approach is needed, choose normalized full-image fractions [u,v] in [0,1] and call
-navigate_to_visual_point with that observation_id. Never invent object coordinates or depth.
+navigate_to_visual_point with the exact 32-character observation_id, copied verbatim.
+If the tool returns a replacement image, reselect on that image, using its exact ID.
+A verified stationary front view completes the request without motion. Report it as stationary,
+never as a planner arrival. Only a separate explicit remember request may save it.
+Never invent object coordinates or depth.
 Never submit pixels or 0-1000 units. Correct invalid input once, never repeat it.
 Prefer a broad upper-middle solid surface away from edges, handles, floor and occlusion.
 After no_target_surface retry only as permitted. A depth proposal is not object evidence:

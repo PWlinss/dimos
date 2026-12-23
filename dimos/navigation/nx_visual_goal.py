@@ -102,6 +102,7 @@ class VisualGoal:
     target_odom: tuple[float, float, float]
     observation_pose: tuple[float, float, float]
     target_distance: float
+    stationary: bool = False
 
 
 def local_floor_z(
@@ -254,7 +255,7 @@ def _regional_support(
 
 def _retry_hint(
     click: np.ndarray, points: np.ndarray, pixels: np.ndarray, depth: np.ndarray, above: np.ndarray,
-    distance: np.ndarray, size: tuple[int, int],
+    distance: np.ndarray, size: tuple[int, int], *, panel: bool = False,
 ) -> tuple[float, float] | None:
     """Suggest a nearby pixel for visual review only. Never substitute a motion target."""
     radius = min(44.0, size[1] * 0.125)
@@ -300,6 +301,8 @@ def _retry_hint(
             continue
         if idx not in selected:
             continue
+        if panel and not _compact_patch(points, depth, radial, above, selected, size):
+            continue
         support = np.intersect1d(selected, cluster)
         nearby_3d = support[np.linalg.norm(points[support] - points[idx], axis=1) <= 0.15]
         coverage = len(np.unique(np.floor(pixels[nearby_3d] / 3), axis=0))
@@ -318,12 +321,87 @@ def _foreground_guard(size: tuple[int, int]) -> float:
     return min(48.0, max(16.0, 0.05 * min(size)))
 
 
+def _compact_patch(
+    points: np.ndarray, depth: np.ndarray, distance: np.ndarray, above: np.ndarray,
+    indices: np.ndarray, size: tuple[int, int],
+) -> bool:
+    patch = points[indices]
+    center = np.median(patch, axis=0)
+    return bool(
+        len(np.unique(patch, axis=0)) >= 3
+        and np.all(np.linalg.norm(patch - center, axis=1) <= 0.15)
+        and not np.any(above & (distance <= _foreground_guard(size)) & (depth < depth[indices].min() - 0.30))
+    )
+
+
+def _panel_cluster(
+    click: np.ndarray, points: np.ndarray, pixels: np.ndarray, depth: np.ndarray,
+    above: np.ndarray, distance: np.ndarray, size: tuple[int, int],
+) -> np.ndarray | None:
+    """Require a compact, measured foreground patch surrounding a panel click."""
+    radius = min(34.0, min(size) * 0.09)
+    local = np.flatnonzero(distance <= radius)
+    if len(local) < 6:
+        return None
+    # Do not jump past a single foreground return or use a floor click.
+    core = local[distance[local] <= 4]
+    if len(core) and not above[core[np.argmin(depth[core])]]:
+        return None
+    front = local[above[local]]
+    if len(front) < 6:
+        return None
+    near = float(depth[front].min())
+    layer = front[depth[front] <= near + _DEPTH_TOLERANCE_M]
+    if len(core) and abs(depth[core].min() - near) > _DEPTH_TOLERANCE_M:
+        return None
+    if len(layer) < 6 or np.min(distance[layer]) > 16:
+        return None
+    # Limit graph work on dense maps. One representative per 3 cm voxel.
+    ordered = layer[np.argsort(depth[layer], kind="stable")]
+    _, first = np.unique(np.floor(points[ordered] / 0.03), axis=0, return_index=True)
+    indices = ordered[np.sort(first)[:128]]
+    if len(indices) < 6:
+        return None
+    xyz = points[indices]
+    adjacency = np.linalg.norm(xyz[:, None] - xyz[None, :], axis=2) <= 0.15
+    connected = adjacency[0].copy()
+    while True:
+        expanded = adjacency[connected].any(axis=0)
+        if np.array_equal(expanded, connected):
+            break
+        connected = expanded
+    # A gap between separate objects must not become a fabricated surface.
+    if not connected.all():
+        if (connected.sum() < 6 or np.count_nonzero(~connected) >= 3
+                or np.any(distance[indices[~connected]] <= 8)):
+            return None
+        indices = indices[connected]
+    offsets = pixels[indices] - click
+    if not all(np.any((sx * offsets[:, 0] >= 2) & (sy * offsets[:, 1] >= 2))
+               for sx, sy in ((1, 1), (-1, 1), (-1, -1), (1, -1))):
+        return None
+    if not np.any(distance[indices] <= 16):
+        return None
+    return indices
+
+
+def _front_surface(surface: np.ndarray, base: np.ndarray) -> np.ndarray:
+    """Prefer a supported near face over deeper returns inside the same panel."""
+    ranges = np.linalg.norm(surface[:, :2] - base[:2], axis=1)
+    front = surface[ranges <= ranges.min() + 0.075]
+    if len(np.unique(np.floor(front / 0.03), axis=0)) >= 3:
+        return front
+    return surface
+
+
 def select_visual_surface(
     point: tuple[float, float],
     image_size: tuple[int, int],
     calibration: CameraCalibration,
     odom_from_base: np.ndarray,
     points_odom: np.ndarray,
+    *,
+    panel: bool = False,
 ) -> np.ndarray:
     """Return the supported odom points only. This does not check reachability."""
     uv = np.asarray(point, dtype=float)
@@ -337,17 +415,28 @@ def select_visual_surface(
     pose = _rigid(odom_from_base)
     floor_z = local_floor_z(np.asarray(points_odom), pose, calibration)
     above = above_floor_mask(points, pose, calibration, floor_z)
+    if panel and (floor_z is not None or calibration.ground_z_base != 0):
+        region = _panel_cluster(click, points, pixels, depth, above, distance, image_size)
+        if region is not None:
+            return _front_surface(points[region], pose[:3, 3])
     try:
-        return points[_surface_indices(distance, depth, above, guard_px=_foreground_guard(image_size))]
+        indices = _surface_indices(distance, depth, above, guard_px=_foreground_guard(image_size))
+        if panel:
+            patch = points[indices]
+            if not _compact_patch(points, depth, distance, above, indices, image_size):
+                raise VisualGoalError("no_target_surface", supported=len(indices), ambiguous_patch=1)
+            return _front_surface(patch, pose[:3, 3])
+        return points[indices]
     except VisualGoalError as exc:
-        if (floor_z is not None or calibration.ground_z_base != 0) and 0 < exc.diagnostics["supported"] < 3:
+        if ((floor_z is not None or calibration.ground_z_base != 0)
+                and 0 < exc.diagnostics["supported"] < 3):
             region = _regional_support(click, pixels, depth, above, distance, image_size)
-            if region is not None:
+            if region is not None and (not panel or len(np.unique(points[region], axis=0)) >= 5):
                 return points[region]
         if floor_z is not None:
             exc.diagnostics["floor_odom_m"] = round(floor_z, 3)
         if floor_z is not None or calibration.ground_z_base != 0:
-            exc.retry_hint = _retry_hint(click, points, pixels, depth, above, distance, image_size)
+            exc.retry_hint = _retry_hint(click, points, pixels, depth, above, distance, image_size, panel=panel)
         raise
 
 
@@ -362,14 +451,36 @@ def resolve_visual_goal(
     *,
     standoff: float = 1.0,
     view_clearance: Callable[[float, float, float, float], float | None] | None = None,
+    previous_cloud: np.ndarray | None = None,
+    check_stationary: bool = False,
 ) -> VisualGoal:
     if not math.isfinite(standoff) or standoff <= 0:
         raise VisualGoalError("invalid_standoff")
-    surface = select_visual_surface(point, image_size, calibration, odom_from_base, points_odom)
+    args = (point, image_size, calibration, odom_from_base)
+    surface = select_visual_surface(*args, points_odom, panel=previous_cloud is not None)
     target = np.median(surface, axis=0)
     base = np.asarray(odom_from_base)[:3, 3]
     delta = target[:2] - base[:2]
     distance_to_target = float(np.linalg.norm(delta))
+    if previous_cloud is not None:
+        if distance_to_target > 4.0:
+            raise VisualGoalError("visual_range", target_distance_m=round(distance_to_target, 3))
+        try:
+            previous = select_visual_surface(*args, previous_cloud, panel=True)
+        except VisualGoalError as exc:
+            raise VisualGoalError("no_target_surface", previous_unconfirmed=1) from exc
+        shift = float(np.linalg.norm(target - np.median(previous, axis=0)))
+        if not shift <= 0.15:
+            raise VisualGoalError("no_target_surface", surface_shift_m=round(shift, 3))
+        if (check_stationary and view_clearance and standoff <= distance_to_target <= standoff + 0.25
+                and costmap_is_free(float(base[0]), float(base[1]))):
+            yaw_now = math.atan2(odom_from_base[1, 0], odom_from_base[0, 0])
+            yaw_error = math.remainder(math.atan2(delta[1], delta[0]) - yaw_now, math.tau)
+            if abs(yaw_error) <= math.radians(15):
+                margin = view_clearance(float(base[0]), float(base[1]), float(target[0]), float(target[1]))
+                if margin is not None and math.isfinite(margin):
+                    return VisualGoal(tuple(float(v) for v in target),
+                                      (float(base[0]), float(base[1]), yaw_now), distance_to_target, True)
     if distance_to_target <= standoff:
         raise VisualGoalError("target_within_standoff")
     # Stay on the camera side, never closer than the requested separation.

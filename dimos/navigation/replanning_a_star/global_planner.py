@@ -338,27 +338,56 @@ class GlobalPlanner(Resource):
                 direct_outcome=direct_outcome,
             )
 
-    def _known_free_arrival(self) -> bool:
-        """Recheck the footprint even when the monitor short-circuits a near-goal replan."""
+    def _arrival_error(self) -> str:
+        """Called under _lock for the original continuous goal, including monitor arrivals."""
         odom, goal = self._current_odom, self._current_goal
         now = time.monotonic()
-        if (odom is None or goal is None or not odom.frame_id or odom.frame_id != goal.frame_id
-                or not 0 <= now - self._odom_received <= 0.75
-                or not 0 <= now - self._map_received <= 3.0):
-            return False
+        if odom is None or goal is None or not odom.frame_id or odom.frame_id != goal.frame_id:
+            return "frame_mismatch"
+        if not 0 <= now - self._odom_received <= 0.75:
+            return "odom_stale"
+        if not 0 <= now - self._map_received <= 3.0:
+            return "map_stale"
         try:
             grid = self._navigation_map.binary_costmap
+            if grid.frame_id != odom.frame_id:
+                return "frame_mismatch"
             points = [(p.position.x, p.position.y) for p in (odom, goal)]
-            return (
-                math.dist(*points) <= self._goal_tolerance
-                and known_free_path(
-                    grid, Path(frame_id=odom.frame_id, poses=[odom, goal]),
-                    self._footprint_radius_m,
-                )
-                and (self._forbidden_polygon is None or safe_path(self._forbidden_polygon, points))
-            )
+            if not math.dist(*points) <= self._goal_tolerance:
+                return "distance"
+            tolerance = self._global_config.planner_final_orientation_tolerance
+            if tolerance is None:
+                tolerance = self._rotation_tolerance
+            if not abs(angle_diff(goal.orientation.euler[2], odom.orientation.euler[2])) < tolerance:
+                return "yaw"
+            if not known_free_path(
+                grid, Path(frame_id=odom.frame_id, poses=[odom, goal]), self._footprint_radius_m
+            ):
+                return "footprint_not_free"
+            if self._forbidden_polygon is not None and not safe_path(self._forbidden_polygon, points):
+                return "forbidden_boundary"
+            return ""
         except (ValueError, TypeError, ArithmeticError):
-            return False
+            return "invalid_geometry"
+
+    def _recheck_stopped_arrival(self, goal: PoseStamped) -> None:
+        """Wait briefly for sensor updates after local stop. Never retry motion or blocked space."""
+        for attempt in range(5):
+            with self._lock:
+                if (self._current_goal is not goal or self._direct or not self._known_free_only
+                        or self._blocked_reason or self._stop_planner.is_set()):
+                    return
+                reason = self._arrival_error()
+                if reason not in ("distance", "odom_stale", "map_stale", "yaw"):
+                    if reason:
+                        # Do not lose a hard rejection if another map arrives before cancellation.
+                        self._blocked_reason = "arrival_" + reason
+                    return
+                if not attempt:
+                    logger.info("Rechecking stopped arrival", reason=reason)
+            # Leave both locks available for cancellation, goal changes and sensor callbacks.
+            if self._stop_planner.wait(0.06):
+                return
 
     def _cancel_goal(
         self,
@@ -373,11 +402,23 @@ class GlobalPlanner(Resource):
         with self._lock:
             if expected_direct is not None and self._direct_token is not expected_direct:
                 return
-            if self._stop_on_blocked and self._blocked_reason:
+            rejected = self._known_free_only and self._blocked_reason.startswith("arrival_")
+            if self._stop_on_blocked and self._blocked_reason and not rejected:
                 arrived = False
-            if arrived and self._known_free_only and not self._known_free_arrival():
-                logger.warning("Arrival no longer confirmed by fresh, known-free geometry.")
-                arrived = False
+            if arrived and self._known_free_only:
+                error = (self._blocked_reason.removeprefix("arrival_") if rejected
+                         else self._arrival_error())
+                odom, goal = self._current_odom, self._current_goal
+                now = time.monotonic()
+                distance = None
+                if odom is not None and goal is not None:
+                    distance = math.hypot(odom.x - goal.x, odom.y - goal.y)
+                logger.info("Known-free arrival check", reason=error or "confirmed",
+                            distance_m=distance, tolerance_m=self._goal_tolerance,
+                            odom_age_s=now - self._odom_received, map_age_s=now - self._map_received)
+                if error:
+                    self._blocked_reason = "arrival_" + error
+                    arrived = False
             was_direct = self._direct
             self._position_tracker.reset_data()
 
@@ -458,6 +499,8 @@ class GlobalPlanner(Resource):
                     continue
 
                 if reason is not None:
+                    if reason[1] == "arrived":
+                        self._recheck_stopped_arrival(reason[0])
                     self._handle_stop_message(reason[1], expected_goal=reason[0])
                     last_stuck_check = time.perf_counter()
                     continue
@@ -551,7 +594,7 @@ class GlobalPlanner(Resource):
         self.path.on_next(Path())
 
         if stop_message == "arrived":
-            logger.info("Arrived at goal.")
+            logger.info("Local arrival received, checking final pose.")
             self.cancel_goal(arrived=True)
         elif stop_message == "obstacle_found":
             logger.info("Local planner detected an obstacle.")
@@ -667,6 +710,12 @@ class GlobalPlanner(Resource):
             )
             return False
 
+        if self._known_free_only:
+            # A* emits a grid coordinate. Keep the actual observation position
+            # through smoothing and validate the entire corrected approach below.
+            if not path.poses or path.frame_id != current_goal.frame_id:
+                return False
+            path = Path(frame_id=path.frame_id, poses=[*path.poses[:-1], current_goal])
         resampled_path = smooth_resample_path(path, current_goal, 0.1)
         if (
             self._global_config.planner_final_orientation_tolerance is not None
@@ -675,9 +724,12 @@ class GlobalPlanner(Resource):
             resampled_path.poses[-1].orientation = current_goal.orientation
 
         if self._known_free_only:
+            if not resampled_path.poses or resampled_path.frame_id != current_goal.frame_id:
+                return False
+            resampled_path.poses[-1] = current_goal
             # The grid route can start at a cell centre. Include the physical approach
             # without changing the route or initial orientation given to the controller.
-            if not resampled_path.poses or resampled_path.frame_id != current_odom.frame_id:
+            if resampled_path.frame_id != current_odom.frame_id:
                 return False
             approach = Path(
                 frame_id=resampled_path.frame_id, poses=[current_odom, *resampled_path.poses]

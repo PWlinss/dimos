@@ -308,3 +308,61 @@ def test_path_screening_and_budget(module_and_pose: tuple, monkeypatch: pytest.M
         assert checks["astar_skipped"] == checks["path_checks"] - 3 > 0
     elif case == "disconnected":
         assert checks["disconnected"] == checks["path_checks"] > 0
+
+
+def _drawer_maps(module: NxVisualGoalModule, current: np.ndarray, prior: np.ndarray) -> None:
+    module._on_map(SimpleNamespace(frame_id="odom", ts=NOW - 0.7, as_numpy=lambda: (prior, None)))
+    module._on_map(SimpleNamespace(frame_id="odom", ts=NOW, as_numpy=lambda: (current, None)))
+
+
+@pytest.mark.parametrize("fault", ["missing", "duplicate", "stale", "frame", "jump", "wall", "ok"])
+def test_panel_temporal_guard_before_planning(module_and_pose: tuple, fault: str) -> None:
+    module, pose, _, _ = module_and_pose
+    if fault != "missing":
+        current = POINTS + [3.53, 0, 0] if fault == "wall" else POINTS
+        prior = POINTS + [0.32, 0, 0] if fault == "jump" else current.copy()
+        _drawer_maps(module, current, prior)
+        if fault == "duplicate":
+            module._previous_map.ts = NOW
+        if fault == "stale":
+            module._previous_map.ts = NOW - 4
+        if fault == "frame":
+            module._previous_map.frame_id = "map"
+    row = module.locate_visual_goal("drawer", 0.5, 0.5, NOW, 100, 100, pose, True, True)
+    assert row["ok"] is (fault == "ok")
+    if fault == "ok":
+        assert row["view_checks"]["map_samples"] == 2 and not row["stationary"]
+    elif fault == "jump":
+        assert row["reason"] == "no_target_surface"
+        assert row["depth_support"]["surface_shift_m"] == pytest.approx(0.32)
+    elif fault == "wall":
+        assert row["reason"] == "visual_range" and "view_checks" not in row
+    else:
+        assert row["reason"] == "surface_history_unavailable"
+
+
+@pytest.mark.parametrize("fault", ["too_close", "occupied", "unknown", "blocked_start", "ok"])
+def test_validate_current_standoff_requires_clear_view(module_and_pose: tuple, fault: str) -> None:
+    module, pose, _, _ = module_and_pose
+    panel = POINTS - [1.1 if fault == "too_close" else 0.85, 0, 0]
+    _drawer_maps(module, panel, panel.copy())
+    if fault in ("occupied", "unknown"):
+        module._costmap.grid[:, 28] = -1 if fault == "unknown" else 100
+    if fault == "blocked_start":
+        module._costmap.grid[20, 20] = 100
+    row = module.locate_visual_goal("drawer", 0.5, 0.5, NOW, 100, 100, pose, True, True)
+    if fault == "ok":
+        assert row["ok"] and row["stationary"] and row["x"] == row["y"] == 0
+        assert row["view_checks"]["astar_calls"] == 0
+    else:
+        assert not row["ok"] and not row.get("stationary")
+
+
+def test_occupied_near_target_is_diagnosed_without_ignoring_barrier(module_and_pose: tuple) -> None:
+    module, pose, _, _ = module_and_pose
+    _drawer_maps(module, POINTS, POINTS.copy())
+    module._costmap.grid[:, 37] = 100
+    row = module.locate_visual_goal("drawer", 0.5, 0.5, NOW, 100, 100, pose, True, True)
+    assert row["reason"] == "observation_pose_not_free"
+    assert row["view_checks"]["sight_near_target"] > 0
+    assert row["view_checks"]["astar_calls"] == 0

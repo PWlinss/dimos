@@ -256,3 +256,40 @@ def test_same_depth_but_spatially_isolated_points_do_not_suggest_a_surface() -> 
     with pytest.raises(VisualGoalError, match="no_target_surface") as error:
         _regional_goal(wall + panel)
     assert error.value.retry_hint is None
+
+
+def _panel_goal(points: list[list[float]]) -> VisualGoal:
+    cal = calibration(width=640, height=360,
+                      K=[[400, 0, 319.5], [0, 400, 179.5], [0, 0, 1]])
+    cloud = np.array(points)
+    return resolve_visual_goal((0.5, 0.5), (640, 360), cal, np.eye(4), cloud,
+                               lambda *_: True, lambda *_: True, previous_cloud=cloud.copy())
+
+
+def test_front_panel_fills_small_central_gap_only_with_surrounding_cluster() -> None:
+    # A sparse front face with a central hole; no measured center pixel.
+    panel = [[2.0, y, z] for y in (-0.10, 0, 0.10) for z in (-0.10, 0, 0.10) if y or z]
+    panel.append([2.0, 0.06, 0])
+    assert _panel_goal(panel).target_distance == pytest.approx(2, abs=0.01)
+    # The floor projects 60 pixels below this centered click and cannot veto the panel.
+    assert _panel_goal(panel + [[2, 0, -0.3]]).target_distance == pytest.approx(2, abs=0.01)
+    for invalid in (panel[:2] * 5, panel + [[1.3, 0, 0]], panel + [[3.9, 0, 0]] * 6):
+        with pytest.raises(VisualGoalError, match="no_target_surface"):
+            _panel_goal(invalid)
+
+
+def test_front_surface_prefers_supported_near_layer_over_interior_returns() -> None:
+    near = [[2.0, y, z] for y in (-0.05, 0.05) for z in (-0.05, 0.05)]
+    inside = [[2.12, y, z] for y in (-0.05, 0, 0.05) for z in (-0.05, 0, 0.05)]
+    assert _panel_goal(near + inside).target_odom[0] == pytest.approx(2.0)
+
+
+def test_panel_floor_click_cannot_be_overruled_by_foreground() -> None:
+    cal = calibration(width=640, height=360,
+                      K=[[400, 0, 319.5], [0, 400, 179.5], [0, 0, 1]])
+    cloud = np.array([[4, 0, -0.3]] + [
+        [2, y, z] for y in (-0.10, -0.04, 0.04, 0.10) for z in (-0.17, -0.12, -0.08)
+    ])
+    with pytest.raises(VisualGoalError, match="no_target_surface"):
+        resolve_visual_goal((0.5, 209.5 / 359), (640, 360), cal, np.eye(4), cloud,
+                            lambda *_: True, lambda *_: True, previous_cloud=cloud.copy())
