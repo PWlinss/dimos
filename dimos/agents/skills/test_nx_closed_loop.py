@@ -1531,20 +1531,38 @@ def _visual_checkpoint(monkeypatch, status="confirmed", blocked=""):
     task, nav = skill._task, skill._navigation_spec
     skill._visual_goal.locate_visual_goal = lambda *_: _drawer_projection(3.44)
     skill._settle_search_pause = lambda *_: True
+
+    def fresh_post_stop_frame(result_time, cancel):
+        image = FakeImage(time.time() + 0.01)
+        skill._latest_image = image
+        skill._latest_image_received_monotonic = time.monotonic()
+        return image
+    skill._wait_for_post_result_image = fresh_post_stop_frame
     nav.reached = False
-    nav.get_state = lambda: NavigationState.IDLE if nav.cancelled or not nav.goals else NavigationState.FOLLOWING_PATH
+    nav.get_state = lambda: (NavigationState.IDLE if nav.cancelled or nav.reached or not nav.goals
+                             else NavigationState.FOLLOWING_PATH)
     nav.get_blocked_reason = lambda: blocked
 
     def drive(goal):
-        skill._latest_odom.position.x = task.travelled_distance = 1.02
+        nav.cancelled = False
+        if len(nav.goals) == 1:
+            nav.reached = False
+            skill._latest_odom.position.x = task.travelled_distance = 1.02
+        else:
+            nav.reached = True
+            skill._latest_odom = goal
 
     nav.on_goal = drive
     monkeypatch.setattr("dimos.agents.skills.site_inspection.classify_object",
                         lambda *args, **kw: (status, "stopped frame"))
     assert skill.navigate_to_visual_point(task.observation_id, [0.48, 0.55])["__dimos_yield_segment__"]
-    assert skill._agent_spec.event.wait(1)
-    assert nav.stop_on_blocked and nav.cancelled and len(nav.goals) == 1
-    assert nav.known_free_flags == [True] and nav.radius == 0.35
+    skill._checkpoint_previous_candidate_id = task.candidate_id
+    assert skill._agent_spec.event.wait(2)
+    assert nav.stop_on_blocked and nav.radius == 0.35
+    if status == "confirmed" and not blocked:
+        assert nav.known_free_flags == [True, True] and len(nav.goals) == 2
+    else:
+        assert nav.known_free_flags == [True] and len(nav.goals) == 1 and nav.cancelled
     return skill
 
 
@@ -1562,24 +1580,28 @@ def test_obstacle_at_checkpoint_cannot_be_replayed(monkeypatch):
     assert skill._task.phase == "failed" and "obstacle_found" in skill._task.last_result["reason"]
 
 
-def test_relocalization_does_not_follow_another_surface(monkeypatch):
+def test_confirmed_checkpoint_automatically_resumes_same_safe_visual_goal(monkeypatch):
     skill = _visual_checkpoint(monkeypatch)
-    task = skill._task
-    assert task.last_result["status"] == "partial" and task.active
-    assert "navigate_to_visual_point" in skill.navigate_to_candidate(task.candidate_id)
-    assert "Error" in skill.observe()
-    assert "stale" in skill.navigate_to_visual_point(task.visual_binding[1], [0.5, 0.5])
-    skill._visual_goal.locate_visual_goal = lambda *_: _drawer_projection(2.5)
-    assert "visual_target_shift" in skill.navigate_to_visual_point(task.observation_id, [0.5, 0.5])
-    assert len(skill._navigation_spec.goals) == 1
+    nav, task = skill._navigation_spec, skill._task
+    assert task.last_result["status"] == "arrived" and not task.active
+    assert len(nav.goals) == 2 and nav.known_free_flags == [True, True]
+    assert task.candidate_id != skill._checkpoint_previous_candidate_id
+    assert nav.stop_on_blocked and task.confirmed_arrival()
+    assert task.verification == "visual_confirmed" and not task.observed_at is None
+    assert len(skill._agent_spec.messages) == 1
+    assert skill._agent_spec.messages[0].additional_kwargs["dimos_navigation_status"] == "completed"
 
 
 @pytest.mark.parametrize("confirmed", [True, False])
-def test_reproject_then_verify_arrival_once_before_any_more_motion(monkeypatch, confirmed):
-    skill = _visual_checkpoint(monkeypatch)
+def test_verify_arrival_once_before_any_more_motion(monkeypatch, confirmed):
+    skill = _drawer_depth_failure()
     nav, task, agent = skill._navigation_spec, skill._task, skill._agent_spec
     previous_id = task.observation_id
-    agent.event.clear()
+    skill._visual_goal.locate_visual_goal = lambda *_: _drawer_projection(3.40)
+    skill._settle_search_pause = lambda *_: True
+    skill._wait_for_post_result_image = lambda *_: FakeImage(time.time() + 0.01)
+    nav.reached = True
+    nav.on_goal = lambda goal: setattr(skill, "_latest_odom", goal)
     checked = []
 
     def verify(model, image, query, *, view_requirement):
@@ -1588,14 +1610,11 @@ def test_reproject_then_verify_arrival_once_before_any_more_motion(monkeypatch, 
         return ("confirmed", "正面三层把手") if confirmed else ("uncertain", "柜体被挡")
 
     monkeypatch.setattr("dimos.agents.skills.site_inspection.classify_object", verify)
-    skill._visual_goal.locate_visual_goal = lambda *_: _drawer_projection(3.40)
-    nav.on_goal = lambda goal: setattr(skill, "_latest_odom", goal)
-    nav.reached = True
     assert skill.navigate_to_visual_point(previous_id, [0.49, 0.52])["__dimos_yield_segment__"]
     assert agent.event.wait(1)
     assert task.observation_id != previous_id and task.confirmed_arrival()
     assert checked == [(task.observation, "木质抽屉柜", skill._last_human_input)]
-    assert len(nav.goals) == 2 and not task.active and not skill._spatial_memory.saved_observations
+    assert len(nav.goals) == 1 and not task.active and not skill._spatial_memory.saved_observations
     assert agent.messages[-1].additional_kwargs["dimos_navigation_status"] == (
         "completed" if confirmed else "failed"
     )

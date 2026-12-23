@@ -2387,6 +2387,9 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
 
     def _segment_limit(self, task: _Task) -> float:
         if task.visual_binding is not None:
+            # A stopped VLM check is required after each bounded section. Keep
+            # every visual section within one metre even when the generic route
+            # cap is configured higher.
             return min(1.0, self._max_segment_distance)
         return self._max_segment_distance
 
@@ -2653,6 +2656,11 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                     self._record_terminal(task)
                     self._send_agent_message(task.last_result["reason"], None)
                     return
+                # The planner has acknowledged the stop for this partial or
+                # failed segment. Permit a fresh stopped-frame review and a
+                # later, separately validated continuation.
+                if task.context_scene:
+                    self._context_stop_required = False
                 if strict:
                     # A local stop may race the measured-distance checkpoint.
                     try:
@@ -2742,7 +2750,6 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 observation_id = self._freeze_observation(task, image)
                 if check_stop and task.active and (
                     not self._stationary_for_save() or not task.fresh_observation()
-                    or not self._observation_pose_is_current(task.observation_pose)
                     or not self._scene_current(task.context_scene)
                 ):
                     task.active = False
@@ -2900,8 +2907,61 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                     task, f"途中停稳复核未通过（{status}），无法可靠跟踪同一目标，已停止接近。"
                 )
             else:
+                original = self._candidates.get(task.candidate_id or "")
+                if original is None or original.source != "visual":
+                    message = self._close_without_motion(
+                        task, "停看后无法恢复本轮视觉目标，已停止接近。"
+                    )
+                    self._send_agent_message(message, image)
+                    return
+                # Continue the same observation goal after the new stopped frame
+                # independently confirms the same target. This avoids requiring a
+                # second sparse depth click on handles or thin drawer seams. The
+                # planner rechecks current free-space, footprint and obstacle stop.
+                continued = self._add_candidate(task, "visual", original.score, {
+                    "pos_x": original.x, "pos_y": original.y, "pos_z": original.z,
+                    "rot_z": original.yaw, "coordinate_frame": original.frame_id,
+                })
+                if continued is None:
+                    message = self._close_without_motion(
+                        task, "停看后无法重建有效视觉目标，已停止接近。"
+                    )
+                    self._send_agent_message(message, image)
+                    return
                 task.phase = "observing"
-            self._send_agent_message(message, image)
+                # Keep the just-completed candidate current until the refreshed
+                # candidate passes _navigate_to_candidate's duplicate-call guard.
+                task.visual_binding = (continued.candidate_id, task.observation_id)
+                message = (
+                    f"已在新画面重新确认同一{task.query}，停稳位姿有效。"
+                    "继续沿本轮原视觉观察目标行进一段，抵达后再独立核验。"
+                )
+        if not full:
+            with self._task_lock:
+                if (self._task is task and task.phase == "failed"
+                        and task.cancel is cancel and not self._turn_fenced
+                        and task.input_generation == self._human_input_count):
+                    task.verifying_arrival = False
+                    self._send_agent_message(task.last_result.get("reason", message), image)
+                    return
+                if (self._valid_task() is not task or task.cancel is not cancel or cancel.is_set()
+                        or task.input_generation != self._human_input_count or self._turn_fenced):
+                    return
+                candidate_id = continued.candidate_id
+            resumed = self._navigate_to_candidate(candidate_id)
+            with self._task_lock:
+                valid = (self._valid_task() is task and task.cancel is not cancel
+                         and not task.finished.is_set() and task.active)
+                if isinstance(resumed, dict) and resumed.get("__dimos_yield_segment__"):
+                    return
+                if valid:
+                    if task.phase != "failed":
+                        self._close_without_motion(
+                            task, f"停看后继续接近失败，已停止。{resumed}"
+                        )
+                    task.verifying_arrival = False
+                    self._send_agent_message(task.last_result.get("reason", str(resumed)), None)
+            return
 
     def _pit_finish(self, task: _Task, status: str, reason: str) -> None:
         with self._task_lock:

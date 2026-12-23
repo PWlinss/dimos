@@ -757,7 +757,10 @@ class GlobalPlanner(Resource):
             algorithm="bfs_contiguous",
             cost_threshold=CostValues.OCCUPIED,
             min_clearance=self._global_config.robot_rotation_diameter / 2,
-            max_search_distance=self._safe_goal_tolerance,
+            # A substituted free cell is not the requested observation point.
+            # Keep the map-correction radius inside the arrival acceptance radius
+            # so the planner cannot report success at a materially different pose.
+            max_search_distance=min(self._safe_goal_tolerance, self._goal_tolerance),
         )
 
         if safe_goal is None:

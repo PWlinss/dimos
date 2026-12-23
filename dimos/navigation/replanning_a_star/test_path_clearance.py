@@ -86,6 +86,19 @@ def _open_grid() -> OccupancyGrid:
     return OccupancyGrid(grid=np.zeros((100, 100), dtype=np.int8), resolution=0.05, frame_id="world")
 
 
+def test_safe_goal_substitution_stays_within_geometric_arrival_tolerance(monkeypatch: Any) -> None:
+    planner = GlobalPlanner(global_config)
+    planner.handle_global_costmap(_open_grid())
+    distances = []
+
+    def no_nearby_free_goal(*args, **kwargs):
+        distances.append(kwargs["max_search_distance"])
+
+    monkeypatch.setattr(planning, "find_safe_goal", no_nearby_free_goal)
+    assert planner._find_safe_goal(Vector3(2, 2, 0)) is None
+    assert distances == [planner._goal_tolerance]
+
+
 @pytest.mark.parametrize("reason", ["obstacle_found", "error", "stuck_or_deviation"])
 def test_stop_on_blockage_is_scoped_to_one_goal(monkeypatch, reason):
     planner = GlobalPlanner(global_config)
