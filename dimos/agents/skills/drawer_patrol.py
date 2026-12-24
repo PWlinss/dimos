@@ -140,8 +140,11 @@ def recorded_route(
     # Circumscribe the measured keep-out disk, including the full robot footprint.
     radius = cabinet_radius + robot_radius + clearance
     forbidden = cross.buffer(radius / math.cos(math.pi / 64), 16)
-    if not ring.contains(forbidden) or not ring.boundary.disjoint(forbidden):
-        raise ValueError("四点连线离柜体过近，请重新选点并核对通道")
+    # The survey gives inspection poses, not straight driving segments. Between
+    # stations the planner masks this same polygon and checks the smoothed path.
+    for label, point in zip("ABCD", points, strict=True):
+        if not Point(point).disjoint(forbidden):
+            raise ValueError(f"站位 {label} 位于柜体禁区内或边界上，请重新测量该站")
     if math.dist(start, saved_xy) > 0.25:
         raise ValueError("请先到达已保存的柜体正面观察点并停稳")
     # The four triangles from the diagonal intersection partition the ring.
@@ -155,7 +158,8 @@ def recorded_route(
     if first is None:
         raise ValueError("无法确定接入边")
     route = points[first:] + points[:first] + [saved_xy]
-    if (not safe_path(forbidden, [start, *route]) or not safe_path(forbidden, [saved_xy, *route])
+    if (not safe_path(forbidden, [start, route[0]])
+            or not safe_path(forbidden, [route[-2], saved_xy, route[0]])
             or not Polygon(route).is_valid or not Polygon(route).contains(cross)):
         raise ValueError("接入或返程穿过禁区，或路线未能围住柜体")
     if any(math.dist(a, b) <= 0.50 for i, a in enumerate(route) for b in route[i+1:]):

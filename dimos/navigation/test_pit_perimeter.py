@@ -30,6 +30,33 @@ def test_explicit_closure_and_malformed_paths():
     assert not safe_path(forbidden, [lap[0], (False, 5)])
 
 
+def test_drawer_survey_allows_detours_without_allowing_shortcuts() -> None:
+    from dimos.agents.skills.drawer_patrol import recorded_route
+
+    stations = [[2.19, 0.47], [2.19, -1.23], [0.33, -1.14], [0.34, 0.11]]
+    saved = (-0.14, -0.52)
+    start = (-0.13, -0.57)
+    forbidden, center, route, labels = recorded_route(
+        stations, saved, start, 0.35, 0.40, 0.15
+    )
+    assert center == pytest.approx((1.120760935, -0.455524137))
+    assert labels == "DABCS"
+    assert route == [tuple(stations[i]) for i in (3, 0, 1, 2)] + [saved]
+    d, a, b, c, _ = route
+    assert not safe_path(forbidden, [d, a])
+    assert not safe_path(forbidden, [b, c])
+    assert safe_path(forbidden, [start, d, (0.34, 0.7), (2.19, 0.7), a, b,
+                                 (2.19, -1.6), (0.33, -1.6), c, saved])
+
+
+def test_drawer_survey_rejects_station_inside_keepout() -> None:
+    from dimos.agents.skills.drawer_patrol import recorded_route
+
+    stations = [[-2, 2], [0.5, 0.5], [2, -2], [-2, -2]]
+    with pytest.raises(ValueError, match="站位 B"):
+        recorded_route(stations, (0, -2), (0, -2), 0.35, 0.40, 0.15)
+
+
 def test_recorded_stations_preserve_order_and_use_diagonal_crossing() -> None:
     import math
     from dimos.agents.skills.drawer_patrol import plan_drawer_lap
