@@ -3981,7 +3981,7 @@ def test_wider_stationary_view_requires_scan_evidence_and_two_images(fault: str)
 
 
 @pytest.mark.parametrize("fault", [
-    "ok", "changed", "wrong_yaw", "stale", "unknown", "missing", "conflict", "cancel", "obstacle", "no_track", "context",
+    "ok", "changed", "wrong_yaw", "stale", "unknown", "missing", "conflict", "cancel", "obstacle", "no_track", "context", "legacy", "mixed",
 ])
 def test_drawer_perimeter_inspection_returns_and_reports(monkeypatch, tmp_path, fault):
     import math
@@ -3997,12 +3997,19 @@ def test_drawer_perimeter_inspection_returns_and_reports(monkeypatch, tmp_path, 
     path = tmp_path / "survey.json"
     path.write_text(json.dumps({
         "frame_id": "odom", "scene_map": "scene", "target_name": "木质抽屉柜",
-        "boundary": [[1.5, -.4], [2.1, -.4], [2.1, .4], [1.5, .4]],
-        "clearance_m": 0.25, "robot_radius_m": 0.4, "margin_m": 0.6,
+        "route_mode": "recorded_stations", "cabinet_radius_m": .55,
+        "stations": [[.3, -1.5], [3.3, -1.5], [3.3, 1.5], [.3, 1.5]],
+        "clearance_m": 0.25, "robot_radius_m": 0.4,
     }))
     monkeypatch.setenv("DIMOS_NX_PIT_BOUNDARY_FILE", str(path))
     monkeypatch.setenv("DIMOS_NX_SCENE_MAP", "scene")
     monkeypatch.setenv("DIMOS_NX_PIT_PERIMETER", "1")
+    if fault in ("legacy", "mixed"):
+        data = json.loads(path.read_text())
+        data.update(boundary=[[1.5, -.4], [2.1, -.4], [2.1, .4], [1.5, .4]], margin_m=.5)
+        if fault == "legacy":
+            del data["route_mode"], data["stations"]
+        path.write_text(json.dumps(data))
     if fault == "context":
         assert skill.begin_context_turn(dp.COMMAND, 1, "a" * 64)["ok"]
     else:
@@ -4045,16 +4052,19 @@ def test_drawer_perimeter_inspection_returns_and_reports(monkeypatch, tmp_path, 
             saved.location_id = "replaced"
         if fault == "cancel":
             skill._on_human_input("停止")
-        if fault == "unknown" and index == 9:
+        if fault == "unknown" and index == 4:
             raise ValueError("vision unavailable")
-        if index in (0, 9):
+        if index in (0, 4):
             middle = "关闭" if fault == "conflict" and index == 0 else "打开"
             return dp.Reading("正面", ("关闭", middle, "关闭"), "抽屉前板")
-        return dp.Reading("背面" if index == 4 else "侧面", ("未知", "未知", "未知"), "看不清正面")
+        return dp.Reading("背面" if index == 2 else "侧面", ("未知", "未知", "未知"), "看不清正面")
 
     monkeypatch.setattr(dp, "inspect_drawers", inspect)
     result = (skill.invoke_context_skill(1, "start_pit_perimeter", [], {}) if fault == "context"
               else skill.start_pit_perimeter())
+    if fault in ("legacy", "mixed"):
+        assert "四站位" in result and not nav.goals
+        return
     if fault == "missing":
         assert "唯一" in result and not nav.goals
         return
@@ -4063,15 +4073,18 @@ def test_drawer_perimeter_inspection_returns_and_reports(monkeypatch, tmp_path, 
     task = skill._task
     if fault in ("changed", "wrong_yaw", "cancel", "obstacle", "stale"):
         assert task.phase != "completed"
-        assert len(nav.goals) == (3 if fault == "stale" else 1)
+        assert len(nav.goals) == (2 if fault == "stale" else 1)
         return
     assert skill._agent_spec.event.wait(1)
     if fault == "no_track":
-        assert task.phase == "failed" and len(nav.goals) == 9
+        assert task.phase == "failed" and len(nav.goals) == 5
         assert "未能验证完整绕行" in task.last_result["reason"]
         return
-    assert len(nav.goals) == 10 and task.perimeter_index == 10
-    assert set(task.drawer_lap.readings) == {0, 2, 4, 6, 9}
+    assert len(nav.goals) == 5 and task.perimeter_index == 5
+    assert [(g.position.x, g.position.y) for g in nav.goals[:4]] == [
+        (.3, -1.5), (3.3, -1.5), (3.3, 1.5), (.3, 1.5),
+    ]
+    assert set(task.drawer_lap.readings) == {0, 1, 2, 3, 4}
     for goal in nav.goals[:-1]:
         target_yaw = math.atan2(-goal.position.y, 1.8 - goal.position.x)
         assert abs(math.remainder(goal.orientation.to_euler().z - target_yaw, math.tau)) < .001
@@ -4079,5 +4092,5 @@ def test_drawer_perimeter_inspection_returns_and_reports(monkeypatch, tmp_path, 
     assert nav.goals[-1].orientation.to_euler().z == pytest.approx(.05)
     assert (task.phase == "completed") == (fault in ("ok", "context"))
     reason = task.last_result["reason"]
-    assert "返回" in reason and "第4面" in reason
+    assert "返回" in reason and "站位 D" in reason
     assert {"ok": "中层打开", "context": "中层打开", "unknown": "状态未知", "conflict": "不一致"}[fault] in reason

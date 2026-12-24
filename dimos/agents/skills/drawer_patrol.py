@@ -8,7 +8,7 @@ import re
 
 from langchain.chat_models import init_chat_model
 from langchain_core.messages import HumanMessage, SystemMessage
-from shapely.geometry import Polygon
+from shapely.geometry import LineString, Point, Polygon
 
 from dimos.msgs.sensor_msgs import Image
 from dimos.navigation.pit_perimeter import safe_path
@@ -61,13 +61,14 @@ class DrawerLap:
     saved: tuple[float, float, float, str]
     center: tuple[float, float]
     route: list[tuple[float, float]]
+    labels: str
     readings: dict[int, Reading] = field(default_factory=dict)
     last_image_ts: float = 0.0
     sweep: float = 0.0
     track_valid: bool = True
 
     def track(self, start: tuple[float, float], end: tuple[float, float]) -> None:
-        """Measure winding about the cabinet from odometry, excluding approach and return."""
+        """Measure winding about the cabinet from odometry, including approach and return."""
         cx, cy = self.center
         if math.dist(start, end) > 0.50:
             self.track_valid = False
@@ -86,9 +87,13 @@ class DrawerLap:
         return math.atan2(self.center[1] - y, self.center[0] - x)
 
     def report(self, returned: bool) -> tuple[bool, str]:
-        final = self.readings.get(9)
-        complete = returned and self.closed() and set(self.readings) == {0, 2, 4, 6, 9}
-        lines = ["已绕行一圈并返回「" + SAVED + "」。" if returned else "巡检中断，未确认完成整圈及返程。"]
+        final = self.readings.get(4)
+        complete = returned and self.closed() and set(self.readings) == {0, 1, 2, 3, 4}
+        if returned:
+            status = "已绕行一圈并返回" if self.closed() else "未能验证完整绕行，已返回"
+            lines = [f"{status}「{SAVED}」。"]
+        else:
+            lines = ["巡检中断，未确认完成整圈及返程。"]
         lines.append(f"里程计累计绕行角度 {abs(math.degrees(self.sweep)):.1f}°")
         if not final or final.view != "正面" or any(r.view == "未确认" for r in self.readings.values()):
             complete = False
@@ -103,44 +108,72 @@ class DrawerLap:
             else:
                 state = final.drawers[i]
             lines.append(f"{layer}层{state}")
-        for index, label in ((0, "第1面"), (2, "第2面"), (4, "第3面"), (6, "第4面"), (9, "返程")):
+        for index, name in enumerate(self.labels):
+            label = "返程 S" if name == "S" else f"站位 {name}"
             r = self.readings.get(index)
             lines.append(f"{label} {r.view} {'/'.join(r.drawers)}，{r.evidence}" if r else f"{label} 未检查")
         return complete, "\n".join(lines)
 
 
+def recorded_route(
+    stations: list[list[float]], saved_xy: tuple[float, float], start: tuple[float, float],
+    cabinet_radius: float, robot_radius: float, clearance: float,
+) -> tuple[Polygon, tuple[float, float], list[tuple[float, float]], str]:
+    """Insert S on the camera-facing edge. Never offset the four recorded robot poses."""
+    if (not isinstance(stations, list) or len(stations) != 4
+            or any(not isinstance(p, list) or len(p) != 2 for p in stations)
+            or any(type(v) not in (float, int) or not abs(v) <= 10000
+                   for p in [*stations, saved_xy, start] for v in p)):
+        raise ValueError("按环绕顺序填写四组有限的机身中心坐标")
+    if any(type(v) not in (float, int) or not 0 < v <= 100
+           for v in (cabinet_radius, robot_radius, clearance)):
+        raise ValueError("柜体包络半径、机身半径及净空须为正有限数")
+    points = [(float(x), float(y)) for x, y in stations]
+    ring = Polygon(points)
+    ac, bd = LineString(points[::2]), LineString(points[1::2])
+    if len(set(points)) != 4 or not ring.is_valid or not ac.crosses(bd):
+        raise ValueError("A、B、C、D 须沿凸四边形连续编号，AC 与 BD 应在内部相交")
+    cross = ac.intersection(bd)
+    if not isinstance(cross, Point) or not ring.contains(cross):
+        raise ValueError("无法确定唯一的对角线交点")
+    center = (cross.x, cross.y)
+    # Circumscribe the measured keep-out disk, including the full robot footprint.
+    radius = cabinet_radius + robot_radius + clearance
+    forbidden = cross.buffer(radius / math.cos(math.pi / 64), 16)
+    if not ring.contains(forbidden) or not ring.boundary.disjoint(forbidden):
+        raise ValueError("四点连线离柜体过近，请重新选点并核对通道")
+    if math.dist(start, saved_xy) > 0.25:
+        raise ValueError("请先到达已保存的柜体正面观察点并停稳")
+    # The four triangles from the diagonal intersection partition the ring.
+    # Extend the S ray back into the polygon so S may also be outside it.
+    dx, dy = saved_xy[0] - cross.x, saved_xy[1] - cross.y
+    if not safe_path(forbidden, [start, saved_xy]):
+        raise ValueError("接入位置或保存点在柜体禁区内")
+    probe = Point(cross.x + dx * radius / (2 * math.hypot(dx, dy)),
+                  cross.y + dy * radius / (2 * math.hypot(dx, dy)))
+    first = next((i for i in range(4) if Polygon([center, points[i-1], points[i]]).covers(probe)), None)
+    if first is None:
+        raise ValueError("无法确定接入边")
+    route = points[first:] + points[:first] + [saved_xy]
+    if (not safe_path(forbidden, [start, *route]) or not safe_path(forbidden, [saved_xy, *route])
+            or not Polygon(route).is_valid or not Polygon(route).contains(cross)):
+        raise ValueError("接入或返程穿过禁区，或路线未能围住柜体")
+    if any(math.dist(a, b) <= 0.50 for i, a in enumerate(route) for b in route[i+1:]):
+        raise ValueError("站位或保存点的 0.25 米到达范围重叠，请重新选点")
+    return forbidden, center, route, "ABCD"[first:] + "ABCD"[:first] + "S"
+
+
 def plan_drawer_lap(
     scope: str, saved: tuple[float, float, float, str], start: tuple[float, float],
-    boundary: list[list[float]], forbidden: Polygon, lap: list[tuple[float, float]],
-) -> DrawerLap:
-    cabinet = Polygon(boundary)
-    if (not scope or len(boundary) != 4 or len(lap) != 5 or not cabinet.is_valid
-            or not cabinet.equals(cabinet.convex_hull)):
-        raise ValueError("需要同场景内有实测四角的凸四边形柜体")
-    cx, cy = cabinet.centroid.coords[0]
+    stations: list[list[float]], cabinet_radius: float, robot_radius: float, clearance: float,
+) -> tuple[Polygon, DrawerLap]:
     x, y, yaw, _ = saved
-    if not all(math.isfinite(v) for v in (x, y, yaw)) or math.dist(start, (x, y)) > 0.25:
-        raise ValueError("请先到达已保存的柜体正面观察点并停稳")
-    if abs(math.remainder(yaw - math.atan2(cy - y, cx - x), math.tau)) > math.radians(20):
-        raise ValueError("观察点朝向与实测柜体中心不匹配")
-    route = drawer_waypoints(lap, (x, y))
-    if not safe_path(forbidden, [start, *route]):
-        raise ValueError("接入或返程与柜体禁区相交")
-    return DrawerLap(scope, saved, (cx, cy), route)
-
-
-def drawer_waypoints(
-    lap: list[tuple[float, float]], saved_xy: tuple[float, float],
-) -> list[tuple[float, float]]:
-    """Same four edge views, corners, closure and return for preflight and runtime."""
-    if len(lap) != 5 or lap[0] != lap[-1]:
-        raise ValueError("需要闭合的四边外圈")
-    x, y = saved_xy
-    edges = [((a[0] + b[0]) / 2, (a[1] + b[1]) / 2) for a, b in zip(lap[:-1], lap[1:], strict=True)]
-    first = min(range(4), key=lambda i: math.dist(edges[i], (x, y)))
-    route = []
-    for n in range(4):
-        i = (first + n) % 4
-        route.extend((edges[i], lap[i + 1]))
-    route.extend((route[0], (x, y)))
-    return route
+    if not scope or not all(math.isfinite(v) for v in (x, y, yaw)):
+        raise ValueError("场景或已保存的观察位姿无效")
+    forbidden, center, route, labels = recorded_route(
+        stations, (x, y), start, cabinet_radius, robot_radius, clearance,
+    )
+    bearing = math.atan2(center[1] - y, center[0] - x)
+    if abs(math.remainder(yaw - bearing, math.tau)) > math.radians(20):
+        raise ValueError("保存的正面朝向与 AC、BD 交点方向不匹配")
+    return forbidden, DrawerLap(scope, saved, center, route, labels)

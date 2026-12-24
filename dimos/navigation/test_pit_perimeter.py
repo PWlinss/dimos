@@ -30,22 +30,52 @@ def test_explicit_closure_and_malformed_paths():
     assert not safe_path(forbidden, [lap[0], (False, 5)])
 
 
-def test_drawer_lap_checks_survey_start_direction_and_return() -> None:
+def test_recorded_stations_preserve_order_and_use_diagonal_crossing() -> None:
     import math
-    import pytest
     from dimos.agents.skills.drawer_patrol import plan_drawer_lap
-    from dimos.navigation.pit_perimeter import perimeter
 
-    corners = [[2, 1], [3, 1], [3, 2], [2, 2]]
-    forbidden, loop = perimeter(corners, .65, .6)
-    for x, y, yaw in [(0.5, 1.5, 0), (4.5, 1.5, math.pi), (2.5, 3.5, -math.pi/2), (2.5, -.5, math.pi/2)]:
-        saved = (x, y, yaw, "id")
-        plan = plan_drawer_lap("map", saved, (x, y), corners, forbidden, loop)
-        assert plan.route[0] == plan.route[8] and plan.route[9] == (x, y)
-        assert plan.yaw(9) == yaw
-        with pytest.raises(ValueError):
-            plan_drawer_lap("map", saved, (x + .3, y), corners, forbidden, loop)
-        with pytest.raises(ValueError):
-            plan_drawer_lap("map", (x, y, yaw + math.pi, "id"), (x, y), corners, forbidden, loop)
+    # Trapezoid: AC and BD intersect at (0, -0.4), not at the centroid.
+    stations = [[-3, 2], [3, 2], [2, -2], [-2, -2]]
+    for points in (stations, stations[::-1]):
+        for scale in (1.0, 1.2):
+            saved = (0., -2.0 * scale, math.pi / 2, "id")
+            forbidden, plan = plan_drawer_lap("map", saved, saved[:2], points, .45, .4, .2)
+            assert plan.center == pytest.approx((0, -.4))
+            assert plan.route[-1] == saved[:2] and len(plan.route) == 5
+            assert plan.labels == ("DABCS" if points == stations else "BCDAS")
+            assert not safe_path(forbidden, [plan.route[0], plan.route[2]])
+            for i, label in enumerate(plan.labels[:4]):
+                x, y = plan.route[i]
+                assert [x, y] == points["ABCD".index(label)]
+                assert plan.yaw(i) == pytest.approx(math.atan2(-.4-y, -x))
+            assert plan.yaw(4) == saved[2]
+            assert safe_path(forbidden, [saved[:2], *plan.route])
+
+
+@pytest.mark.parametrize("fault", [
+    "wrong_order", "duplicate", "concave", "missing", "nan", "bool", "radius",
+    "yaw", "wrong_start", "inside", "too_narrow", "near_station", "entry",
+])
+def test_recorded_drawer_route_rejects_invalid_or_unsafe_surveys(fault: str) -> None:
+    import math
+    from dimos.agents.skills.drawer_patrol import plan_drawer_lap
+
+    stations = [[-2, 2], [2, 2], [2, -2], [-2, -2]]
+    if fault == "wrong_order":
+        stations[1], stations[2] = stations[2], stations[1]
+    if fault == "duplicate":
+        stations[1] = stations[0]
+    if fault == "concave":
+        stations[1] = [-.5, -.5]
+    if fault == "missing":
+        stations.pop()
+    if fault == "nan":
+        stations[0][0] = float("nan")
+    if fault == "bool":
+        stations[2][0] = True
+    x, y = {"inside": (0, -.4), "near_station": (-1.8, -2), "entry": (0, -1.06)}.get(fault, (0, -2))
+    start = {"wrong_start": (0, -1.6), "entry": (0, -.95)}.get(fault, (x, y))
+    yaw = 0 if fault == "yaw" else math.atan2(-y, -x)
+    radius = {"radius": -1., "too_narrow": 1.5}.get(fault, .45)
     with pytest.raises(ValueError):
-        plan_drawer_lap("map", (1.7, 1.5, 0, "id"), (1.7, 1.5), corners, forbidden, loop)
+        plan_drawer_lap("map", (x, y, yaw, "id"), start, stations, radius, .4, .2)

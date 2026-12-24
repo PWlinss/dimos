@@ -1344,37 +1344,51 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 raise ValueError("boundary scene does not match the active saved scene")
             if data["frame_id"] != self._goal_frame_id:
                 raise ValueError("boundary frame does not match navigation frame")
-            distances = [data[k] for k in ("clearance_m", "robot_radius_m", "margin_m")]
+            from dimos.core.global_config import global_config
+            if inspect_lap:
+                if (data.get("route_mode") != "recorded_stations" or "boundary" in data
+                        or "margin_m" in data or "stations" not in data):
+                    raise ValueError("柜体巡检需要新版四站位文件，请用实测 robot x y 重新生成")
+            elif "stations" in data or "route_mode" in data:
+                raise ValueError("四站位文件仅可用于指定的柜体巡检指令")
+            distances = [data[k] for k in ("clearance_m", "robot_radius_m")]
             if any(type(v) not in (int, float) for v in distances):
                 raise ValueError("survey distances must be JSON numbers")
-            clearance, radius, margin = map(float, distances)
-            if not all(math.isfinite(v) and v > 0 for v in (clearance, radius, margin)) or margin < 0.5:
-                raise ValueError("clearance and robot radius must be positive; margin must be at least 0.5 m")
-            from dimos.core.global_config import global_config
+            clearance, radius = map(float, distances)
+            if not all(math.isfinite(v) and v > 0 for v in (clearance, radius)):
+                raise ValueError("clearance and robot radius must be positive")
             radius = max(radius, global_config.robot_rotation_diameter / 2)
-            forbidden, lap = perimeter(data["boundary"], clearance + radius, margin)
-            if len(lap) > self._pit_patrol_max_steps:
-                raise ValueError("one lap exceeds the waypoint budget before any partial segments")
             odom = self._latest_odom
             if odom is None or odom.frame_id != self._goal_frame_id:
                 raise ValueError("odometry frame mismatch")
-            points = lap[:-1]
-            index = min(range(len(points)), key=lambda i: math.hypot(points[i][0]-odom.position.x, points[i][1]-odom.position.y))
-            points = points[index:] + points[:index]
-            points.append(points[0])
             inspection = None
             if inspect_lap:
                 try:
                     scope = self._spatial_memory.get_task_memory_scope()
                 except Exception as exc:
                     raise ValueError("无法核对当前巡检场景") from exc
-                inspection = drawer_patrol.plan_drawer_lap(
+                forbidden, inspection = drawer_patrol.plan_drawer_lap(
                     scope, self._drawer_saved_pose(scope), (odom.position.x, odom.position.y),
-                    data["boundary"], forbidden, lap,
+                    data["stations"], data["cabinet_radius_m"], radius, clearance,
                 )
                 points = inspection.route
                 if len(points) > self._pit_patrol_max_steps or not self._stationary_for_save():
                     raise ValueError("巡检步数不足或未确认停稳")
+            else:
+                margin = data["margin_m"]
+                if type(margin) not in (int, float):
+                    raise ValueError("survey distances must be JSON numbers")
+                if not math.isfinite(margin) or margin < 0.5:
+                    raise ValueError("margin must be at least 0.5 m")
+                forbidden, lap = perimeter(data["boundary"], clearance + radius, margin)
+                if len(lap) > self._pit_patrol_max_steps:
+                    raise ValueError("one lap exceeds the waypoint budget before any partial segments")
+                points = lap[:-1]
+                index = min(range(len(points)), key=lambda i: math.dist(
+                    points[i], (odom.position.x, odom.position.y)
+                ))
+                points = points[index:] + points[:index]
+                points.append(points[0])
             if not safe_path(forbidden, [(odom.position.x, odom.position.y), points[0]]):
                 raise ValueError("approach to perimeter crosses forbidden region")
         except (KeyError, TypeError, ValueError, OverflowError, OSError, ImportError) as exc:
@@ -1384,6 +1398,9 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 return "Error: perimeter request changed or was cancelled; no motion sent."
             odom = self._latest_odom
             if (odom is None or self._odom_error() or odom.frame_id != self._goal_frame_id
+                    or (inspection is not None and math.dist(
+                        (odom.position.x, odom.position.y), inspection.saved[:2]
+                    ) > 0.25)
                     or not safe_path(forbidden, [(odom.position.x, odom.position.y), points[0]])):
                 return "Error: no safe surveyed perimeter approach from the current pose."
             task = self._new_task(f"{boundary_name} perimeter", pit_patrol=True)
@@ -3141,7 +3158,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             pose = "unavailable"
             if current is not None and current.frame_id == self._goal_frame_id:
                 pose = f"({current.position.x:.2f}, {current.position.y:.2f}, {current.position.z:.2f}) frame={current.frame_id}"
-        drawer_stop = task.drawer_lap is not None and result == "arrived" and task.perimeter_index in (0, 2, 4, 6, 9)
+        drawer_stop = task.drawer_lap is not None and result == "arrived"
         check_stop = drawer_stop or sighting or (tracking and result in ("partial", "arrived"))
         settled = not check_stop or self._settle_search_pause(task, cancel, time.monotonic())
         if check_stop and settled:
@@ -3301,9 +3318,6 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 if (self._pit_current(task) and task.cancel is cancel
                         and result in ("arrived", "partial")):
                     if result == "arrived":
-                        if task.drawer_lap and task.perimeter_index == 8 and not task.drawer_lap.closed():
-                            self._pit_finish(task, "failed", "里程计未能验证完整绕行，已停在外圈接入点。")
-                            return
                         task.perimeter_index += 1
                     if task.perimeter_index == len(task.perimeter_route):
                         if task.drawer_lap:
@@ -3349,7 +3363,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             bearing = math.atan2(lap.center[1] - y, lap.center[0] - x)
             return (math.dist((x, y), lap.route[index]) <= 0.25
                     and abs(math.remainder(pose["yaw"] - lap.yaw(index), math.tau)) <= math.radians(12)
-                    and abs(math.remainder(pose["yaw"] - bearing, math.tau)) <= math.radians(25))
+                    and abs(math.remainder(pose["yaw"] - bearing, math.tau))
+                    <= math.radians(25 if lap.labels[index] == "S" else 15))
 
         with self._task_lock:
             if not self._pit_current(task) or task.cancel is not cancel:
@@ -3376,9 +3391,11 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             lap.readings[index] = reading
             lap.last_image_ts = image.ts
             trace("drawer_inspection", task.context_owner, task.input_generation, task_id=task.task_id,
-                  waypoint=index, image_ts=image.ts, view=reading.view, drawers=list(reading.drawers),
+                  waypoint=index, station=lap.labels[index], center_xy=lap.center, goal_yaw=lap.yaw(index),
+                  image_ts=image.ts, view=reading.view, drawers=list(reading.drawers),
                   sweep_deg=round(math.degrees(lap.sweep), 1), pose=task.observation_pose)
-            task.attempts.append({"drawer_index": index, "image_ts": image.ts, "view": reading.view,
+            task.attempts.append({"drawer_index": index, "station": lap.labels[index],
+                                  "image_ts": image.ts, "view": reading.view,
                                   "drawers": reading.drawers, "evidence": reading.evidence,
                                   "pose": task.observation_pose})
             task.phase = "observing"
@@ -4403,7 +4420,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 and all(math.isfinite(v) for v in (odom.position.x, odom.position.y))
             ):
                 xy = (odom.position.x, odom.position.y)
-                if task.drawer_lap and 1 <= task.perimeter_index <= 8:
+                if task.drawer_lap:
                     task.drawer_lap.track(task.last_motion_xy, xy)
                 task.travelled_distance += math.hypot(
                     xy[0] - task.last_motion_xy[0], xy[1] - task.last_motion_xy[1]
