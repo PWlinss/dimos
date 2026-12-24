@@ -3,8 +3,9 @@
 """Runtime bridge for calibrated visual geometry; never issues motion commands."""
 from __future__ import annotations
 
-import math
+from collections import deque
 import heapq
+import math
 import os
 import time
 
@@ -33,6 +34,7 @@ logger = setup_logger()
 
 
 class NxVisualGoalModule(Module):
+    lidar: In[PointCloud2]
     global_map: In[PointCloud2]
     global_costmap: In[OccupancyGrid]
 
@@ -43,6 +45,7 @@ class NxVisualGoalModule(Module):
         self._map: PointCloud2 | None = None
         self._previous_map: PointCloud2 | None = None
         self._costmap: OccupancyGrid | None = None
+        self._scans: deque[PointCloud2] = deque(maxlen=24)
         self._map_updates = 0
         self._costmap_updates = 0
 
@@ -50,8 +53,33 @@ class NxVisualGoalModule(Module):
     def start(self) -> None:
         super().start()
         self.tf.start()
+        self._disposables.add(Disposable(self.lidar.subscribe(self._on_scan)))
         self._disposables.add(Disposable(self.global_map.subscribe(self._on_map)))
         self._disposables.add(Disposable(self.global_costmap.subscribe(self._on_costmap)))
+
+    def _on_scan(self, value: PointCloud2) -> None:
+        if value.frame_id == self.world_frame_id and math.isfinite(value.ts):
+            self._scans.append(value)
+
+    def _scan_windows(self, now: float, image_ts: float) -> tuple[np.ndarray, np.ndarray] | None:
+        # The stream is already registered in the map frame. Keep callback work
+        # constant and convert only on an explicit, stationary front-view request.
+        samples = {s.ts: s for s in self._scans.copy()
+                   if max(image_ts - 1.0, now - 1.2) <= s.ts <= now}
+        times = sorted(samples)
+        if len(times) < 6 or now - times[-1] > 0.35 or times[-1] - times[0] < 0.28:
+            return None
+        half = len(times) // 2
+
+        def window(stamps: list[float]) -> np.ndarray:
+            arrays = []
+            for stamp in stamps:
+                points, _ = samples[stamp].as_numpy()
+                if points is not None and len(points):
+                    arrays.append(points[np.any(points != 0, axis=1)])
+            return np.vstack(arrays) if arrays else np.empty((0, 3))
+
+        return window(times[:half]), window(times[half:])
 
     def _on_map(self, value: PointCloud2) -> None:
         self._previous_map, self._map = self._map, value
@@ -336,10 +364,12 @@ class NxVisualGoalModule(Module):
                 n = math.ceil(length / (0.5 * safe.resolution))
                 if not 0 < n <= 2048:
                     return None
-                for i in range(n):
-                    t = i / n
-                    if length * (1 - t) <= max(0.15, 1.5 * safe.resolution):
-                        break
+                # Check the last sliver before the target exclusion as well.
+                # A half-cell stride can otherwise skip a thin barrier there.
+                limit = max(0.15, 1.5 * safe.resolution)
+                end = max(0.0, 1.0 - (limit + 1e-7) / length)
+                for i in range(math.ceil(n * end) + 1):
+                    t = min(i / n, end)
                     gx = math.floor((x + t * (tx - x) - safe.origin.position.x) / safe.resolution)
                     gy = math.floor((y + t * (ty - y) - safe.origin.position.y) / safe.resolution)
                     if not (0 <= gx < safe.width and 0 <= gy < safe.height):
@@ -363,6 +393,10 @@ class NxVisualGoalModule(Module):
             prior = previous.as_numpy()[0] if front_view and previous is not None else None
             if front_view and prior is None:
                 return fail("surface_history_unavailable")
+            scans = self._scan_windows(now, image_ts) if front_view else None
+            if front_view:
+                diagnostics["scan_windows"] = 2 if scans is not None else 0
+                timing["scan_windows"] = diagnostics["scan_windows"]
             goal = resolve_visual_goal(
                 (u, v),
                 (image_width, image_height),
@@ -375,6 +409,8 @@ class NxVisualGoalModule(Module):
                 view_clearance=view_clearance if search_views else None,
                 previous_cloud=prior,
                 check_stationary=front_view,
+                scans=scans,
+                diagnostics=diagnostics,
             )
         except VisualGoalError as exc:
             failure = fail(exc.reason)
@@ -389,6 +425,8 @@ class NxVisualGoalModule(Module):
         except (ValueError, TypeError, KeyError):
             return fail("geometry_input_invalid")
         finished = time.time()
+        if diagnostics.get("scan_panel_cells") and not 0 <= finished - current.ts <= 0.5:
+            return fail("current_tf_unavailable")
         if not 0 <= finished - image_ts < MAX_PROJECTION_AGE_S:
             return {**fail("projection_frame_expired"),
                     "timing": {"image_age_s": round(finished - image_ts, 3)}}

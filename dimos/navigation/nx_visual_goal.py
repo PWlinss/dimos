@@ -440,6 +440,138 @@ def select_visual_surface(
         raise
 
 
+def _scan_panel(
+    point: tuple[float, float],
+    image_size: tuple[int, int],
+    calibration: CameraCalibration,
+    pose: np.ndarray,
+    scans: tuple[np.ndarray, np.ndarray],
+    maps: tuple[np.ndarray, np.ndarray],
+    checks: dict[str, int],
+) -> np.ndarray | None:
+    """Estimate a vertical face from two disjoint windows of registered returns.
+
+    Keep the click as the semantic anchor. Require support in both time windows
+    and in both voxel maps. A nearer return always vetoes a deeper proposal.
+    """
+    uv = np.asarray(point, dtype=float)
+    if uv.shape != (2,) or not np.all((uv >= 0) & (uv <= 1)):
+        raise VisualGoalError("invalid_normalized_point")
+    click = uv * (np.asarray(image_size) - 1)
+    floors = [local_floor_z(cloud, pose, calibration) for cloud in maps]
+    if calibration.ground_z_base == 0 and any(f is None for f in floors):
+        return None
+    floor = max((f for f in floors if f is not None), default=None)
+    radius = min(36.0, min(image_size) * 0.10)
+    patches = []
+    depths = []
+    for scan in scans:
+        try:
+            xyz, z, pixels = project_points(scan, image_size, calibration, pose, include_ground=True)
+        except VisualGoalError as exc:
+            if exc.reason in ("no_point_cloud", "no_projectable_points"):
+                return None
+            raise
+        dist = np.linalg.norm(pixels - click, axis=1)
+        above = above_floor_mask(xyz, pose, calibration, floor)
+        central = np.flatnonzero(dist <= 4)
+        if len(central) and not above[central[np.argmin(z[central])]]:
+            raise VisualGoalError("no_target_surface", scan_floor_click=1)
+        local = above & (dist <= radius)
+        core = local & (dist <= min(10, radius / 2))
+        if not np.any(core):
+            return None
+        depth = float(z[core].min())
+        if np.any(local & (z < depth - _DEPTH_TOLERANCE_M)):
+            raise VisualGoalError("no_target_surface", scan_foreground=1)
+        layer = local & (np.abs(z - depth) <= _DEPTH_TOLERANCE_M)
+        patch = xyz[layer]
+        if len(patch) < 6:
+            if np.any(local & (z > depth + _DEPTH_TOLERANCE_M)):
+                raise VisualGoalError("no_target_surface", scan_mixed_depth=1)
+            return None
+        depths.append(float(np.median(z[layer])))
+        patches.append(patch)
+    if abs(depths[0] - depths[1]) > 0.06:
+        raise VisualGoalError("no_target_surface", scan_shift_m=abs(depths[0] - depths[1]))
+
+    xyz = np.vstack(patches)
+    # A single laser line, many duplicate returns, or two disconnected edges
+    # cannot establish a face. Weight spatial cells equally.
+    _, first = np.unique(np.floor(xyz / 0.025), axis=0, return_index=True)
+    xyz = xyz[first]
+    if len(xyz) < 12 or np.ptp(xyz[:, 2]) < 0.12:
+        return None
+    # Refit once without a small tail *behind* the observed face (e.g. a
+    # side panel at an edge). Never trim a closer obstruction to fit a wall.
+    for iteration in range(2):
+        center = xyz.mean(axis=0)
+        xy = xyz[:, :2] - center[:2]
+        _, axes = np.linalg.eigh(xy.T @ xy)
+        normal, tangent = axes.T
+        direction = center[:2] - pose[:2, 3]
+        if normal @ direction < 0:
+            normal = -normal
+        offset = xy @ normal
+        behind = offset > 0.04
+        if iteration or not behind.any() or behind.mean() > 0.15:
+            break
+        xyz = xyz[~behind]
+    if len(xyz) < 12 or np.ptp(xyz[:, 2]) < 0.12:
+        return None
+    across = np.sort(xy @ tangent)
+    if np.ptp(across) < 0.10 or np.diff(across).max() > _DEPTH_TOLERANCE_M:
+        return None
+    if (abs(normal @ direction) < 0.70 * np.linalg.norm(direction)
+            or np.max(np.abs(xy @ normal)) > 0.045):
+        raise VisualGoalError("no_target_surface", scan_nonplanar=1)
+    # Only measured anchors on the central patch; no extrapolation to free space.
+    central = np.linalg.norm(xyz - center, axis=1) <= 0.13
+    if central.sum() < 4:
+        return None
+    candidates = xyz[central]
+    near = np.quantile(offset[central], 0.15)
+    residual = np.abs(offset[central] - near)
+    order = np.argsort(residual + 0.12 * np.linalg.norm(candidates - center, axis=1))
+    regions = []
+    for cloud in maps:
+        pts, z, pixels = project_points(cloud, image_size, calibration, pose, include_ground=True)
+        dist = np.linalg.norm(pixels - click, axis=1)
+        above = above_floor_mask(pts, pose, calibration, floor)
+        core_indices = np.flatnonzero(dist <= 4)
+        if len(core_indices):
+            closest = core_indices[np.argmin(z[core_indices])]
+            if not above[closest] and z[closest] < min(depths) + _DEPTH_TOLERANCE_M:
+                raise VisualGoalError("no_target_surface", map_floor_click=1)
+        if np.any(above & (dist <= _foreground_guard(image_size))
+                  & (z < min(depths) - _DEPTH_TOLERANCE_M)):
+            raise VisualGoalError("no_target_surface", map_foreground=1)
+        regions.append(pts[above & (dist <= radius)])
+    anchors: list[np.ndarray] = []
+    for target in candidates[order]:
+        if anchors and np.linalg.norm(target - anchors[0]) > _DEPTH_TOLERANCE_M:
+            continue
+        if any(np.linalg.norm(target[:2] - a[:2]) < 0.045 for a in anchors):
+            continue
+        if any(np.min(np.linalg.norm(patch - target, axis=1)) > 0.085 for patch in patches):
+            continue
+        votes = []
+        for region in regions:
+            support = region[np.linalg.norm(region - target, axis=1) <= _DEPTH_TOLERANCE_M]
+            if len(np.unique(support, axis=0)) >= 3:
+                votes.append(np.median(support, axis=0))
+        if len(votes) == 2 and np.linalg.norm(votes[0] - votes[1]) <= _DEPTH_TOLERANCE_M:
+            anchors.append(target)
+            if len(anchors) == 4:
+                break
+    if not anchors:
+        raise VisualGoalError("no_target_surface", scan_map_disagreement=1)
+    checks["scan_anchors"] = len(anchors)
+    checks["scan_panel_cells"] = len(xyz)
+    checks["scan_panel_residual_mm"] = round(float(np.max(np.abs(xy @ normal))) * 1000)
+    return np.asarray(anchors)
+
+
 def resolve_visual_goal(
     point: tuple[float, float],
     image_size: tuple[int, int],
@@ -453,26 +585,76 @@ def resolve_visual_goal(
     view_clearance: Callable[[float, float, float, float], float | None] | None = None,
     previous_cloud: np.ndarray | None = None,
     check_stationary: bool = False,
+    scans: tuple[np.ndarray, np.ndarray] | None = None,
+    diagnostics: dict[str, int] | None = None,
 ) -> VisualGoal:
     if not math.isfinite(standoff) or standoff <= 0:
         raise VisualGoalError("invalid_standoff")
     args = (point, image_size, calibration, odom_from_base)
-    surface = select_visual_surface(*args, points_odom, panel=previous_cloud is not None)
-    target = np.median(surface, axis=0)
+    checks = diagnostics if diagnostics is not None else {}
+    face = None
+    if scans is not None and previous_cloud is not None:
+        face = _scan_panel(*args, scans, (points_odom, previous_cloud), checks)
+    if face is None:
+        surface = select_visual_surface(*args, points_odom, panel=previous_cloud is not None)
+        target = np.median(surface, axis=0)
+        surface_count = len(surface)
+    else:
+        target = face[0]
+        surface_count = checks["scan_panel_cells"]
     base = np.asarray(odom_from_base)[:3, 3]
     delta = target[:2] - base[:2]
     distance_to_target = float(np.linalg.norm(delta))
     if previous_cloud is not None:
         if distance_to_target > 4.0:
             raise VisualGoalError("visual_range", target_distance_m=round(distance_to_target, 3))
+        if face is None:
+            try:
+                previous = select_visual_surface(*args, previous_cloud, panel=True)
+            except VisualGoalError as exc:
+                raise VisualGoalError("no_target_surface", previous_unconfirmed=1) from exc
+            shift = float(np.linalg.norm(target - np.median(previous, axis=0)))
+            if not shift <= 0.15:
+                raise VisualGoalError("no_target_surface", surface_shift_m=round(shift, 3))
+    # Check multiple rays only on the same verified face, before issuing a
+    # single plan. A blocked path never triggers a retry around an obstacle.
+    for index, anchor in enumerate(face if face is not None else (target,)):
+        if face is not None:
+            if index:
+                for key in ("sight_occupied", "sight_unknown", "sight_outside", "sight_near_target"):
+                    checks[key] = 0
+            checks["scan_anchor_checks"] = index + 1
         try:
-            previous = select_visual_surface(*args, previous_cloud, panel=True)
+            return _view_from_surface(
+                anchor, surface_count, odom_from_base, standoff, costmap_is_free,
+                path_is_reachable, view_clearance, check_stationary and previous_cloud is not None,
+            )
         except VisualGoalError as exc:
-            raise VisualGoalError("no_target_surface", previous_unconfirmed=1) from exc
-        shift = float(np.linalg.norm(target - np.median(previous, axis=0)))
-        if not shift <= 0.15:
-            raise VisualGoalError("no_target_surface", surface_shift_m=round(shift, 3))
-        if (check_stationary and view_clearance and standoff <= distance_to_target <= standoff + 0.25
+            if (face is None or index + 1 == len(face) or exc.reason != "observation_pose_not_free"
+                    or not exc.diagnostics.get("sight_blocked")
+                    or checks.get("sight_near_target") != exc.diagnostics["sight_blocked"]
+                    or checks.get("sight_unknown") or checks.get("sight_outside")):
+                raise
+    raise VisualGoalError("no_target_surface")
+
+
+def _view_from_surface(
+    target: np.ndarray,
+    surface_count: int,
+    odom_from_base: np.ndarray,
+    standoff: float,
+    costmap_is_free: Callable[[float, float], bool],
+    path_is_reachable: Callable[[float, float], bool],
+    view_clearance: Callable[[float, float, float, float], float | None] | None,
+    check_stationary: bool,
+) -> VisualGoal:
+    base = np.asarray(odom_from_base)[:3, 3]
+    delta = target[:2] - base[:2]
+    distance_to_target = float(np.linalg.norm(delta))
+    if check_stationary:
+        if distance_to_target > 4.0:
+            raise VisualGoalError("visual_range", target_distance_m=round(distance_to_target, 3))
+        if (view_clearance and standoff <= distance_to_target <= standoff + 0.25
                 and costmap_is_free(float(base[0]), float(base[1]))):
             yaw_now = math.atan2(odom_from_base[1, 0], odom_from_base[0, 0])
             yaw_error = math.remainder(math.atan2(delta[1], delta[0]) - yaw_now, math.tau)
@@ -511,7 +693,7 @@ def resolve_visual_goal(
     summary = {"footprint_blocked": footprint_blocked, "sight_blocked": sight_blocked,
                "path_checks": len(candidates), "target_distance_m": round(distance_to_target, 3),
                "target_x": round(float(target[0]), 3), "target_y": round(float(target[1]), 3),
-               "surface_points": len(surface)}
+               "surface_points": surface_count}
     if not candidates:
         raise VisualGoalError("observation_pose_not_free", **summary)
     for _, x, y in sorted(candidates, key=lambda row: -row[0]):

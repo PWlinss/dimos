@@ -366,3 +366,87 @@ def test_occupied_near_target_is_diagnosed_without_ignoring_barrier(module_and_p
     assert row["reason"] == "observation_pose_not_free"
     assert row["view_checks"]["sight_near_target"] > 0
     assert row["view_checks"]["astar_calls"] == 0
+
+
+def _panel_scans(module: NxVisualGoalModule, fault: str) -> None:
+    face = np.array([[2., y, z] for y in np.arange(-.12, .13, .04)
+                     for z in np.arange(-.12, .13, .04)])
+    for i in range(10):
+        stamp = NOW - 0.9 + i * 0.09
+        cloud = face.copy()
+        if fault == "foreground":
+            cloud = np.vstack((cloud, [1.45, 0.10, 0]))
+        elif fault == "single":
+            cloud = np.vstack((cloud + [0.8, 0, 0], [2., 0, 0]))
+        elif fault == "motion" and i >= 5:
+            cloud[:, 0] += .21
+        elif fault == "line":
+            cloud[:, 1] = 0
+        elif fault == "repeated":
+            cloud[:] = [2., 0, 0]
+        elif fault == "stale":
+            stamp -= 3
+        elif fault == "future":
+            stamp += 3
+        elif fault == "duplicate":
+            stamp = NOW
+        frame = "other" if fault == "frame" else "odom"
+        module._on_scan(SimpleNamespace(ts=stamp, frame_id=frame, as_numpy=lambda c=cloud: (c, None)))
+
+
+@pytest.mark.parametrize("fault", [
+    "ok", "foreground", "motion", "line", "repeated", "single", "stale", "future", "frame",
+    "duplicate", "map_conflict", "map_shift", "occupied", "unknown", "margin", "far_block", "blocked_start",
+])
+def test_registered_scan_face_requires_fresh_agreement_and_safe_route(
+    module_and_pose: tuple, fault: str,
+) -> None:
+    module, pose, _, _ = module_and_pose
+    # Background returns at the exact pixel. Both maps have sparse support
+    # around it but neither alone can establish the target face.
+    cloud = np.array([[2., -.09, .04], [2., .09, .04], [2., .02, -.08],
+                      [5.9, 0., 0.], [5.9, .01, .01], [5.9, .02, .01]])
+    if fault in ("occupied", "margin", "unknown", "far_block"):
+        # Provide map support for several distinct rays on one broad panel.
+        cloud = np.vstack((cloud, [[2., y, z] for y in (-.10, 0, .10) for z in (-.06, .06)]))
+    if fault == "map_conflict":
+        cloud = np.vstack((cloud, [1.3, .02, 0.]))
+    prior = cloud + [.4, 0, 0] if fault == "map_shift" else cloud.copy()
+    _drawer_maps(module, cloud, prior)
+    _panel_scans(module, fault)
+    if fault in ("occupied", "unknown", "margin", "far_block"):
+        column = 35 if fault == "far_block" else 38
+        module._costmap.grid[:, column] = {"occupied": 100, "unknown": -1, "margin": 53, "far_block": 100}[fault]
+    if fault == "blocked_start":
+        module._costmap.grid[20, 20] = 100
+    row = module.locate_visual_goal("drawer", .5, .5, NOW, 100, 100, pose, True, True)
+    assert row["ok"] == (fault == "ok"), row
+    if fault == "ok":
+        assert row["view_checks"]["scan_panel_cells"] >= 12
+        assert row["view_checks"]["scan_windows"] == 2
+        assert row["view_checks"]["astar_calls"] == 1
+        assert row["target_odom"][0] == pytest.approx(2.)
+    if fault in ("occupied", "margin", "unknown", "far_block"):
+        checks = row["view_checks"]
+        assert row["reason"] == "observation_pose_not_free"
+        assert checks["astar_calls"] == 0 and checks["path_checks"] == 0
+        blocked = checks["sight_blocked"]
+        assert blocked > 0 and blocked + checks["footprint_blocked"] == 10
+        if fault == "far_block":
+            assert checks["sight_near_target"] == 0 and checks["scan_anchor_checks"] == 1
+        elif fault == "unknown":
+            assert checks["sight_unknown"] == blocked and checks["scan_anchor_checks"] == 1
+        else:
+            assert checks["sight_near_target"] == blocked
+            assert 1 < checks["scan_anchor_checks"] <= 4
+    if fault in ("stale", "future", "frame", "duplicate"):
+        assert module._scan_windows(NOW, NOW) is None
+
+
+def test_scan_buffer_bounded_and_skipped_for_non_front_requests(module_and_pose: tuple) -> None:
+    module, pose, _, _ = module_and_pose
+    for _ in range(4):
+        _panel_scans(module, "foreground")
+    assert len(module._scans) == 24
+    row = module.locate_visual_goal("ordinary", .5, .5, NOW, 100, 100, pose, True)
+    assert row["ok"] and "scan_windows" not in row["view_checks"]
