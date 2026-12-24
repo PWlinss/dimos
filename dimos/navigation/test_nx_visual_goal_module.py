@@ -440,7 +440,7 @@ def test_registered_scan_face_requires_fresh_agreement_and_safe_route(
             assert checks["sight_unknown"] == blocked and checks["scan_anchor_checks"] == 1
         else:
             assert checks["sight_near_target"] == blocked
-            assert 1 < checks["scan_anchor_checks"] <= 4
+            assert 1 < checks["scan_anchor_checks"] <= 8
     if fault in ("stale", "future", "frame", "duplicate"):
         assert module._scan_windows(NOW, NOW) is None
 
@@ -513,3 +513,25 @@ def test_height_cost_near_panel_requires_four_positive_floor_samples(module_and_
         assert row["view_checks"]["astar_calls"] == 0
     else:
         assert row["reason"] == "observation_pose_not_free"
+
+
+@pytest.mark.parametrize("protrusion, accepted", [(0.050, True), (0.060, False)])
+def test_drawer_panel_limits_single_protrusion(
+    module_and_pose: tuple, monkeypatch: pytest.MonkeyPatch, protrusion: float, accepted: bool,
+) -> None:
+    module, pose, _, _ = module_and_pose
+    cloud = np.array([[1.48, y, z] for y in np.arange(-.12, .13, .04)
+                      for z in np.arange(-.12, .13, .04)])
+    cloud = np.vstack((cloud, [1.48 - protrusion, 0, 0]))
+    _drawer_maps(module, cloud, cloud.copy())
+    monkeypatch.setattr(module, "_scan_windows", lambda *_: (cloud, cloud.copy()))
+    row = module.locate_visual_goal("drawer", .5, .5, NOW, 100, 100, pose, True, True)
+    assert row["ok"] == accepted, row
+    if accepted:
+        assert row["stationary"] and row["view_checks"]["astar_calls"] == 0
+        assert row["target_odom"][0] == pytest.approx(1.48)
+        assert row["view_checks"]["scan_panel_outliers"] == 1
+        assert 45 < row["view_checks"]["scan_panel_residual_mm"] <= 55
+    else:
+        assert row["reason"] == "no_target_surface"
+        assert row["depth_support"]["scan_nonplanar"] == 1

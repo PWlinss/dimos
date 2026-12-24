@@ -293,3 +293,48 @@ def test_panel_floor_click_cannot_be_overruled_by_foreground() -> None:
     with pytest.raises(VisualGoalError, match="no_target_surface"):
         resolve_visual_goal((0.5, 209.5 / 359), (640, 360), cal, np.eye(4), cloud,
                             lambda *_: True, lambda *_: True, previous_cloud=cloud.copy())
+
+
+@pytest.mark.parametrize("mm, outliers, allowed", [
+    (55, 2, True), (56, 1, False), (50, 3, False), (46, 0, False), (45, 0, True),
+])
+def test_stationary_panel_needs_ninety_percent_core(mm: int, outliers: int, allowed: bool) -> None:
+    from dimos.navigation.nx_visual_goal import stationary_view_limit
+
+    checks = dict(map_samples=2, scan_windows=2, scan_panel_cells=20, scan_anchors=1,
+                  scan_panel_residual_mm=mm, scan_panel_outliers=outliers)
+    assert stationary_view_limit(1.0, checks) == (1.60 if allowed else 1.25)
+
+
+@pytest.mark.parametrize("near_target", [True, False])
+def test_dense_panel_only_tries_extra_rays_for_near_target_hits(near_target: bool) -> None:
+    cloud = np.array([[1.48, y, z] for y in np.arange(-.12, .13, .025)
+                      for z in np.arange(-.12, .13, .04)])
+    checks: dict[str, int] = {"scan_windows": 2, "map_samples": 2}
+    tested: list[tuple[float, float]] = []
+
+    def check(x: float, y: float, tx: float, ty: float) -> float | None:
+        assert x == y == 0
+        assert np.any(np.all(cloud[:, :2] == (tx, ty), axis=1))
+        tested.append((tx, ty))
+        if len(tested) == 5:
+            return .4
+        key = "sight_near_target" if near_target else "sight_unknown"
+        checks[key] = checks.get(key, 0) + 1
+        return None
+
+    def solve_panel() -> VisualGoal:
+        return resolve_visual_goal(
+            (.5, .5), (100, 100), calibration(), np.eye(4), cloud, lambda *_: True,
+            lambda *_: pytest.fail("stationary check must not plan motion"),
+            view_clearance=check, previous_cloud=cloud.copy(), check_stationary=True,
+            scans=(cloud, cloud.copy()), diagnostics=checks,
+        )
+
+    if near_target:
+        assert solve_panel().stationary
+        assert len(set(tested)) == 5 and 5 <= checks["scan_anchors"] <= 8
+    else:
+        with pytest.raises(VisualGoalError, match="observation_pose_not_free"):
+            solve_panel()
+        assert len(tested) == 1

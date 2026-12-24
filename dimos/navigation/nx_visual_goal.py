@@ -30,6 +30,9 @@ import numpy as np
 
 MAX_PROJECTION_AGE_S = 8.0
 _DEPTH_TOLERANCE_M = 0.15
+_PANEL_CORE_MM = 45
+_PANEL_MAX_MM = 55
+_PANEL_MAX_ANCHORS = 8
 
 
 class VisualGoalError(ValueError):
@@ -440,6 +443,16 @@ def select_visual_surface(
         raise
 
 
+def _panel_fit_supported(cells: int, residual_mm: float, outside_core: int) -> bool:
+    """Allow a small depth tail only on a well-supported plane."""
+    return (
+        cells >= 12
+        and 0 <= residual_mm <= _PANEL_MAX_MM
+        and 0 <= outside_core <= cells // 10
+        and (residual_mm > _PANEL_CORE_MM) == (outside_core > 0)
+    )
+
+
 def _scan_panel(
     point: tuple[float, float],
     image_size: tuple[int, int],
@@ -522,11 +535,17 @@ def _scan_panel(
     across = np.sort(xy @ tangent)
     if np.ptp(across) < 0.10 or np.diff(across).max() > _DEPTH_TOLERANCE_M:
         return None
+    deviations_mm = np.abs(xy @ normal) * 1000
+    outside_core = int(np.count_nonzero(deviations_mm > _PANEL_CORE_MM))
+    residual_mm = float(deviations_mm.max())
     if (abs(normal @ direction) < 0.70 * np.linalg.norm(direction)
-            or np.max(np.abs(xy @ normal)) > 0.045):
-        raise VisualGoalError("no_target_surface", scan_nonplanar=1)
+            or not _panel_fit_supported(len(xyz), residual_mm, outside_core)):
+        raise VisualGoalError("no_target_surface", scan_nonplanar=1,
+                              scan_panel_residual_mm=math.ceil(residual_mm),
+                              scan_panel_outliers=outside_core)
     # Only measured anchors on the central patch; no extrapolation to free space.
-    central = np.linalg.norm(xyz - center, axis=1) <= 0.13
+    # Tolerate minor relief in the fit, but never aim at the relief itself.
+    central = (np.linalg.norm(xyz - center, axis=1) <= 0.13) & (deviations_mm <= _PANEL_CORE_MM)
     if central.sum() < 4:
         return None
     candidates = xyz[central]
@@ -548,27 +567,31 @@ def _scan_panel(
             raise VisualGoalError("no_target_surface", map_foreground=1)
         regions.append(pts[above & (dist <= radius)])
     anchors: list[np.ndarray] = []
-    for target in candidates[order]:
-        if anchors and np.linalg.norm(target - anchors[0]) > _DEPTH_TOLERANCE_M:
-            continue
-        if any(np.linalg.norm(target[:2] - a[:2]) < 0.030 for a in anchors):
-            continue
-        if any(np.min(np.linalg.norm(patch - target, axis=1)) > 0.085 for patch in patches):
-            continue
-        votes = []
-        for region in regions:
-            support = region[np.linalg.norm(region - target, axis=1) <= _DEPTH_TOLERANCE_M]
-            if len(np.unique(support, axis=0)) >= 3:
-                votes.append(np.median(support, axis=0))
-        if len(votes) == 2 and np.linalg.norm(votes[0] - votes[1]) <= _DEPTH_TOLERANCE_M:
-            anchors.append(target)
-            if len(anchors) == 4:
-                break
+    # Preserve the original four spread-out choices. Then fill gaps with
+    # measured points on the same patch. Never shift a ray into empty space.
+    for spacing, cap in ((0.030, 4), (0.015, _PANEL_MAX_ANCHORS)):
+        for target in candidates[order]:
+            if anchors and np.linalg.norm(target - anchors[0]) > _DEPTH_TOLERANCE_M:
+                continue
+            if any(np.linalg.norm(target[:2] - a[:2]) < spacing for a in anchors):
+                continue
+            if any(np.min(np.linalg.norm(patch - target, axis=1)) > 0.085 for patch in patches):
+                continue
+            votes = []
+            for region in regions:
+                support = region[np.linalg.norm(region - target, axis=1) <= _DEPTH_TOLERANCE_M]
+                if len(np.unique(support, axis=0)) >= 3:
+                    votes.append(np.median(support, axis=0))
+            if len(votes) == 2 and np.linalg.norm(votes[0] - votes[1]) <= _DEPTH_TOLERANCE_M:
+                anchors.append(target)
+                if len(anchors) == cap:
+                    break
     if not anchors:
         raise VisualGoalError("no_target_surface", scan_map_disagreement=1)
     checks["scan_anchors"] = len(anchors)
     checks["scan_panel_cells"] = len(xyz)
-    checks["scan_panel_residual_mm"] = round(float(np.max(np.abs(xy @ normal))) * 1000)
+    checks["scan_panel_residual_mm"] = math.ceil(residual_mm)
+    checks["scan_panel_outliers"] = outside_core
     return np.asarray(anchors)
 
 
@@ -576,8 +599,11 @@ def stationary_view_limit(minimum: float, checks: dict[str, int]) -> float:
     """Wider framing is only eligible with independent scan and map support."""
     limit = min(4.0, minimum + 0.25)
     if (checks.get("map_samples") == 2 and checks.get("scan_windows") == 2
-            and checks.get("scan_panel_cells", 0) >= 12
-            and 0 <= checks.get("scan_panel_residual_mm", 46) <= 45
+            and _panel_fit_supported(
+                checks.get("scan_panel_cells", 0),
+                checks.get("scan_panel_residual_mm", -1),
+                checks.get("scan_panel_outliers", 0),
+            )
             and checks.get("scan_anchors", 0) >= 1):
         limit = max(limit, min(1.60, minimum + 0.60))
     return limit
