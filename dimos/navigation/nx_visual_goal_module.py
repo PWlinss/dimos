@@ -24,6 +24,7 @@ from dimos.navigation.nx_visual_goal import (
     MAX_PROJECTION_AGE_S,
     CameraCalibration,
     VisualGoalError,
+    local_floor_z,
     resolve_visual_goal,
 )
 from dimos.navigation.replanning_a_star.min_cost_astar import min_cost_astar
@@ -31,6 +32,22 @@ from dimos.navigation.replanning_a_star.path_clearance import known_free_blocked
 from dimos.utils.logging_config import setup_logger
 
 logger = setup_logger()
+
+
+def _floor_only_at_ray(
+    x: float, y: float, floor: float, samples: tuple[np.ndarray, ...],
+) -> bool:
+    """Require measured floor in both maps and veto elevated returns in all four inputs."""
+    if len(samples) != 4 or not math.isfinite(floor):
+        return False
+    # Same 10 cm voxel band as local_floor_z. Both recent lidar windows
+    # must also positively observe this low patch, not just lack obstacles.
+    for points in samples:
+        near = (points[:, 0] - x) ** 2 + (points[:, 1] - y) ** 2 <= 0.071**2
+        heights = points[near, 2] - floor
+        if not len(heights) or not np.all(np.abs(heights) <= 0.105):
+            return False
+    return True
 
 
 class NxVisualGoalModule(Module):
@@ -358,6 +375,34 @@ class NxVisualGoalModule(Module):
                 diagnostics["astar_calls"] += 1
                 return bool(min_cost_astar(safe, (x, y), start, use_cpp=False))
 
+            # Height cost is a Sobel gradient, not the height of an occluder.
+            # This check is optical only. Never change costmap, safe or A*.
+            local_samples: tuple[np.ndarray, ...] = ()
+            floor: float | None = None
+            support_center: tuple[float, float] | None = None
+
+            def floor_gradient(x: float, y: float, tx: float, ty: float) -> bool:
+                nonlocal local_samples, floor, support_center
+                if (not diagnostics.get("scan_panel_cells") or prior is None or scans is None
+                        or os.getenv("DIMOS_NX_COSTMAP_ALGO") != "height_cost"
+                        or abs(cloud.ts - costmap.ts) > 0.001 or safe.resolution > 0.051):
+                    return False
+                if support_center is None:
+                    support_center = (tx, ty)
+                    current_floor = local_floor_z(points, mat, calibration)
+                    prior_floor = local_floor_z(prior, mat, calibration)
+                    if (current_floor is None or prior_floor is None
+                            or abs(current_floor - prior_floor) > 0.055):
+                        return False
+                    floor = min(current_floor, prior_floor)
+                    # The face anchors span <= 15 cm from the first. Cache a
+                    # surrounding patch instead of scanning whole maps per ray.
+                    local_samples = tuple(
+                        p[(np.abs(p[:, 0] - tx) <= 0.70) & (np.abs(p[:, 1] - ty) <= 0.70)]
+                        for p in (points, prior, *scans)
+                    )
+                return floor is not None and _floor_only_at_ray(x, y, floor, local_samples)
+
             def view_clearance(x: float, y: float, tx: float, ty: float) -> float | None:
                 # Check sight against the raw map, not the inflated footprint.
                 length = math.hypot(tx - x, ty - y)
@@ -375,8 +420,15 @@ class NxVisualGoalModule(Module):
                     if not (0 <= gx < safe.width and 0 <= gy < safe.height):
                         diagnostics["sight_outside"] += 1
                         return None
-                    if costmap.grid[gy, gx] != 0:
-                        key = "sight_unknown" if costmap.grid[gy, gx] < 0 else "sight_occupied"
+                    cost = int(costmap.grid[gy, gx])
+                    if cost != 0:
+                        if (0 < cost < 100 and length * (1 - t) <= 0.25
+                                and floor_gradient(x + t * (tx - x), y + t * (ty - y), tx, ty)):
+                            diagnostics["floor_gradient_samples"] = diagnostics.get("floor_gradient_samples", 0) + 1
+                            continue
+                        diagnostics["sight_last_cost"] = cost
+                        diagnostics["sight_last_distance_mm"] = round(length * (1 - t) * 1000)
+                        key = "sight_unknown" if cost < 0 else "sight_occupied"
                         diagnostics[key] += 1
                         # An occupied cell close to the target might be its face.
                         # Keep rejecting it: the occupancy grid has no object labels.
@@ -435,6 +487,9 @@ class NxVisualGoalModule(Module):
         if front_view and (previous is None or not 0 <= finished - previous.ts <= 3.0):
             return fail("surface_history_unavailable")
         x, y, goal_yaw = goal.observation_pose
+        if front_view:
+            bearing = math.atan2(goal.target_odom[1] - start[1], goal.target_odom[0] - start[0])
+            diagnostics["view_offset_deg"] = round(math.degrees(math.remainder(goal_yaw - bearing, math.tau)))
         return {
             "ok": True,
             "reason": "",

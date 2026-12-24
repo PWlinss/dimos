@@ -141,6 +141,22 @@ class PathClearance:
             self._footprint_radius_m,
         )
 
+    def final_rotation_blockage(self, odom: PoseStamped | None, tolerance: float) -> str | None:
+        """Check the current rotation footprint and the full residual segment to the goal."""
+        if not self._known_free_only:
+            return "remaining_path" if self.is_obstacle_ahead() else None
+        if not self._path.poses or odom is None or odom.frame_id != self._path.frame_id:
+            return "rotation_pose_unavailable"
+        goal = self._path.poses[-1].position
+        distance = math.hypot(goal.x - odom.position.x, goal.y - odom.position.y)
+        if not distance <= min(tolerance, 0.20):
+            return "outside_rotation_tolerance"
+        if not self.tracking_clear(odom):
+            return "rotation_footprint"
+        if not self.tracking_clear(odom, (goal.x, goal.y)):
+            return "rotation_goal_segment"
+        return None
+
     def update_pose_index(self, index: int) -> None:
         with self._lock:
             self._pose_index = index

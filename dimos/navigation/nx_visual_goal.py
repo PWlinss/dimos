@@ -551,7 +551,7 @@ def _scan_panel(
     for target in candidates[order]:
         if anchors and np.linalg.norm(target - anchors[0]) > _DEPTH_TOLERANCE_M:
             continue
-        if any(np.linalg.norm(target[:2] - a[:2]) < 0.045 for a in anchors):
+        if any(np.linalg.norm(target[:2] - a[:2]) < 0.030 for a in anchors):
             continue
         if any(np.min(np.linalg.norm(patch - target, axis=1)) > 0.085 for patch in patches):
             continue
@@ -570,6 +570,17 @@ def _scan_panel(
     checks["scan_panel_cells"] = len(xyz)
     checks["scan_panel_residual_mm"] = round(float(np.max(np.abs(xy @ normal))) * 1000)
     return np.asarray(anchors)
+
+
+def stationary_view_limit(minimum: float, checks: dict[str, int]) -> float:
+    """Wider framing is only eligible with independent scan and map support."""
+    limit = min(4.0, minimum + 0.25)
+    if (checks.get("map_samples") == 2 and checks.get("scan_windows") == 2
+            and checks.get("scan_panel_cells", 0) >= 12
+            and 0 <= checks.get("scan_panel_residual_mm", 46) <= 45
+            and checks.get("scan_anchors", 0) >= 1):
+        limit = max(limit, min(1.60, minimum + 0.60))
+    return limit
 
 
 def resolve_visual_goal(
@@ -616,9 +627,42 @@ def resolve_visual_goal(
             shift = float(np.linalg.norm(target - np.median(previous, axis=0)))
             if not shift <= 0.15:
                 raise VisualGoalError("no_target_surface", surface_shift_m=round(shift, 3))
+    front = check_stationary and previous_cloud is not None
+    anchors = face if face is not None else (target,)
+    # Prefer the existing camera position over every moving candidate. A
+    # blocked close-up is not permission to drive closer or sidestep.
+    if front and view_clearance and costmap_is_free(float(base[0]), float(base[1])):
+        yaw_now = math.atan2(odom_from_base[1, 0], odom_from_base[0, 0])
+        limit = stationary_view_limit(standoff, checks)
+        tested = 0
+        for index, anchor in enumerate(anchors):
+            dx, dy = anchor[:2] - base[:2]
+            distance = math.hypot(dx, dy)
+            if not standoff <= distance <= limit:
+                continue
+            if abs(math.remainder(math.atan2(dy, dx) - yaw_now, math.tau)) > math.radians(15):
+                continue
+            tested += 1
+            checks["stationary_checks"] = tested
+            margin = view_clearance(float(base[0]), float(base[1]), float(anchor[0]), float(anchor[1]))
+            if margin is not None and math.isfinite(margin):
+                if face is not None:
+                    checks["scan_anchor_checks"] = index + 1
+                # Keep rejected ray counts separate from the chosen ray.
+                for key in ("sight_occupied", "sight_unknown", "sight_outside", "sight_near_target"):
+                    checks["prior_" + key] = checks.get(key, 0)
+                    checks[key] = 0
+                return VisualGoal(tuple(float(v) for v in anchor),
+                                  (float(base[0]), float(base[1]), yaw_now), distance, True)
+            if checks.get("sight_near_target") != tested:
+                break
+        if tested:
+            raise VisualGoalError("observation_pose_not_free", sight_blocked=tested,
+                                  footprint_blocked=0, path_checks=0,
+                                  target_distance_m=round(distance_to_target, 3))
     # Check multiple rays only on the same verified face, before issuing a
     # single plan. A blocked path never triggers a retry around an obstacle.
-    for index, anchor in enumerate(face if face is not None else (target,)):
+    for index, anchor in enumerate(anchors):
         if face is not None:
             if index:
                 for key in ("sight_occupied", "sight_unknown", "sight_outside", "sight_near_target"):
@@ -627,7 +671,7 @@ def resolve_visual_goal(
         try:
             return _view_from_surface(
                 anchor, surface_count, odom_from_base, standoff, costmap_is_free,
-                path_is_reachable, view_clearance, check_stationary and previous_cloud is not None,
+                path_is_reachable, view_clearance, front, front and face is not None,
             )
         except VisualGoalError as exc:
             if (face is None or index + 1 == len(face) or exc.reason != "observation_pose_not_free"
@@ -646,34 +690,30 @@ def _view_from_surface(
     costmap_is_free: Callable[[float, float], bool],
     path_is_reachable: Callable[[float, float], bool],
     view_clearance: Callable[[float, float, float, float], float | None] | None,
-    check_stationary: bool,
+    front: bool,
+    verified_panel: bool,
 ) -> VisualGoal:
     base = np.asarray(odom_from_base)[:3, 3]
     delta = target[:2] - base[:2]
     distance_to_target = float(np.linalg.norm(delta))
-    if check_stationary:
-        if distance_to_target > 4.0:
-            raise VisualGoalError("visual_range", target_distance_m=round(distance_to_target, 3))
-        if (view_clearance and standoff <= distance_to_target <= standoff + 0.25
-                and costmap_is_free(float(base[0]), float(base[1]))):
-            yaw_now = math.atan2(odom_from_base[1, 0], odom_from_base[0, 0])
-            yaw_error = math.remainder(math.atan2(delta[1], delta[0]) - yaw_now, math.tau)
-            if abs(yaw_error) <= math.radians(15):
-                margin = view_clearance(float(base[0]), float(base[1]), float(target[0]), float(target[1]))
-                if margin is not None and math.isfinite(margin):
-                    return VisualGoal(tuple(float(v) for v in target),
-                                      (float(base[0]), float(base[1]), yaw_now), distance_to_target, True)
+    if front and distance_to_target > 4.0:
+        raise VisualGoalError("visual_range", target_distance_m=round(distance_to_target, 3))
     if distance_to_target <= standoff:
         raise VisualGoalError("target_within_standoff")
     # Stay on the camera side, never closer than the requested separation.
     bearing = math.atan2(delta[1], delta[0])
     candidates: list[tuple[float, float, float]] = []
-    footprint_blocked = sight_blocked = 0
-    for extra in ((0.0, 0.25) if view_clearance else (0.0,)):
+    footprint_blocked = sight_blocked = turn_blocked = 0
+    # Keep the original sightline for front inspection. On a verified plane
+    # leave room in the camera frame for the complete object and its handles.
+    wide = verified_panel and standoff <= 1.10 and distance_to_target > standoff + 0.50
+    offsets = (0.50, 0.25) if wide else (0.0, 0.25)
+    angles = (0, -7.5, 7.5, -15, 15) if front else (0, -15, 15, -30, 30)
+    for extra in (offsets if view_clearance else (0.0,)):
         radius = standoff + extra
         if radius >= distance_to_target:
             continue
-        for angle in ((0, -15, 15, -30, 30) if view_clearance else (0,)):
+        for angle in (angles if view_clearance else (0,)):
             yaw = bearing + math.radians(angle)
             x = float(target[0] - radius * math.cos(yaw))
             y = float(target[1] - radius * math.sin(yaw))
@@ -688,10 +728,15 @@ def _view_from_surface(
             # during approach even though the final yaw faces it.
             approach = math.atan2(y - base[1], x - base[0])
             turn = abs(math.remainder(yaw - approach, math.tau))
-            score = min(margin, 0.40) - abs(angle) * 0.008 - extra * 0.6 - turn * 0.25
+            if front and turn > math.radians(45):
+                turn_blocked += 1
+                continue
+            penalty = (0.50 - extra) if wide else extra
+            score = min(margin, 0.40) - abs(angle) * 0.008 - penalty * 0.6 - turn * 0.25
             candidates.append((score, x, y))
     summary = {"footprint_blocked": footprint_blocked, "sight_blocked": sight_blocked,
-               "path_checks": len(candidates), "target_distance_m": round(distance_to_target, 3),
+               "turn_blocked": turn_blocked, "path_checks": len(candidates),
+               "target_distance_m": round(distance_to_target, 3),
                "target_x": round(float(target[0]), 3), "target_y": round(float(target[1]), 3),
                "surface_points": surface_count}
     if not candidates:

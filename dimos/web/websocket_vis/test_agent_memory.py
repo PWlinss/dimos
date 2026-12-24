@@ -602,3 +602,22 @@ def test_context_progress_is_private_and_does_not_replace_the_active_turn() -> N
         _run(exercise())
     finally:
         web.stop()
+
+
+def test_exact_observation_requires_unique_scoped_verified_tag():
+    memory = SpatialMemory.__new__(SpatialMemory)
+    memory._process_lock = RLock()
+    memory._task_events = SimpleNamespace(scope="room")
+    row = dict(location_name="cabinet", location_id="id1", observation_id="img",
+               pos_x=2.0, pos_y=3.0, rot_z=.1, coordinate_frame="odom")
+    rows = [row]
+    collection = SimpleNamespace(get=lambda **_: {"metadatas": rows})
+    memory.vector_db = SimpleNamespace(location_collection=collection)
+    assert memory.exact_observation("cabinet", "room").rotation[2] == .1
+    assert memory.exact_observation("cabinet", "other") is None
+    assert memory.exact_observation("other", "room") is None
+    rows.append(row)
+    assert memory.exact_observation("cabinet", "room") is None
+    rows.pop()
+    del row["observation_id"]
+    assert memory.exact_observation("cabinet", "room") is None

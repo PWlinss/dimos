@@ -292,11 +292,13 @@ class LocalPlanner(Resource):
             with self._lock:
                 path_clearance.update_costmap(self._navigation_map.binary_costmap)
                 path_clearance.update_pose_index(self._pose_index)
+                rotating = self._state in ("final_rotation", "arrived")
 
             self._send_navigation_costmap(path, path_clearance)
 
-            if path_clearance.is_obstacle_ahead():
-                logger.info("Obstacle detected ahead, stopping local planner.")
+            if not rotating and path_clearance.is_obstacle_ahead():
+                logger.info("Obstacle detected ahead, stopping local planner.",
+                            state=self._state, reason="remaining_path", pose_index=self._pose_index)
                 self._report_stop(stop_event, "obstacle_found")
                 break
 
@@ -305,7 +307,11 @@ class LocalPlanner(Resource):
                 if stop_event.is_set() or path_clearance is not self._path_clearance:
                     break
                 state = self._state
+                if rotating and not self._rotation_clear(path_clearance, path):
+                    self._report_stop(stop_event, "obstacle_found")
+                    break
                 if not path_clearance.tracking_clear(self._current_odom):
+                    logger.info("Blocked current footprint", state=state)
                     self._report_stop(stop_event, "obstacle_found")
                     break
                 if state == "initial_rotation":
@@ -375,6 +381,9 @@ class LocalPlanner(Resource):
         current_pos = np.array([current_odom.position.x, current_odom.position.y])
 
         if path_distancer.distance_to_goal(current_pos) < self._goal_tolerance:
+            if (self._path_clearance is None or self._path is None
+                    or not self._rotation_clear(self._path_clearance, self._path)):
+                return None
             logger.info("Reached goal position, starting final rotation")
             with self._lock:
                 self._change_state("final_rotation")
@@ -392,6 +401,20 @@ class LocalPlanner(Resource):
         ):
             return None
         return self._controller.advance(lookahead_point, current_odom)
+
+    def _rotation_clear(self, clearance: PathClearance, path: Path) -> bool:
+        odom = self._current_odom
+        reason = clearance.final_rotation_blockage(odom, self._goal_tolerance)
+        if reason is None:
+            return True
+        goal = path.poses[-1].position if path.poses else None
+        logger.info(
+            "Final rotation blocked, stopping local planner.",
+            reason=reason, state=self._state,
+            position_xy=(odom.position.x, odom.position.y) if odom is not None else None,
+            goal_xy=(goal.x, goal.y) if goal is not None else None,
+        )
+        return False
 
     def _compute_final_rotation(self) -> Twist:
         with self._lock:

@@ -87,3 +87,20 @@ def test_side_detail_is_part_of_one_vote(monkeypatch: pytest.MonkeyPatch, edge: 
                             agent_encode=lambda: [{"type": "text", "text": "full"}])
     assert site_inspection.classify_object("model", image, "柜子", preview=True, edge=edge)[0] == "confirmed"
     assert len(calls) == 1 and [v["text"] for v in calls[0][1].content[1:]] == ["full", "crop"]
+
+
+@pytest.mark.parametrize("view, expected", [
+    ("正面", ("关闭", "打开", "未知")), ("侧面", ("未知", "打开", "未知")),
+    ("背面", ("未知", "未知", "未知")), ("未确认", ("未知", "未知", "未知")),
+])
+def test_inspect_drawers_never_infers_closed_from_hidden_face(monkeypatch, view, expected):
+    from dimos.agents.skills import drawer_patrol as dp
+
+    data = {"view": view, "drawers": ["关闭", "打开", "未知"], "evidence": "抽屉前板"}
+    model = SimpleNamespace(invoke=lambda *_: SimpleNamespace(content=json.dumps(data)))
+    monkeypatch.setattr(dp, "init_chat_model", lambda *_args, **_kwargs: model)
+    image = SimpleNamespace(agent_encode=lambda: [])
+    assert dp.inspect_drawers("mock", image).drawers == expected
+    data["drawers"] = ["打开"]
+    with pytest.raises(ValueError):
+        dp.inspect_drawers("mock", image)

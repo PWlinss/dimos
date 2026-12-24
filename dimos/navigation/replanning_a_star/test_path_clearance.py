@@ -313,3 +313,59 @@ def test_arrival_recheck_never_resumes_motion(monkeypatch: Any, update: str) -> 
     assert planner.get_blocked_reason() == {
         "stale": "arrival_map_stale", "unknown": "arrival_footprint_not_free", "far": "arrival_distance",
     }.get(update, "")
+
+
+@pytest.mark.parametrize("fault", [
+    "behind", "current", "goal", "unknown", "forbidden", "drift", "frame", "missing", "nan",
+])
+def test_final_turn_checks_live_pose_to_goal_instead_of_traversed_path(fault: str) -> None:
+    grid = _open_grid()
+    goal = _point(3.0, 2.0)
+    path = Path(frame_id="world", poses=[_point(1, 2), goal])
+    forbidden = box(2.90, 1.98, 2.93, 2.02) if fault == "forbidden" else None
+    clearance = PathClearance(global_config, path, True, forbidden)
+    clearance.update_costmap(grid)
+    odom = _point(2.86, 2.0)
+    grid.grid[40, 20] = CostValues.OCCUPIED
+    assert clearance.is_obstacle_ahead()  # Still blocks translation on the old path.
+    if fault == "current":
+        grid.grid[40, 57] = CostValues.OCCUPIED
+    if fault == "goal":
+        grid.grid[40, 60] = CostValues.OCCUPIED
+    if fault == "unknown":
+        grid.grid[40, 59] = CostValues.UNKNOWN
+    if fault == "drift":
+        odom.position.x = 2.79
+    if fault == "frame":
+        odom.frame_id = "other"
+    if fault == "nan":
+        odom.position.x = float("nan")
+    reason = clearance.final_rotation_blockage(None if fault == "missing" else odom, 0.2)
+    assert (reason is None) == (fault == "behind")
+    if fault == "forbidden":
+        assert reason == "rotation_goal_segment"
+
+
+@pytest.mark.parametrize("blocked", [False, True])
+def test_final_turn_local_loop_checks_new_obstacles(blocked: bool) -> None:
+    grid = _open_grid()
+    grid.grid[40, 20] = CostValues.OCCUPIED
+    if blocked:
+        grid.grid[40, 60] = CostValues.OCCUPIED
+    nav_map = NavigationMap(global_config)
+    nav_map.update(grid)
+    local = LocalPlanner(global_config, nav_map, 0.2)
+    path = Path(frame_id="world", poses=[_point(1, 2), _point(3, 2)])
+    local.handle_odom(_point(3, 2))
+    ready = Event()
+    stopped: list[str] = []
+    commands = []
+    local.stopped_navigating.subscribe(lambda reason: (stopped.append(reason), ready.set()))
+    local.cmd_vel.subscribe(lambda cmd: commands.append(cmd) if cmd.linear.x or cmd.angular.z else None)
+    try:
+        local.start_planning(path, known_free_only=True)
+        assert ready.wait(2)
+        assert stopped == (["obstacle_found"] if blocked else ["arrived"])
+        assert not commands
+    finally:
+        local.stop_planning()

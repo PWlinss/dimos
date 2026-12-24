@@ -368,8 +368,8 @@ def test_occupied_near_target_is_diagnosed_without_ignoring_barrier(module_and_p
     assert row["view_checks"]["astar_calls"] == 0
 
 
-def _panel_scans(module: NxVisualGoalModule, fault: str) -> None:
-    face = np.array([[2., y, z] for y in np.arange(-.12, .13, .04)
+def _panel_scans(module: NxVisualGoalModule, fault: str, distance: float = 2.0) -> None:
+    face = np.array([[distance, y, z] for y in np.arange(-.12, .13, .04)
                      for z in np.arange(-.12, .13, .04)])
     for i in range(10):
         stamp = NOW - 0.9 + i * 0.09
@@ -426,6 +426,8 @@ def test_registered_scan_face_requires_fresh_agreement_and_safe_route(
         assert row["view_checks"]["scan_windows"] == 2
         assert row["view_checks"]["astar_calls"] == 1
         assert row["target_odom"][0] == pytest.approx(2.)
+        assert row["standoff"] == pytest.approx(1.50)
+        assert row["view_checks"]["view_offset_deg"] == 0
     if fault in ("occupied", "margin", "unknown", "far_block"):
         checks = row["view_checks"]
         assert row["reason"] == "observation_pose_not_free"
@@ -450,3 +452,64 @@ def test_scan_buffer_bounded_and_skipped_for_non_front_requests(module_and_pose:
     assert len(module._scans) == 24
     row = module.locate_visual_goal("ordinary", .5, .5, NOW, 100, 100, pose, True)
     assert row["ok"] and "scan_windows" not in row["view_checks"]
+
+
+@pytest.mark.parametrize("barrier", [0, 100, -1, 53])
+def test_near_panel_stays_put_even_when_view_is_blocked(module_and_pose: tuple, barrier: int) -> None:
+    module, pose, _, _ = module_and_pose
+    cloud = np.array([[1.48, y, z] for y in (-.10, 0, .10) for z in (-.06, .06)])
+    _drawer_maps(module, cloud, cloud.copy())
+    _panel_scans(module, "ok", 1.48)
+    module._costmap.grid[:, 32] = barrier
+    row = module.locate_visual_goal("drawer", .5, .5, NOW, 100, 100, pose, True, True)
+    checks = row["view_checks"]
+    assert checks["astar_calls"] == 0 and checks["stationary_checks"] >= 1
+    if barrier:
+        assert row["reason"] == "observation_pose_not_free"
+        assert checks["sight_blocked"] == checks["stationary_checks"]
+    else:
+        assert row["ok"] and row["stationary"] and row["x"] == row["y"] == 0
+
+
+def test_front_view_rejects_side_only_route_without_changing_normal_search() -> None:
+    from dimos.navigation.nx_visual_goal import VisualGoalError, _view_from_surface
+
+    def side_only(x: float, y: float, tx: float, ty: float) -> float | None:
+        return .4 if abs(y) > .42 else None
+
+    args = (np.array([2.69, 0, 0]), 77, np.eye(4), 1.0, lambda *_: True, lambda *_: True, side_only)
+    with pytest.raises(VisualGoalError, match="observation_pose_not_free"):
+        _view_from_surface(*args, front=True, verified_panel=True)
+    assert abs(_view_from_surface(*args, front=False, verified_panel=False).observation_pose[1]) > .42
+
+
+@pytest.mark.parametrize("fault", [
+    "ok", "occupied", "unknown", "no_support", "foreground", "old_cost", "far", "other_algo",
+])
+def test_height_cost_near_panel_requires_four_positive_floor_samples(module_and_pose, monkeypatch, fault):
+    module, pose, _, _ = module_and_pose
+    monkeypatch.setenv("DIMOS_NX_COSTMAP_ALGO", "simple" if fault == "other_algo" else "height_cost")
+    monkeypatch.setattr("dimos.navigation.nx_visual_goal_module.local_floor_z", lambda *_: -.3)
+    floor = np.array([[x, y, -.30] for x in (1.25, 1.30, 1.35) for y in (-.12, -.06, 0, .06, .12)])
+    panel = np.array([[1.48, y, z] for y in np.arange(-.12, .13, .04)
+                      for z in np.arange(-.12, .13, .04)])
+    cloud = np.vstack((panel, floor))
+    second = panel if fault == "no_support" else cloud.copy()
+    if fault == "foreground":
+        second = np.vstack((second, floor + [0, 0, .15]))
+    _drawer_maps(module, cloud, cloud.copy())
+    monkeypatch.setattr(module, "_scan_windows", lambda *_: (cloud, second))
+    grid = np.zeros((100, 100), dtype=np.int8)
+    grid[:, 64 if fault == "far" else 66] = {"occupied": 100, "unknown": -1}.get(fault, 75)
+    module._on_costmap(OccupancyGrid(
+        grid=grid.copy(), resolution=.05, origin=Pose(-2, -2, 0), frame_id="odom",
+        ts=NOW - .2 if fault == "old_cost" else NOW,
+    ))
+    row = module.locate_visual_goal("drawer", .5, .5, NOW, 100, 100, pose, True, True)
+    assert row["ok"] == (fault == "ok"), row
+    assert np.array_equal(module._costmap.grid, grid)
+    if fault == "ok":
+        assert row["stationary"] and row["view_checks"]["floor_gradient_samples"] > 0
+        assert row["view_checks"]["astar_calls"] == 0
+    else:
+        assert row["reason"] == "observation_pose_not_free"

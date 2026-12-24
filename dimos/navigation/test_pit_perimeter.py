@@ -28,3 +28,24 @@ def test_explicit_closure_and_malformed_paths():
     assert safe_path(forbidden, lap)
     assert not safe_path(forbidden, [lap[0], None])
     assert not safe_path(forbidden, [lap[0], (False, 5)])
+
+
+def test_drawer_lap_checks_survey_start_direction_and_return() -> None:
+    import math
+    import pytest
+    from dimos.agents.skills.drawer_patrol import plan_drawer_lap
+    from dimos.navigation.pit_perimeter import perimeter
+
+    corners = [[2, 1], [3, 1], [3, 2], [2, 2]]
+    forbidden, loop = perimeter(corners, .65, .6)
+    for x, y, yaw in [(0.5, 1.5, 0), (4.5, 1.5, math.pi), (2.5, 3.5, -math.pi/2), (2.5, -.5, math.pi/2)]:
+        saved = (x, y, yaw, "id")
+        plan = plan_drawer_lap("map", saved, (x, y), corners, forbidden, loop)
+        assert plan.route[0] == plan.route[8] and plan.route[9] == (x, y)
+        assert plan.yaw(9) == yaw
+        with pytest.raises(ValueError):
+            plan_drawer_lap("map", saved, (x + .3, y), corners, forbidden, loop)
+        with pytest.raises(ValueError):
+            plan_drawer_lap("map", (x, y, yaw + math.pi, "id"), (x, y), corners, forbidden, loop)
+    with pytest.raises(ValueError):
+        plan_drawer_lap("map", (1.7, 1.5, 0, "id"), (1.7, 1.5), corners, forbidden, loop)

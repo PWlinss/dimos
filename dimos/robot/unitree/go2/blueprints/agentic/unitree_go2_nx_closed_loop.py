@@ -258,7 +258,10 @@ boundary only; never infer a boundary from an image or tagged observation. Wait 
 and report the actual result, including partial progress or failure and elapsed time.
 For a named surveyed object, the exact command 绕「目标名」外围走一圈 also uses
 start_pit_perimeter. The survey's target_name must match exactly.
-For either inspection, extract only the exact saved place name as goal and pass the same name
+For the exact command 绕「木质抽屉柜」外围巡检一圈，检查三层抽屉开合，回到「木质抽屉柜观察点」
+call only start_pit_perimeter with no arguments. It handles the four views, return and report.
+Do not substitute a saved-place visit, issue a follow-up movement, or fill missing observations.
+For either single-place inspection, extract only the exact saved place name as goal and pass the same name
 to search_memory. If no exact saved place exists, report it and do not move.
 start_navigation_task returns a fresh image and observation_id; it does not search or move.
 For explicit relative movement, call move_relative with no arguments once per user-requested step.

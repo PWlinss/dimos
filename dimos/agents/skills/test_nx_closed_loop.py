@@ -3954,3 +3954,130 @@ def test_confirmed_front_arrival_can_be_saved_in_a_separate_turn(monkeypatch: An
     assert skill.remember_current_observation()["status"] == "completed"
     assert skill._task.evidence_flags() == {"arrived": True, "observed": True, "saved": True}
     assert len(skill._spatial_memory.saved_observations) == 1
+
+
+@pytest.mark.parametrize("fault", ["ok", "no_scan", "sparse", "no_anchor", "residual", "far", "blocked"])
+def test_wider_stationary_view_requires_scan_evidence_and_two_images(fault: str) -> None:
+    skill = _drawer_depth_failure()
+    task = skill._task
+    row = _stationary_projection()
+    distance = 1.61 if fault == "far" else 1.48
+    row["target_odom"][0] = row["target_distance"] = row["standoff"] = distance
+    row["view_checks"].update(
+        scan_windows=0 if fault == "no_scan" else 2,
+        scan_panel_cells=11 if fault == "sparse" else 55,
+        scan_anchors=0 if fault == "no_anchor" else 2,
+        scan_panel_residual_mm=46 if fault == "residual" else 31,
+        sight_occupied=int(fault == "blocked"),
+    )
+    skill._visual_goal.locate_visual_goal = lambda *_: row
+    with patch("dimos.agents.skills.site_inspection.classify_object",
+               return_value=("confirmed", "三层及把手")) as verify:
+        result = skill.invoke_context_skill(1, "navigate_to_visual_point", [task.observation_id, [0.5, 0.45]], {})
+    assert (result["status"] == "completed") == (fault == "ok")
+    assert verify.call_count == (2 if fault == "ok" else 0)
+    assert not skill._navigation_spec.goals and not skill._spatial_memory.saved_observations
+    assert not task.confirmed_arrival()
+
+
+@pytest.mark.parametrize("fault", [
+    "ok", "changed", "wrong_yaw", "stale", "unknown", "missing", "conflict", "cancel", "obstacle", "no_track", "context",
+])
+def test_drawer_perimeter_inspection_returns_and_reports(monkeypatch, tmp_path, fault):
+    import math
+    from dimos.agents.skills import drawer_patrol as dp
+
+    skill = _context_skill() if fault == "context" else _skill()
+    skill._expire_task = lambda _: None
+    skill._pit_patrol_timeout_sec = 60
+    skill._pit_patrol_max_steps = 60
+    skill._segment_timeout_sec = 2
+    skill._verifier_model = "mock"
+    skill._settle_search_pause = lambda *_: True
+    path = tmp_path / "survey.json"
+    path.write_text(json.dumps({
+        "frame_id": "odom", "scene_map": "scene", "target_name": "木质抽屉柜",
+        "boundary": [[1.5, -.4], [2.1, -.4], [2.1, .4], [1.5, .4]],
+        "clearance_m": 0.25, "robot_radius_m": 0.4, "margin_m": 0.6,
+    }))
+    monkeypatch.setenv("DIMOS_NX_PIT_BOUNDARY_FILE", str(path))
+    monkeypatch.setenv("DIMOS_NX_SCENE_MAP", "scene")
+    monkeypatch.setenv("DIMOS_NX_PIT_PERIMETER", "1")
+    if fault == "context":
+        assert skill.begin_context_turn(dp.COMMAND, 1, "a" * 64)["ok"]
+    else:
+        skill._last_human_input = dp.COMMAND
+    saved = SimpleNamespace(name=dp.SAVED, position=(0, 0, 0), rotation=(0, 0, 0.05),
+                            metadata={"coordinate_frame": "odom", "observation_id": "tag"}, location_id="loc")
+    skill._spatial_memory.exact_observation = lambda *_: None if fault == "missing" else saved
+    nav = skill._navigation_spec
+    dispatch = nav.set_goal
+
+    def move(goal, known_free_only, forbidden_boundary, footprint_radius_m, stop_on_blocked):
+        assert known_free_only and stop_on_blocked and forbidden_boundary and footprint_radius_m >= .4
+        if fault == "obstacle" and nav.goals:
+            return False
+        if fault != "no_track":
+            p = skill._latest_odom.position
+            for k in range(1, 11):
+                x = p.x + (goal.position.x - p.x) * k / 10
+                y = p.y + (goal.position.y - p.y) * k / 10
+                skill._on_odom(PoseStamped(frame_id="odom", position=Vector3(x, y, 0),
+                                            orientation=goal.orientation, ts=time.time() + k * .001))
+        return dispatch(goal, known_free_only)
+
+    nav.set_goal = move
+    stamp = time.time()
+
+    def capture(*args):
+        skill._latest_image_received_monotonic = time.monotonic()
+        return FakeImage(stamp if fault == "stale" else stamp + len(nav.goals) * .0001)
+
+    skill._wait_for_post_result_image = capture
+    skill._tf = SimpleNamespace(get=lambda *a, **kw: SimpleNamespace(
+        translation=skill._latest_odom.position,
+        rotation=Quaternion.from_euler(Vector3(0, 0, 1)) if fault == "wrong_yaw" else skill._latest_odom.orientation,
+    ))
+
+    def inspect(model, image):
+        index = skill._task.perimeter_index
+        if fault == "changed":
+            saved.location_id = "replaced"
+        if fault == "cancel":
+            skill._on_human_input("停止")
+        if fault == "unknown" and index == 9:
+            raise ValueError("vision unavailable")
+        if index in (0, 9):
+            middle = "关闭" if fault == "conflict" and index == 0 else "打开"
+            return dp.Reading("正面", ("关闭", middle, "关闭"), "抽屉前板")
+        return dp.Reading("背面" if index == 4 else "侧面", ("未知", "未知", "未知"), "看不清正面")
+
+    monkeypatch.setattr(dp, "inspect_drawers", inspect)
+    result = (skill.invoke_context_skill(1, "start_pit_perimeter", [], {}) if fault == "context"
+              else skill.start_pit_perimeter())
+    if fault == "missing":
+        assert "唯一" in result and not nav.goals
+        return
+    assert result["__dimos_yield_segment__"]
+    assert skill._task.finished.wait(5)
+    task = skill._task
+    if fault in ("changed", "wrong_yaw", "cancel", "obstacle", "stale"):
+        assert task.phase != "completed"
+        assert len(nav.goals) == (3 if fault == "stale" else 1)
+        return
+    assert skill._agent_spec.event.wait(1)
+    if fault == "no_track":
+        assert task.phase == "failed" and len(nav.goals) == 9
+        assert "未能验证完整绕行" in task.last_result["reason"]
+        return
+    assert len(nav.goals) == 10 and task.perimeter_index == 10
+    assert set(task.drawer_lap.readings) == {0, 2, 4, 6, 9}
+    for goal in nav.goals[:-1]:
+        target_yaw = math.atan2(-goal.position.y, 1.8 - goal.position.x)
+        assert abs(math.remainder(goal.orientation.to_euler().z - target_yaw, math.tau)) < .001
+    assert nav.goals[-1].position.x == nav.goals[-1].position.y == 0
+    assert nav.goals[-1].orientation.to_euler().z == pytest.approx(.05)
+    assert (task.phase == "completed") == (fault in ("ok", "context"))
+    reason = task.last_result["reason"]
+    assert "返回" in reason and "第4面" in reason
+    assert {"ok": "中层打开", "context": "中层打开", "unknown": "状态未知", "conflict": "不一致"}[fault] in reason

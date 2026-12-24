@@ -947,6 +947,24 @@ class SpatialMemory(Module):
         return True
 
     @rpc
+    def exact_observation(self, name: str, scope: str) -> RobotLocation | None:
+        """Read a unique verified observation in the same scene without semantic fallback."""
+        with self._process_lock:
+            if not scope or scope != self._task_events.scope:
+                return None
+            rows = self.vector_db.location_collection.get(
+                where={"location_name": name}, include=["metadatas"]
+            ).get("metadatas") or []
+            if len(rows) != 1:
+                return None
+            row = rows[0]
+            if (not row or row.get("location_name") != name or not row.get("observation_id")
+                    or not row.get("coordinate_frame") or not row.get("location_id")
+                    or any(type(row.get(k)) not in (int, float) for k in ("pos_x", "pos_y", "rot_z"))):
+                return None
+            return RobotLocation.from_vector_metadata(row)
+
+    @rpc
     def query_tagged_location(self, query: str) -> RobotLocation | None:
         location, semantic_distance = self.vector_db.query_tagged_location(query)
         if semantic_distance < 0.3:
