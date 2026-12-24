@@ -112,6 +112,7 @@ class _ContextTurn:
     segments: set[tuple[str, str]] = field(default_factory=set)
     started: float = field(default_factory=time.monotonic)
     require_search: bool = False
+    require_observation_save: bool = False
     view_question: str = ""
     corrections: int = 0
 
@@ -150,6 +151,7 @@ class Agent(Module[AgentConfig]):
         self._begin_context_turn: Callable[[str, int, str], dict[str, Any]] | None = None
         self._fail_search: Callable[[int], bool] | None = None
         self._live_view_tool: StructuredTool | None = None
+        self._observation_save_tool: StructuredTool | None = None
         self._context_turn: _ContextTurn | None = None
         self._conversations: OrderedDict[tuple[str, str], _Conversation] = OrderedDict()
         self._thread = Thread(
@@ -254,6 +256,9 @@ class Agent(Module[AgentConfig]):
             if self.config.context_memory_enabled:
                 self._live_view_tool = next(
                     (tool for tool in tools if tool.name == "inspect_current_view"), None
+                )
+                self._observation_save_tool = next(
+                    (tool for tool in tools if tool.name == "remember_current_observation"), None
                 )
             self._state_graph = create_agent(
                 model=model,
@@ -365,6 +370,7 @@ class Agent(Module[AgentConfig]):
             scene = facts.get("scene")
             turn.scene = scene if isinstance(scene, str) else ""
             turn.require_search = prepared.get("require_search") is True
+            turn.require_observation_save = prepared.get("require_observation_save") is True
             if isinstance(prepared.get("view_question"), str):
                 turn.view_question = prepared["view_question"]
             trace("context", turn.owner, generation, scene=turn.scene,
@@ -574,6 +580,28 @@ class Agent(Module[AgentConfig]):
                 if self._turn_cancel.is_set():
                     self._turn_task.cancel()
             try:
+                if use_context and turn and turn.require_observation_save and is_user:
+                    # A list of names cannot prove that an observation was verified and saved.
+                    status, reply = "failed", "观察点保存工具不可用，未确认保存。"
+                    if self._observation_save_tool is not None:
+                        answer = await self._observation_save_tool.ainvoke({})
+                        if isinstance(answer, str) and answer.strip():
+                            try:
+                                payload = json.loads(answer)
+                            except ValueError:
+                                payload = None
+                            if isinstance(payload, dict) and _is_terminal_payload(payload):
+                                status = str(payload.get("status", "failed"))
+                                reply = str(payload.get("message") or "未确认保存。")
+                            else:
+                                reply = answer
+                    with self._cancel_lock:
+                        if self._turn_cancel.is_set() or turn.generation != self._input_generation:
+                            return
+                        terminal = True
+                        self._finish_context_locked(reply, status)
+                        self._emit_message(AIMessage(content=reply))
+                    return
                 if use_context and turn and turn.view_question and is_user:
                     # Do not ask a second model to reconstruct a live view from recent dialogue.
                     answer = None

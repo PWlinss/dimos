@@ -15,6 +15,8 @@ from dimos.navigation.pit_perimeter import safe_path
 
 COMMAND = "绕「木质抽屉柜」外围巡检一圈，检查三层抽屉开合，回到「木质抽屉柜观察点」"
 SAVED = "木质抽屉柜观察点"
+REVIEW = f"原地复核并保存「{SAVED}」"
+FRONT_VIEW = "正对木质抽屉柜，完整看清上中下三层抽屉、各自把手和面板边缘，能判断开合。"
 
 
 @dataclass(frozen=True)

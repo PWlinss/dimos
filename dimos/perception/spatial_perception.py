@@ -19,6 +19,7 @@ Spatial Memory module for creating a semantic map of the environment.
 import base64
 from datetime import datetime
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -945,6 +946,41 @@ class SpatialMemory(Module):
             logger.exception("Could not save named observation")
             return False
         return True
+
+    @rpc
+    def save_reviewed_observation(self, location: RobotLocation, scope: str) -> str:
+        """Insert a verified view or attach its evidence to one co-located plain tag."""
+        with self._process_lock:
+            meta = location.metadata
+            if (not scope or scope != self._task_events.scope or not location.name
+                    or not meta.get("coordinate_frame") or not meta.get("observation_id")
+                    or not meta.get("evidence") or not meta.get("image_ts")
+                    or not all(math.isfinite(v) for v in (*location.position, *location.rotation))):
+                return "invalid"
+            collection = self.vector_db.location_collection
+            result = collection.get(where={"location_name": location.name}, include=["metadatas"])
+            ids, rows = result["ids"], result["metadatas"]
+            if ids == [] and rows == []:
+                self.vector_db.tag_location(location)
+                return "created"
+            if len(ids) != 1 or len(rows) != 1:
+                return "ambiguous"
+            row = rows[0]
+            if (row.get("location_id") != ids[0] or row.get("location_name") != location.name
+                    or row.get("coordinate_frame") != meta["coordinate_frame"]):
+                return "invalid"
+            if row.get("observation_id"):
+                return "verified"
+            x, y, yaw = (row.get(key) for key in ("pos_x", "pos_y", "rot_z"))
+            if (not all(type(v) in (int, float) and math.isfinite(v) for v in (x, y, yaw))
+                    or math.hypot(x - location.position[0], y - location.position[1]) > 0.10
+                    or abs(math.remainder(yaw - location.rotation[2], math.tau)) > 0.10):
+                return "different_pose"
+            # Preserve the original identifier and name. Bind the view to the measured pose.
+            updated = location.to_vector_metadata()
+            updated["location_id"] = ids[0]
+            collection.update(ids=ids, metadatas=[updated])
+            return "upgraded"
 
     @rpc
     def exact_observation(self, name: str, scope: str) -> RobotLocation | None:

@@ -604,6 +604,44 @@ def test_context_progress_is_private_and_does_not_replace_the_active_turn() -> N
         web.stop()
 
 
+def test_plain_location_can_only_be_upgraded_with_matching_observation() -> None:
+    from dimos.types.robot_location import RobotLocation
+
+    memory = SpatialMemory.__new__(SpatialMemory)
+    memory._process_lock = RLock()
+    memory._task_events = SimpleNamespace(scope="room")
+    row = dict(location_name="cabinet", location_id="id1", pos_x=2., pos_y=3.,
+               rot_z=.1, coordinate_frame="odom")
+    rows = [row]
+
+    def update(ids, metadatas):
+        assert ids == ["id1"]
+        row.update(metadatas[0])
+
+    collection = SimpleNamespace(
+        get=lambda **_: {"ids": ["id1"] * len(rows), "metadatas": rows}, update=update
+    )
+    memory.vector_db = SimpleNamespace(location_collection=collection)
+    point = RobotLocation("cabinet", (2., 3., 0.), (0., 0., .1), metadata={
+        "coordinate_frame": "odom", "observation_id": "img", "image_ts": 1., "evidence": "front",
+    })
+    assert memory.exact_observation("cabinet", "room") is None
+    assert memory.save_reviewed_observation(point, "other") == "invalid"
+    rows.append(row)
+    assert memory.save_reviewed_observation(point, "room") == "ambiguous"
+    rows.pop()
+    row["pos_x"] = 1.
+    assert memory.save_reviewed_observation(point, "room") == "different_pose"
+    row["pos_x"] = 2.
+    row["rot_z"] = 1.
+    assert memory.save_reviewed_observation(point, "room") == "different_pose"
+    row["rot_z"] = .1
+    assert memory.save_reviewed_observation(point, "room") == "upgraded"
+    assert memory.save_reviewed_observation(point, "room") == "verified"
+    saved = memory.exact_observation("cabinet", "room")
+    assert saved and saved.location_id == "id1" and saved.metadata["observation_id"] == "img"
+
+
 def test_exact_observation_requires_unique_scoped_verified_tag():
     memory = SpatialMemory.__new__(SpatialMemory)
     memory._process_lock = RLock()

@@ -71,6 +71,7 @@ class SpatialMemorySpec(Spec, Protocol):
         self, robot_location: RobotLocation, expected_scope: str | None = None
     ) -> bool: ...
     def exact_observation(self, name: str, scope: str) -> RobotLocation | None: ...
+    def save_reviewed_observation(self, location: RobotLocation, scope: str) -> str: ...
     def get_task_memory_scope(self) -> str: ...
     def record_task_event(
         self, owner: str, event: dict[str, Any], expected_scope: str | None = None
@@ -742,6 +743,11 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             self._turn_fenced = False
             self._context_target = ""
             self._context_saved_pose = None
+            if command(text) == drawer_patrol.REVIEW:
+                self._context_action = "remember"
+            if self._context_action == "remember" and f"「{drawer_patrol.SAVED}」" in text:
+                return {"ok": True, "require_observation_save": True,
+                        "facts": {"scene": scene, "requested_action": "remember"}}
             if command(text) == "开始移动":
                 return {"ok": False, "error": "未启动导航。请在同一条指令中写明动作和目标，例如「重新寻找扫把」。"}
             if self._context_action == "direct" and (is_search_request(text) or view_subject(text)):
@@ -1309,7 +1315,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 return (place.position[0], place.position[1], place.rotation[2], place.location_id)
         except Exception:
             logging.getLogger(__name__).exception("Cannot read the cabinet observation")
-        raise ValueError("请确认本场景中有唯一、通过验收的木质抽屉柜观察点")
+        raise ValueError(f"缺少唯一且已验收的观察点。在正面停稳后单独发送“{drawer_patrol.REVIEW}”，不要重复标记地点")
 
     @skill
     def start_pit_perimeter(self) -> Any:
@@ -2048,8 +2054,6 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         self, task: _Task, image: Image, observation_id: str, result: dict[str, Any],
     ) -> str | dict[str, Any]:
         """Require a safe current viewpoint and two suitable images, never infer travel."""
-        from dimos.agents.skills.site_inspection import classify_object
-
         with self._task_lock:
             if (self._valid_task() is not task or task.phase != "observing" or task.segment_active
                     or task.observation_id != observation_id or task.observation is not image):
@@ -2078,6 +2082,14 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 return self._close_without_motion(task, "原地观察距离、朝向或地图检查未通过，未移动。")
             task.phase = "assessing"
             task.moved_during_assessment = False
+        return self._assess_stationary_pair(task, image, observation_id, anchor, distance, checks)
+
+    def _assess_stationary_pair(
+        self, task: _Task, image: Image, observation_id: str, anchor: dict[str, Any],
+        distance: float, checks: dict[str, Any],
+    ) -> str | dict[str, Any]:
+        from dimos.agents.skills.site_inspection import classify_object
+
         try:
             status, _ = classify_object(
                 self._verifier_model, image, task.query, view_requirement=task.view_requirement
@@ -4141,9 +4153,63 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             self._invalidate_callback(task.task_id)
             return f"Task {task.task_id} completed; verification={task.verification}."
 
+    def _review_drawer_station(self) -> Any:
+        """Verify the operator-positioned S in a surveyed scene. Never send a goal."""
+        from dimos.core.global_config import global_config
+
+        with self._task_lock:
+            if (command(self._last_human_input) != drawer_patrol.REVIEW
+                    or not self._context_memory_enabled or not self._context_owner
+                    or not self._context_turn_current() or self._context_action != "remember"
+                    or not self._context_scene or not self._scene_current(self._context_scene)
+                    or os.getenv("DIMOS_NX_PIT_PERIMETER") != "1"
+                    or not self._stationary_for_save() or self._odom_error()
+                    or (self._task and self._task.active)):
+                return "请在已加载四站配置的场景内停稳后原地复核，未移动、未保存。"
+            task = self._new_task("木质抽屉柜")
+            if task is None:
+                return "原地复核未启动。"
+            task.phase = "assessing"
+            task.observation_name = drawer_patrol.SAVED
+            task.view_requirement = drawer_patrol.FRONT_VIEW
+        image = self._wait_for_post_result_image(task.started, task.finished)
+        with self._task_lock:
+            if self._valid_task() is not task:
+                return "原地验收已取消。"
+            if image is None:
+                return self._close_without_motion(task, "无新画面，未保存。")
+            observation_id = self._freeze_observation(task, image)
+            pose = task.observation_pose
+            if not pose or not self._stationary_image_matches(task):
+                return self._close_without_motion(task, "缺少与画面同步的静止位姿，未保存。")
+            try:
+                data = json.loads(Path(os.environ["DIMOS_NX_PIT_BOUNDARY_FILE"]).read_text(encoding="utf-8"))
+                scene_map = os.getenv("DIMOS_NX_SCENE_MAP")
+                if (not isinstance(data, dict) or not scene_map or data.get("scene_map") != scene_map
+                        or data.get("frame_id") != self._goal_frame_id
+                        or data.get("target_name") != task.query or data.get("route_mode") != "recorded_stations"
+                        or "boundary" in data or "margin_m" in data):
+                    raise ValueError("四站配置与当前场景不符")
+                radius = data["robot_radius_m"]
+                if type(radius) not in (float, int) or not math.isfinite(radius) or radius <= 0:
+                    raise ValueError("旋转半径无效")
+                xy = pose["x"], pose["y"]
+                _, lap = drawer_patrol.plan_drawer_lap(
+                    task.context_scene, (*xy, pose["yaw"], observation_id), xy,
+                    data["stations"], data["cabinet_radius_m"],
+                    max(radius, global_config.robot_rotation_diameter / 2), data["clearance_m"],
+                )
+            except (KeyError, TypeError, ValueError, OverflowError, OSError) as exc:
+                return self._close_without_motion(task, f"无法验收当前正面站位，未保存。{exc}")
+        return self._assess_stationary_pair(
+            task, image, observation_id, pose, math.dist(xy, lap.center), {"surveyed_station": True}
+        )
+
     @skill
     def remember_current_observation(self) -> Any:
         """Reverify an arrived or independently validated stationary viewpoint without motion."""
+        if command(self._last_human_input) == drawer_patrol.REVIEW:
+            return self._review_drawer_station()
         with self._task_lock:
             previous = getattr(self, "_rememberable_task", None)
             if (not getattr(self, "_context_memory_enabled", False) or not self._context_turn_current()
@@ -4159,11 +4225,15 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             name = named.group(1).strip() if named else f"{previous.query}观察点"
             if not name:
                 return "请提供非空的观察点名称。"
+            if name == drawer_patrol.SAVED and previous.query != "木质抽屉柜":
+                return "上一轮目标与木质抽屉柜不符，未保存。"
             task = self._new_task(previous.query)
             if task is None:
                 return "当前任务已启动、取消或未确认停止。"
             task.observation_name = name
             task.view_requirement = previous.view_requirement
+            if name == drawer_patrol.SAVED:
+                task.view_requirement = drawer_patrol.FRONT_VIEW
             task.remembered_arrival = previous.confirmed_arrival()
             task.stationary_view = previous.stationary_view
             task.observation_pose = previous.observation_pose
@@ -4275,6 +4345,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 self._invalidate_callback(task.task_id)
                 return result
 
+            if in_place:
+                task.stationary_view = True
             location = RobotLocation(
                 name=task.observation_name,
                 position=(pose["x"], pose["y"], pose["z"]),
@@ -4282,10 +4354,21 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 metadata={"coordinate_frame": pose["frame_id"], "observation_id": observation_id,
                           "image_ts": image.ts, "evidence": evidence},
             )
+            reason = "请检查同名地点和记忆服务"
             try:
-                saved = self._spatial_memory.tag_location_if_absent(
-                    location, expected_scope=task.context_scene or None
-                )
+                if (location.name == drawer_patrol.SAVED and task.context_action == "remember"
+                        and task.query == "木质抽屉柜" and task.context_scene):
+                    outcome = self._spatial_memory.save_reviewed_observation(location, task.context_scene)
+                    saved = outcome in ("created", "upgraded")
+                    reason = {
+                        "verified": "已有验收记录，未覆盖",
+                        "ambiguous": "同名地点不唯一，未覆盖",
+                        "different_pose": "原地点和新位姿不一致，未覆盖",
+                    }.get(outcome, reason)
+                else:
+                    saved = self._spatial_memory.tag_location_if_absent(
+                        location, expected_scope=task.context_scene or None
+                    )
             except Exception as exc:
                 logging.getLogger(__name__).warning("Observation save RPC failed (%s)", type(exc).__name__)
                 saved = False
@@ -4303,7 +4386,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 }
                 result = f"已确认{task.query}并保存「{location.name}」。依据：{evidence}"
             else:
-                result = f"已确认{task.query}。依据：{evidence}。未确认保存「{location.name}」，请检查同名地点和记忆服务。"
+                result = f"已确认{task.query}。依据：{evidence}。未确认保存「{location.name}」，{reason}。"
             task.last_result = {**task.last_result, "terminal_reason": result, "saved": saved is True}
             self._record_terminal(task)
             self._invalidate_callback(task.task_id)

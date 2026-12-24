@@ -151,6 +151,24 @@ class ReplyGraph:
             yield {"node": {"messages": [msg]}}
 
 
+def test_explicit_observation_save_cannot_be_replaced_with_place_listing(scoped_agent) -> None:
+    from unittest.mock import AsyncMock
+
+    instance, published = scoped_agent
+    instance._begin_context_turn = lambda *_: {
+        "ok": True, "require_observation_save": True, "facts": {"scene": "west"},
+    }
+    call = AsyncMock(return_value=json.dumps({
+        "dimos_terminal": True, "status": "completed", "message": "已确认并保存",
+    }))
+    instance._observation_save_tool = SimpleNamespace(ainvoke=call)
+    assert instance.submit_context_turn("记住这里为「木质抽屉柜观察点」", "a" * 64, "sid")
+    graph = ReplyGraph([AIMessage(content="已有同名地点，无需重复保存")])
+    instance._process_message(graph, instance._message_queue.get_nowait())
+    call.assert_awaited_once_with({})
+    assert not graph.messages and published[-1].content == "已确认并保存"
+
+
 def test_unavailable_live_view_never_falls_back_to_dialogue(scoped_agent) -> None:
     instance, published = scoped_agent
     instance._begin_context_turn = lambda *_: {

@@ -98,6 +98,9 @@ class FakeSnapshot:
     def get_visualization_snapshot(self) -> dict[str, Any]:
         return {"locations": self.locations}
 
+    def save_reviewed_observation(self, location: Any, scope: str) -> str:
+        return "created" if self.tag_location_if_absent(location, scope) else "invalid"
+
     def tag_location_if_absent(self, robot_location: Any, expected_scope=None) -> bool:
         if expected_scope is not None and expected_scope != self.get_task_memory_scope():
             return False
@@ -3880,6 +3883,53 @@ def _stationary_projection() -> dict[str, Any]:
             "sight_occupied": 0, "sight_unknown": 0, "sight_outside": 0}}
 
 
+@pytest.mark.parametrize("fault", ["ok", "stale", "scene", "move", "duplicate", "uncertain", "yaw"])
+def test_named_drawer_review_never_commands_motion(monkeypatch, tmp_path, fault):
+    from dimos.agents.skills import drawer_patrol as dp
+
+    skill = _context_skill()
+    path = tmp_path / "survey.json"
+    path.write_text(json.dumps({
+        "frame_id": "odom", "scene_map": "scene", "target_name": "木质抽屉柜",
+        "route_mode": "recorded_stations", "cabinet_radius_m": .35,
+        "stations": [[.3, -1.5], [3.3, -1.5], [3.3, 1.5], [.3, 1.5]],
+        "clearance_m": .15, "robot_radius_m": .4,
+    }))
+    monkeypatch.setenv("DIMOS_NX_PIT_BOUNDARY_FILE", str(path))
+    monkeypatch.setenv("DIMOS_NX_SCENE_MAP", "scene")
+    monkeypatch.setenv("DIMOS_NX_PIT_PERIMETER", "1")
+    assert skill.begin_context_turn(dp.REVIEW, 1, "a" * 64)["require_observation_save"]
+    if fault == "stale":
+        skill._wait_for_post_result_image = lambda *_: FakeImage(time.time() - 40)
+    if fault == "yaw":
+        skill._latest_odom.orientation = Quaternion.from_euler(Vector3(0, 0, 1))
+    if fault == "duplicate":
+        skill._spatial_memory.save_reviewed_observation = lambda *_: "ambiguous"
+    stamps = []
+
+    def check(model, image, query, *, view_requirement):
+        assert "三层" in view_requirement and query == "木质抽屉柜"
+        stamps.append(image.ts)
+        if fault == "scene":
+            skill._spatial_memory.scene = "changed"
+        if fault == "move":
+            skill._latest_odom.position.x += .2
+        if fault == "uncertain" and len(stamps) == 2:
+            return "uncertain", "遮挡"
+        return "confirmed", "三层可见"
+
+    with patch("dimos.agents.skills.site_inspection.classify_object", side_effect=check):
+        result = skill.invoke_context_skill(1, "remember_current_observation", [], {})
+    assert not skill._navigation_spec.goals
+    assert (result["status"] == "completed") == (fault == "ok")
+    if fault == "ok":
+        assert len(set(stamps)) == 2
+        assert skill._task.evidence_flags() == {"saved": True, "observed": True, "arrived": False}
+        assert skill._spatial_memory.saved_observations[0].metadata["observation_id"]
+    else:
+        assert not skill._spatial_memory.saved_observations
+
+
 def test_stationary_view_then_explicit_save_has_no_planner_arrival() -> None:
     skill = _drawer_depth_failure()
     task = skill._task
@@ -3892,7 +3942,7 @@ def test_stationary_view_then_explicit_save_has_no_planner_arrival() -> None:
         assert task.evidence_flags() == {"arrived": False, "observed": True, "saved": False}
         assert not skill._spatial_memory.saved_observations and not skill._navigation_spec.goals
         assert task.stationary_view and not task.steps and not task.confirmed_arrival()
-        assert skill.begin_context_turn("记住这里为「木质抽屉柜观察点」", 2, "a" * 64)["ok"]
+        assert skill.begin_context_turn("记住这里为「木质抽屉柜观察点」", 2, "a" * 64)["require_observation_save"]
         assert skill.remember_current_observation()["status"] == "completed"
         assert len({c.args[1].ts for c in verify.call_args_list}) == 3
         assert all(c.kwargs.get("view_requirement") for c in verify.call_args_list)
