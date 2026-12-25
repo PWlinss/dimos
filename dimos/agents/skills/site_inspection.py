@@ -111,6 +111,25 @@ def classify_pit(model: str, image: Image) -> tuple[str, str]:
     return _parse_visual_classification(response.content)
 
 
+def visual_error_kind(exc: Exception) -> str:
+    """Classify provider failures without emitting request bodies, credentials or URLs."""
+    code = getattr(exc, "status_code", None)
+    kind = type(exc).__name__
+    if isinstance(exc, TimeoutError) or kind in ("APITimeoutError", "ReadTimeout", "ConnectTimeout") or code == 408:
+        return "timeout"
+    if code == 429 or kind == "RateLimitError":
+        return "rate_limit"
+    if code in (401, 403):
+        return "authorization"
+    if isinstance(code, int) and 500 <= code < 600:
+        return "server"
+    if isinstance(exc, ConnectionError) or kind in ("APIConnectionError", "ConnectError", "ReadError"):
+        return "connection"
+    if isinstance(exc, ValueError) and str(exc) == "invalid visual classification":
+        return "invalid_response"
+    return "unknown"
+
+
 def classify_object(
     model: str, image: Image, target: str, *, view_requirement: str = "", preview: bool = False,
     edge: str = "",
@@ -143,7 +162,8 @@ def classify_object(
         request["view_requirement"] = view_requirement
         prompt += (
             "额外输出布尔字段 view_suitable。仅当观察角度和要求的所有部件均能直接看清时为 true。"
-            "目标在远处、偏离视野、被遮挡而无法检查时填 false，在 evidence 说明具体不足。"
+            "目标在远处、偏离视野、被遮挡而无法检查时填 false。若确认目标但视角不合格，"
+            "evidence 必须具体写明哪一层或哪个部件看不清，或哪条观察要求未满足。"
         )
     response = llm.invoke([
         SystemMessage(content=prompt),
@@ -168,7 +188,9 @@ def _parse_visual_classification(content: object, *, require_view: bool = False)
         if status not in ("confirmed", "not_visible", "uncertain") or not isinstance(evidence, str) or not evidence.strip():
             raise ValueError("invalid classification")
         if require_view and status == "confirmed" and data.get("view_suitable") is not True:
-            return "uncertain", "观察条件未通过复核。" + evidence.strip()[:950]
+            if data.get("view_suitable") is False:
+                return "uncertain", "已识别目标，但正面观察条件未通过复核。" + evidence.strip()[:950]
+            return "uncertain", "已识别目标，但视觉服务未明确返回有效的观察条件判定，未通过复核。" + evidence.strip()[:950]
     except (TypeError, KeyError, ValueError) as exc:
         raise ValueError("invalid visual classification") from exc
     return status, evidence.strip()[:1000]

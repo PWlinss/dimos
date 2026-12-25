@@ -413,7 +413,10 @@ class GlobalPlanner(Resource):
                 distance = None
                 if odom is not None and goal is not None:
                     distance = math.hypot(odom.x - goal.x, odom.y - goal.y)
+                yaw_error = (angle_diff(goal.orientation.euler[2], odom.orientation.euler[2])
+                             if goal is not None and odom is not None else None)
                 logger.info("Known-free arrival check", reason=error or "confirmed",
+                            yaw_error_rad=yaw_error,
                             distance_m=distance, tolerance_m=self._goal_tolerance,
                             odom_age_s=now - self._odom_received, map_age_s=now - self._map_received)
                 if error:
@@ -509,6 +512,9 @@ class GlobalPlanner(Resource):
                 current_goal = self._current_goal
                 current_odom = self._current_odom
                 direct = self._direct
+                strict_heading = self._known_free_only and (
+                    self._global_config.planner_final_orientation_tolerance is not None
+                )
 
             if direct:
                 continue
@@ -518,8 +524,9 @@ class GlobalPlanner(Resource):
             final_tolerance = self._global_config.planner_final_orientation_tolerance
             if final_tolerance is None:
                 final_tolerance = self._rotation_tolerance
+            # A single monitor sample must not race the local zero-speed heading check.
             if (
-                math.hypot(
+                not strict_heading and math.hypot(
                     current_goal.position.x - current_odom.position.x,
                     current_goal.position.y - current_odom.position.y,
                 ) < self._goal_tolerance

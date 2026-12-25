@@ -258,7 +258,10 @@ def test_spatial_memory_visual_apis_are_bounded_read_only_and_locked() -> None:
                 ],
                 }
             assert include == ["metadatas", "documents"]
-            return {"ids": [], "metadatas": [], "documents": []}
+            return {"ids": ["s", "t"], "documents": ["S", "T"], "metadatas": [
+                {"location_id": "s", "location_name": "S", "rot_z": -.3, "observation_id": "frame1"},
+                {"location_id": "t", "location_name": "T"},
+            ]}
 
     class VectorDB:
         image_collection = Collection()
@@ -286,6 +289,8 @@ def test_spatial_memory_visual_apis_are_bounded_read_only_and_locked() -> None:
     results = memory.search_visualization("blue sofa")
 
     assert snapshot["stats"]["stored_frame_count"] == 2
+    assert [row["observation_verified"] for row in snapshot["locations"]] == [True, False]
+    assert snapshot["locations"][0]["yaw_rad"] == -.3
     assert [record["id"] for record in snapshot["records"]] == ["new", "old"]
     assert all(record["thumbnail"] is None for record in snapshot["records"])
     assert len(results) == 3 and results[0]["similarity"] == 1.0
@@ -636,10 +641,27 @@ def test_plain_location_can_only_be_upgraded_with_matching_observation() -> None
     row["rot_z"] = 1.
     assert memory.save_reviewed_observation(point, "room") == "different_pose"
     row["rot_z"] = .1
+    collection.update = lambda **_: None
+    assert memory.save_reviewed_observation(point, "room") == "unconfirmed"
+    def rounded_update(ids, metadatas):
+        import math
+
+        update(ids, metadatas)
+        row["timestamp"] = math.nextafter(row["timestamp"], 0.0)
+
+    collection.update = rounded_update
     assert memory.save_reviewed_observation(point, "room") == "upgraded"
+    timestamp = row["timestamp"]
+    row["timestamp"] += .01
+    assert memory._confirm_observation_write(point, "id1", "upgraded") == "unconfirmed"
+    row["timestamp"] = timestamp
     assert memory.save_reviewed_observation(point, "room") == "verified"
     saved = memory.exact_observation("cabinet", "room")
     assert saved and saved.location_id == "id1" and saved.metadata["observation_id"] == "img"
+    row["pos_y"] += .2
+    assert memory.save_reviewed_observation(point, "room") == "different_pose"
+    row["location_id"] = "wrong_id"
+    assert memory.exact_observation("cabinet", "room") is None
 
 
 def test_exact_observation_requires_unique_scoped_verified_tag():
@@ -649,7 +671,7 @@ def test_exact_observation_requires_unique_scoped_verified_tag():
     row = dict(location_name="cabinet", location_id="id1", observation_id="img",
                pos_x=2.0, pos_y=3.0, rot_z=.1, coordinate_frame="odom")
     rows = [row]
-    collection = SimpleNamespace(get=lambda **_: {"metadatas": rows})
+    collection = SimpleNamespace(get=lambda **_: {"metadatas": rows, "ids": ["id1"] * len(rows)})
     memory.vector_db = SimpleNamespace(location_collection=collection)
     assert memory.exact_observation("cabinet", "room").rotation[2] == .1
     assert memory.exact_observation("cabinet", "other") is None
@@ -659,3 +681,40 @@ def test_exact_observation_requires_unique_scoped_verified_tag():
     rows.pop()
     del row["observation_id"]
     assert memory.exact_observation("cabinet", "room") is None
+
+
+def test_reviewed_drawer_roundtrip_in_local_chroma() -> None:
+    import uuid
+
+    import chromadb
+    from chromadb.config import Settings
+
+    from dimos.types.robot_location import RobotLocation
+
+    db = chromadb.EphemeralClient(settings=Settings(anonymized_telemetry=False))
+    collection = db.create_collection(name="test-drawer-" + uuid.uuid4().hex, embedding_function=None)
+    memory = SpatialMemory.__new__(SpatialMemory)
+    memory._process_lock = RLock()
+    memory._task_events = SimpleNamespace(scope="room")
+
+    def store(location):
+        collection.add(ids=[location.location_id], embeddings=[[1., 0.]],
+                       documents=[location.name], metadatas=[location.to_vector_metadata()])
+
+    memory.vector_db = SimpleNamespace(location_collection=collection, tag_location=store)
+    try:
+        for name, expected in (("木质抽屉柜观察点", "upgraded"), ("新站", "created")):
+            point = RobotLocation(name, (-.14607, -.56265, .303425), (0., 0., -.2925),
+                                  metadata={"coordinate_frame": "odom"})
+            old_id = point.location_id
+            if expected == "upgraded":
+                store(point)
+                point.location_id = "new"
+            point.metadata.update(observation_id="frame", image_ts=1798121976.234, evidence="看清三层")
+            assert memory.save_reviewed_observation(point, "room") == expected
+            saved = memory.exact_observation(name, "room")
+            assert saved and saved.location_id == old_id and saved.metadata["observation_id"] == "frame"
+            assert memory.save_reviewed_observation(point, "room") == "verified"
+        assert collection.count() == 2
+    finally:
+        db.delete_collection(collection.name)

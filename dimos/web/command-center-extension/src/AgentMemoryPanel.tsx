@@ -192,7 +192,13 @@ export default function AgentMemoryPanel(props: Props): React.ReactElement {
           {locations.map((location) => <article className="memory-card memory-location" key={`location-${location.id}`}>
             <strong>地点 · {location.name}</strong><time>{timeLabel(location.timestamp)}</time>
             <span>{location.coordinate_frame} · ({location.position.x.toFixed(2)}, {location.position.y.toFixed(2)}, {location.position.z.toFixed(2)})</span>
-            <small>命名观察位置，不代表物体的 3D 位置</small>
+            <small>
+              {location.observation_verified === true ? "有观察验收记录" :
+                location.observation_verified === false ? "普通地点 · 未验收" : "验收状态未知"}
+              {typeof location.yaw_rad === "number" && Number.isFinite(location.yaw_rad) &&
+                ` · 保存朝向 ${(location.yaw_rad * 180 / Math.PI).toFixed(1)}°`}
+            </small>
+            <small>坐标为保存时的机身位置</small>
           </article>)}
         </div>}
       </div>}

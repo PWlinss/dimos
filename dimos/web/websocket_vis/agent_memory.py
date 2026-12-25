@@ -40,6 +40,7 @@ from dimos.core.module import ModuleConfig
 from dimos.core.stream import In, Out
 from dimos.msgs.sensor_msgs import Image
 from dimos.spec.utils import Spec
+from dimos.types.spatial_snapshot import MemoryLocation, MemoryRecord, MemorySnapshot, Position
 from dimos.web.websocket_vis.nx_motion_gate import NXMotionGate, authorize_gate_token
 from dimos.web.websocket_vis.posture_state import read_posture_state
 from dimos.web.websocket_vis.websocket_vis_module import WebsocketVisModule
@@ -47,36 +48,6 @@ from dimos.web.websocket_vis.websocket_vis_module import WebsocketVisModule
 _logger = logging.getLogger(__name__)
 _POSTURE_UDP_ADDRESS = ("127.0.0.1", 39101)
 _POSTURE_ACTION_INTERVAL_SEC = 2.0
-
-
-class Position(TypedDict):
-    x: float
-    y: float
-    z: float
-
-
-class MemoryRecord(TypedDict):
-    id: str
-    timestamp: float
-    coordinate_frame: str
-    position: Position
-    thumbnail: str | None
-    similarity: float | None
-    label: str | None
-
-
-class MemoryLocation(TypedDict):
-    id: str
-    name: str
-    position: Position
-    coordinate_frame: str
-    timestamp: float
-
-
-class MemorySnapshot(TypedDict):
-    stats: dict[str, int]
-    records: list[MemoryRecord]
-    locations: list[MemoryLocation]
 
 
 class SpatialVisualizationSpec(Spec, Protocol):
@@ -591,6 +562,8 @@ __all__ = [
     "AgentMemoryWebConfig",
     "ChatMessage",
     "ContextTurnAgentSpec",
+    "MemoryLocation",
+    "Position",
     "MemoryRecord",
     "MemorySnapshot",
     "NXAgentMemoryWebModule",

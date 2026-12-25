@@ -535,3 +535,15 @@ def test_drawer_panel_limits_single_protrusion(
     else:
         assert row["reason"] == "no_target_surface"
         assert row["depth_support"]["scan_nonplanar"] == 1
+
+
+@pytest.mark.parametrize("cost", [-1, 100, 60])
+def test_blocked_start_explains_why_reselecting_the_target_cannot_help(module_and_pose, cost):
+    module, pose, _, _ = module_and_pose
+    module._costmap.grid[20, 20] = cost
+    result = module.locate_visual_goal("drawer", .5, .5, NOW, 100, 100, pose, True)
+    checks = result["view_checks"]
+    assert not result["ok"] and checks["start_blocked"] == 1 and checks["astar_calls"] == 0
+    assert checks["start_unknown_cells"] == int(cost == -1)
+    assert checks["start_cost_cells"] == int(cost > 0)
+    assert checks["start_outside_cells"] == 0

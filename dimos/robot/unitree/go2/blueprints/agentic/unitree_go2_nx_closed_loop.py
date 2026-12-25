@@ -20,7 +20,7 @@ import base64
 from math import radians
 import os
 import tempfile
-from typing import Protocol
+from typing import Any, Protocol
 
 from dimos.agents.agent import agent
 from dimos.agents.nx_trace import trace
@@ -56,7 +56,7 @@ from dimos.web.websocket_vis.websocket_vis_module import WebsocketVisModule
 
 class ClosedLoopStopSpec(Spec, Protocol):
     def stop_navigation(self) -> str: ...
-    def get_navigation_snapshot(self) -> dict: ...
+    def get_navigation_snapshot(self) -> dict[str, Any]: ...
     def fence_agent_turn(self) -> None: ...
     def cancel_agent_navigation(self) -> None: ...
     def prepare_agent_turn(self) -> None: ...
@@ -67,7 +67,7 @@ class AgentCancelSpec(Spec, Protocol):
 
 
 class PrivateNavigationSnapshotSpec(Spec, Protocol):
-    def get_private_navigation_snapshot(self, owner: str) -> dict: ...
+    def get_private_navigation_snapshot(self, owner: str) -> dict[str, Any]: ...
 
 
 class SceneMapSpec(Spec, Protocol):
@@ -334,6 +334,7 @@ Use the complete object description (including color and type) before the first 
 without the search verb, article, action, or save label. Keep inspection=False. Do not call
 recall_task_history. If needed, search_memory with the same exact goal only suggests viewpoints.
 For "保存名为「…」", finish_navigation_task handles verification and saving after full arrival.
+Never call or recommend tag_location for 木质抽屉柜观察点. Plain labels cannot authorize inspection.
 Never call tag_location to compensate for failed verification or an existing name.
 Never answer from history or with a promise. Use this task's new image. When arrival is requested,
 partial travel or initial visibility does not suffice. Use a reachable viewpoint, verify after

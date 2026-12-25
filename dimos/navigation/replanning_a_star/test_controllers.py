@@ -111,3 +111,19 @@ def test_final_heading_precision_and_speed() -> None:
     controller = planner._controller
     assert controller.advance(np.array([1.0, 0.0]), odom(0)).linear.x == pytest.approx(0.5)
     assert controller.advance(np.array([1.0, 0.0]), odom(0.5)).linear.x < 0.5
+
+
+def test_strict_heading_waits_for_distinct_settled_odom_before_arrival() -> None:
+    from dimos.msgs.nav_msgs import Path
+
+    config = GlobalConfig(planner_final_orientation_tolerance=np.deg2rad(8))
+    planner = LocalPlanner(config, NavigationMap(config), goal_tolerance=0.2)
+    planner._path = Path(poses=[PoseStamped(orientation=(0, 0, 0, 1))])
+    planner._require_settled_heading = True
+    planner._state = "final_rotation"
+    for stamp, degrees in [(1., 7), (1., 7), (1.1, 9.62), (1.2, 6), (1.4, 3), (1.55, 3.5)]:
+        half = np.deg2rad(degrees) / 2
+        planner._current_odom = PoseStamped(ts=stamp, orientation=(0, 0, np.sin(half), np.cos(half)))
+        cmd = planner._compute_final_rotation()
+        assert (cmd.angular.z == 0) == (degrees < 8)
+        assert (planner._state == "arrived") == (stamp == 1.55)

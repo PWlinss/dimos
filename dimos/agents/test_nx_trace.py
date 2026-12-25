@@ -159,3 +159,20 @@ def test_report_handles_legacy_missing_and_interleaved_evidence() -> None:
     latest = report(lines, last=1)
     assert "未见结束记录" in latest and "agent_busy" in latest and "old" not in latest
     assert "未找到匹配" in report(lines, session="unknown")
+
+
+def test_report_identifies_drawer_failures_without_counting_them_as_completion():
+    rows = [
+        dict(event="visual_rejected", attempt=dict(reason="no_target_surface", retry_hint=[.5, .4],
+             depth_support=dict(scan_nonplanar=1, scan_panel_residual_mm=63))),
+        dict(event="visual_rejected", attempt=dict(reason="observation_pose_not_free",
+             view_checks=dict(sight_near_target=10, sight_last_distance_mm=200))),
+        dict(event="progress_timeout", stalled=True),
+        dict(event="search_stopped_view", status="unavailable", error_kind="timeout"),
+        dict(event="drawer_inspection", station="D", view="侧面"),
+    ]
+    summary = report([json.dumps(dict(row, ts=i+1, session="ab", turn=8, task_id="t")).encode()
+                      for i, row in enumerate(rows)])
+    for detail in ("63 mm", "200 mm", "建议重新选点", "机身无明显响应", "timeout", "柜体站位 D·侧面"):
+        assert detail in summary
+    assert "已返回" not in summary

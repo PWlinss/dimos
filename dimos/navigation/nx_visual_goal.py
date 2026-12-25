@@ -453,11 +453,38 @@ def _panel_fit_supported(cells: int, residual_mm: float, outside_core: int) -> b
     )
 
 
+class _PanelProjection:
+    """Cache calibrated returns for one click and its bounded re-click proposals only."""
+
+    def __init__(
+        self, point: tuple[float, float], size: tuple[int, int], calibration: CameraCalibration,
+        pose: np.ndarray, maps: tuple[np.ndarray, np.ndarray],
+    ) -> None:
+        self.size, self.calibration, self.pose = size, calibration, pose
+        uv = np.asarray(point, dtype=float)
+        if uv.shape != (2,) or not np.all((uv >= 0) & (uv <= 1)):
+            raise VisualGoalError("invalid_normalized_point")
+        self.click = uv * (np.asarray(size) - 1)
+        floors = [local_floor_z(cloud, pose, calibration) for cloud in maps]
+        self.valid_floor = calibration.ground_z_base != 0 or all(f is not None for f in floors)
+        self.floor = max((f for f in floors if f is not None), default=None)
+        self.cache: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+
+    def get(self, cloud: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        if id(cloud) not in self.cache:
+            xyz, depth, px = project_points(
+                cloud, self.size, self.calibration, self.pose, include_ground=True
+            )
+            # 32 px maximum re-click + 48 px foreground veto + rounding.
+            local = np.linalg.norm(px - self.click, axis=1) <= 81
+            above = above_floor_mask(xyz[local], self.pose, self.calibration, self.floor)
+            self.cache[id(cloud)] = xyz[local], depth[local], px[local], above
+        return self.cache[id(cloud)]
+
+
 def _scan_panel(
     point: tuple[float, float],
-    image_size: tuple[int, int],
-    calibration: CameraCalibration,
-    pose: np.ndarray,
+    projection: _PanelProjection,
     scans: tuple[np.ndarray, np.ndarray],
     maps: tuple[np.ndarray, np.ndarray],
     checks: dict[str, int],
@@ -470,23 +497,21 @@ def _scan_panel(
     uv = np.asarray(point, dtype=float)
     if uv.shape != (2,) or not np.all((uv >= 0) & (uv <= 1)):
         raise VisualGoalError("invalid_normalized_point")
+    image_size, pose = projection.size, projection.pose
     click = uv * (np.asarray(image_size) - 1)
-    floors = [local_floor_z(cloud, pose, calibration) for cloud in maps]
-    if calibration.ground_z_base == 0 and any(f is None for f in floors):
+    if not projection.valid_floor:
         return None
-    floor = max((f for f in floors if f is not None), default=None)
     radius = min(36.0, min(image_size) * 0.10)
     patches = []
     depths = []
     for scan in scans:
         try:
-            xyz, z, pixels = project_points(scan, image_size, calibration, pose, include_ground=True)
+            xyz, z, pixels, above = projection.get(scan)
         except VisualGoalError as exc:
             if exc.reason in ("no_point_cloud", "no_projectable_points"):
                 return None
             raise
         dist = np.linalg.norm(pixels - click, axis=1)
-        above = above_floor_mask(xyz, pose, calibration, floor)
         central = np.flatnonzero(dist <= 4)
         if len(central) and not above[central[np.argmin(z[central])]]:
             raise VisualGoalError("no_target_surface", scan_floor_click=1)
@@ -508,7 +533,8 @@ def _scan_panel(
     if abs(depths[0] - depths[1]) > 0.06:
         raise VisualGoalError("no_target_surface", scan_shift_m=abs(depths[0] - depths[1]))
 
-    xyz = np.vstack(patches)
+    measured = np.vstack(patches)
+    xyz = measured
     # A single laser line, many duplicate returns, or two disconnected edges
     # cannot establish a face. Weight spatial cells equally.
     _, first = np.unique(np.floor(xyz / 0.025), axis=0, return_index=True)
@@ -554,9 +580,8 @@ def _scan_panel(
     order = np.argsort(residual + 0.12 * np.linalg.norm(candidates - center, axis=1))
     regions = []
     for cloud in maps:
-        pts, z, pixels = project_points(cloud, image_size, calibration, pose, include_ground=True)
+        pts, z, pixels, above = projection.get(cloud)
         dist = np.linalg.norm(pixels - click, axis=1)
-        above = above_floor_mask(pts, pose, calibration, floor)
         core_indices = np.flatnonzero(dist <= 4)
         if len(core_indices):
             closest = core_indices[np.argmin(z[core_indices])]
@@ -569,8 +594,17 @@ def _scan_panel(
     anchors: list[np.ndarray] = []
     # Preserve the original four spread-out choices. Then fill gaps with
     # measured points on the same patch. Never shift a ray into empty space.
-    for spacing, cap in ((0.030, 4), (0.015, _PANEL_MAX_ANCHORS)):
-        for target in candidates[order]:
+    # Voxel deduplication is for plane fitting. The first return in a voxel
+    # need not be the best measured ray. Fill unused slots from both windows
+    # without counting repeated returns as additional fit or map evidence.
+    on_face = measured[(np.linalg.norm(measured - center, axis=1) <= 0.13)
+                       & (np.abs((measured[:, :2] - center[:2]) @ normal) <= _PANEL_CORE_MM / 1000)]
+    extra = on_face[np.argsort((on_face[:, :2] - center[:2]) @ normal, kind="stable")]
+    for pool, spacing, cap in ((candidates[order], 0.030, 4), (candidates[order], 0.015, _PANEL_MAX_ANCHORS),
+                               (extra, 0.010, _PANEL_MAX_ANCHORS)):
+        if len(anchors) >= cap:
+            continue
+        for target in pool:
             if anchors and np.linalg.norm(target - anchors[0]) > _DEPTH_TOLERANCE_M:
                 continue
             if any(np.linalg.norm(target[:2] - a[:2]) < spacing for a in anchors):
@@ -593,6 +627,43 @@ def _scan_panel(
     checks["scan_panel_residual_mm"] = math.ceil(residual_mm)
     checks["scan_panel_outliers"] = outside_core
     return np.asarray(anchors)
+
+
+def _panel_retry_hint(
+    projection: _PanelProjection, scans: tuple[np.ndarray, np.ndarray], maps: tuple[np.ndarray, np.ndarray],
+) -> tuple[float, float] | None:
+    """Bounded search for a nearby measured pixel with independent scan and map support."""
+    scale = np.asarray(projection.size) - 1
+    radius = min(32.0, min(projection.size) * 0.09)
+    xyz, z, pixels, above = projection.get(scans[-1])
+    offsets = pixels - projection.click
+    distance = np.linalg.norm(offsets, axis=1)
+    core = np.flatnonzero(distance <= min(10, radius / 2))
+    if not len(core):
+        return None
+    seed = xyz[core[np.argmin(z[core])]]
+    eligible = (above & (distance >= 6) & (distance <= radius)
+                & (np.linalg.norm(xyz - seed, axis=1) <= _DEPTH_TOLERANCE_M))
+    # Probe at most one measured pixel in each direction. No inferred depth,
+    # background substitution, weakening of the original fit, or A* calls.
+    for direction in ((0, -1), (-1, 0), (1, 0), (0, 1)):
+        candidates = np.flatnonzero(eligible & (offsets @ direction > 0.7 * distance))
+        if not len(candidates):
+            continue
+        idx = candidates[np.argmin(np.linalg.norm(
+            offsets[candidates] - np.asarray(direction) * radius * 0.75, axis=1
+        ))]
+        uv = tuple(float(v) for v in np.round(pixels[idx] / scale, 4))
+        if not all(0 < v < 1 for v in uv):
+            continue
+        proposal = (uv[0], uv[1])
+        try:
+            face = _scan_panel(proposal, projection, scans, maps, {})
+        except VisualGoalError:
+            continue
+        if face is not None and np.linalg.norm(face[0] - seed) <= _DEPTH_TOLERANCE_M:
+            return proposal
+    return None
 
 
 def stationary_view_limit(minimum: float, checks: dict[str, int]) -> float:
@@ -631,7 +702,16 @@ def resolve_visual_goal(
     checks = diagnostics if diagnostics is not None else {}
     face = None
     if scans is not None and previous_cloud is not None:
-        face = _scan_panel(*args, scans, (points_odom, previous_cloud), checks)
+        maps = (points_odom, previous_cloud)
+        projection = _PanelProjection(*args, maps)
+        try:
+            face = _scan_panel(point, projection, scans, maps, checks)
+        except VisualGoalError as exc:
+            if exc.diagnostics.get("scan_nonplanar") or exc.diagnostics.get("scan_map_disagreement"):
+                # Only suggest a re-click. The rejected projection never becomes a goal.
+                # The caller must verify the new pixel visually and resubmit it.
+                exc.retry_hint = _panel_retry_hint(projection, scans, maps)
+            raise
     if face is None:
         surface = select_visual_surface(*args, points_odom, panel=previous_cloud is not None)
         target = np.median(surface, axis=0)

@@ -55,7 +55,29 @@ def _describe(rows: list[Row]) -> list[str]:
     for row in rows:
         event = row["event"]
         if event == "visual_rejected" and isinstance(row.get("attempt"), dict):
-            hints[_label(row["attempt"].get("reason"))] += 1
+            attempt = row["attempt"]
+            hints[_label(attempt.get("reason"))] += 1
+            depth, checks = attempt.get("depth_support"), attempt.get("view_checks")
+            if isinstance(depth, dict):
+                for key in ("scan_nonplanar", "scan_map_disagreement", "scan_foreground",
+                            "scan_floor_click", "map_floor_click", "nearer_points"):
+                    if depth.get(key):
+                        hints[key] += 1
+                if type(depth.get("scan_panel_residual_mm")) is int:
+                    hints[f"拟合残差 {depth['scan_panel_residual_mm']} mm"] += 1
+            if isinstance(checks, dict):
+                if checks.get("start_blocked"):
+                    hints["起点净空不足"] += 1
+                if checks.get("sight_near_target") and type(checks.get("sight_last_distance_mm")) is int:
+                    hints[f"末条阻塞距目标 {checks['sight_last_distance_mm']} mm"] += 1
+            if isinstance(attempt.get("retry_hint"), list):
+                hints["建议重新选点"] += 1
+        if event == "progress_timeout":
+            hints["无进展（机身无明显响应）" if row.get("stalled") else "无进展"] += 1
+        if event == "search_stopped_view" and row.get("status") == "unavailable":
+            hints[f"静止视觉不可用({_label(row.get('error_kind'))})"] += 1
+        if event == "drawer_inspection":
+            hints[f"柜体站位 {_label(row.get('station'))}·{_label(row.get('view'))}"] += 1
         if event in {"tool_error", "feedback_error", "agent_error", "search_cleanup_error"}:
             hints[f"{event}({_label(row.get('error_type'))})"] += 1
         if event in {"search_correction", "stop_request", "visual_depth_refresh", "visual_viewpoint"}:

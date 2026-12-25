@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 import os
 import time
 import math
@@ -44,6 +45,7 @@ class ReplanningAStarPlanner(Module, NavigationInterface):
 
     _planner: GlobalPlanner
     _global_config: GlobalConfig
+    _last_velocity_state: str = ""
 
     def __init__(self, cfg: GlobalConfig = global_config) -> None:
         super().__init__()
@@ -115,6 +117,15 @@ class ReplanningAStarPlanner(Module, NavigationInterface):
                 vy = math.sin(yaw) * cmd.linear.x + math.cos(yaw) * cmd.linear.y
                 fresh = (all(math.isfinite(v) for v in (x, y, vx, vy, yaw))
                          and forbidden.distance(Point(x, y)) > 2 * math.hypot(vx, vy))
+            # A logged publish is not an acknowledgement from the ROS relay or Go2.
+            state = ("suppressed" if not fresh else "translate" if cmd.linear.x or cmd.linear.y
+                     else "rotate" if cmd.angular.z else "zero")
+            if state != self._last_velocity_state:
+                self._last_velocity_state = state
+                logging.getLogger(__name__).info(
+                    "Planner velocity output=%s requested_yaw=%.3f odom_age=%.3f map_age=%.3f",
+                    state, cmd.angular.z, now - self._planner._odom_received, now - self._planner._map_received,
+                )
             self.cmd_vel.publish(cmd if fresh else Twist())
 
     @rpc

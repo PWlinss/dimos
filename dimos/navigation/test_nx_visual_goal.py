@@ -338,3 +338,28 @@ def test_dense_panel_only_tries_extra_rays_for_near_target_hits(near_target: boo
         with pytest.raises(VisualGoalError, match="observation_pose_not_free"):
             solve_panel()
         assert len(tested) == 1
+
+
+def test_nonplanar_click_suggests_a_measured_reclick_without_dispatching(monkeypatch):
+    from dimos.navigation import nx_visual_goal as vg
+
+    cloud = np.array([[1.5, y, z] for y in np.arange(-.15, .16, .03)
+                      for z in np.arange(-.12, .30, .03)])
+    cloud = np.vstack((cloud, [1.425, 0., -.09]))
+    calls = []
+    original = vg.project_points
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(vg, "project_points", counted)
+    with pytest.raises(VisualGoalError) as rejected:
+        resolve_visual_goal(
+            (.5, .5), (100, 100), calibration(), np.eye(4), cloud, lambda *_: pytest.fail("footprint"),
+            lambda *_: pytest.fail("A*"), previous_cloud=cloud.copy(), scans=(cloud.copy(), cloud.copy()),
+            check_stationary=True,
+        )
+    assert rejected.value.diagnostics["scan_nonplanar"] == 1
+    assert rejected.value.retry_hint and rejected.value.retry_hint[1] < .5
+    assert len(calls) == 4

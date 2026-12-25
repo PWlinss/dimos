@@ -144,6 +144,8 @@ def view_subject(text: str) -> str:
     """Bind an explicit approach to its named object, excluding view and stop clauses."""
     request = command(text)
     match = re.match(r"^(?:(?:自主|自动|现在|再|重新|先)\s*){0,2}(?:移动到|靠近|接近|前往)", request)
+    if re.fullmatch(r"(?:(?:自主|自动|现在|再|重新|先)\s*){0,2}(?:靠近|接近)\s*(?:木质抽屉柜|「木质抽屉柜」)", request):
+        return "木质抽屉柜"
     if not match or not re.search(r"正面|巡检观察|看清.{0,16}(?:结构|把手|部件)|开合状态", request):
         return ""
     subject = re.split(r"[，,。；;！？!?\r\n]", request[match.end():], maxsplit=1)[0]

@@ -296,3 +296,20 @@ def test_cancel_blocks_send_until_navigation_cancelled() -> None:
         assert not web._cancel_pending
 
     asyncio.run(run())
+
+
+def test_nx_runtime_specs_match_rpc_annotations() -> None:
+    from dimos.agents.skills.nx_closed_loop import SpatialMemorySpec, VisualGoalSpec
+    from dimos.navigation.nx_visual_goal_module import NxVisualGoalModule
+    from dimos.robot.unitree.go2.blueprints.agentic.unitree_go2_nx_closed_loop import (
+        ClosedLoopStopSpec, PrivateNavigationSnapshotSpec,
+    )
+    from dimos.spec.utils import spec_annotation_compliance
+    from dimos.web.websocket_vis.agent_memory import SpatialVisualizationSpec
+
+    for module, spec in (
+        (SpatialMemory, SpatialMemorySpec), (SpatialMemory, SpatialVisualizationSpec),
+        (NxVisualGoalModule, VisualGoalSpec), (NXClosedLoopNavigationSkillContainer, ClosedLoopStopSpec),
+        (NXClosedLoopNavigationSkillContainer, PrivateNavigationSnapshotSpec),
+    ):
+        assert spec_annotation_compliance(module, spec), spec

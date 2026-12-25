@@ -8,6 +8,7 @@ import heapq
 import math
 import os
 import time
+from typing import Any
 
 import cv2
 import numpy as np
@@ -107,7 +108,7 @@ class NxVisualGoalModule(Module):
         self._costmap_updates += 1
 
     @rpc
-    def get_geometry_status(self) -> dict:
+    def get_geometry_status(self) -> dict[str, Any]:
         cloud, costmap = self._map, self._costmap
         now = time.time()
         def info(value, count):
@@ -122,7 +123,7 @@ class NxVisualGoalModule(Module):
 
     @rpc
     def frontier_candidates(self, x: float, y: float, pit_patrol: bool = False,
-                            excluded: list[list[float]] | None = None) -> dict:
+                            excluded: list[list[float]] | None = None) -> dict[str, Any]:
         """Return reachable observed viewpoints near frontier centroids; never publish goals."""
         costmap = self._costmap
         if costmap is None or costmap.frame_id != self.world_frame_id or not 0 <= time.time() - costmap.ts <= 3:
@@ -218,11 +219,11 @@ class NxVisualGoalModule(Module):
         image_ts: float,
         image_width: int,
         image_height: int,
-        capture_pose: dict,
+        capture_pose: dict[str, Any],
         search_views: bool = False,
         front_view: bool = False,
-    ) -> dict:
-        def fail(reason: str) -> dict:
+    ) -> dict[str, Any]:
+        def fail(reason: str) -> dict[str, Any]:
             return {"ok": False, "reason": reason}
 
         path = os.environ.get("DIMOS_NX_VISUAL_CALIBRATION", "")
@@ -355,6 +356,19 @@ class NxVisualGoalModule(Module):
                 "disconnected": 0, "astar_skipped": 0, "sight_near_target": 0,
                 "map_samples": 2 if front_view else 1,
             }
+            if search_views and diagnostics["start_blocked"]:
+                # Mirror known_free_blocked's square dilation including the outside border.
+                pad = math.ceil(radius / safe.resolution) + 2
+                row, col = grid_cell(*start)
+                patch = costmap.grid[max(0, row-pad):max(0, row+pad+1),
+                                     max(0, col-pad):max(0, col+pad+1)]
+                cells = (2 * pad + 1) ** 2
+                diagnostics.update(
+                    start_guard_cells=cells, start_guard_radius_mm=round(pad * safe.resolution * 1000),
+                    start_cost_cells=int(np.count_nonzero(patch > 0)),
+                    start_unknown_cells=int(np.count_nonzero(patch < 0)),
+                    start_outside_cells=cells - patch.size,
+                )
             components = None
 
             def reachable(x: float, y: float) -> bool:
@@ -426,6 +440,9 @@ class NxVisualGoalModule(Module):
                                 and floor_gradient(x + t * (tx - x), y + t * (ty - y), tx, ty)):
                             diagnostics["floor_gradient_samples"] = diagnostics.get("floor_gradient_samples", 0) + 1
                             continue
+                        diagnostics["sight_last_gx"] = gx
+                        diagnostics["sight_last_gy"] = gy
+                        diagnostics["sight_hits_total"] = diagnostics.get("sight_hits_total", 0) + 1
                         diagnostics["sight_last_cost"] = cost
                         diagnostics["sight_last_distance_mm"] = round(length * (1 - t) * 1000)
                         key = "sight_unknown" if cost < 0 else "sight_occupied"

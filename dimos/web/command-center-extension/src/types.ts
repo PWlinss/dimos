@@ -149,6 +149,8 @@ export interface MemoryRecord {
 
 export interface MemoryLocation {
   id: string;
+  observation_verified?: boolean;
+  yaw_rad?: number;
   name: string;
   position: MemoryPosition;
   coordinate_frame: string;

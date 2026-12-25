@@ -15,7 +15,6 @@
 
 from importlib import import_module, reload
 import inspect
-from pathlib import Path
 import pickle
 
 from dimos.constants import DIMOS_PROJECT_ROOT
@@ -538,7 +537,8 @@ def test_pusai_start_script_prefers_the_bridge_worktree_for_workers() -> None:
     script = (DIMOS_PROJECT_ROOT / "scripts/start_pusai_nx_bridge.sh").read_text()
     dds_config = (DIMOS_PROJECT_ROOT / "scripts/cyclonedds_pusai_nx.xml").read_text()
 
-    assert 'export PYTHONPATH="${DIMOS_WORKTREE}${PYTHONPATH:+:${PYTHONPATH}}"' in script
+    assert ('export PYTHONPATH="${DIMOS_WORKTREE}${DIMOS_EXTRA_PYTHONPATH:+:${DIMOS_EXTRA_PYTHONPATH}}'
+            '${PYTHONPATH:+:${PYTHONPATH}}"') in script
     assert 'export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp' in script
     assert 'export CYCLONEDDS_URI="${PUSAI_DDS_URI}"' in script
     assert 'verify_pusai_nx_data.py' in script
@@ -644,8 +644,11 @@ def test_nx_camera_source_publishes_jpeg_compressed_image_without_cv_bridge() ->
     assert "Gst.parse_launch" in source
     assert "jpegenc quality={self.jpeg_quality}" in source
     assert "payload=96,clock-rate=90000" in source
-    assert "framerate={self.target_fps}/1" not in source
-    assert "self.last_publish_time" in source
+    # Downsample decoded frames before scaling/JPEG; avoid a second Python limiter.
+    assert "videorate drop-only=true ! video/x-raw,framerate={self.target_fps}/1" in source
+    assert 'if self.target_fps > 0 else ""' in source
+    assert source.index("avdec_h264") < source.index("{rate}videoconvert") < source.index("jpegenc")
+    assert "self.last_publish_time" not in source
     assert 'msg.format = "jpeg"' in source
     assert "msg.data =" in source
 
@@ -897,7 +900,7 @@ def test_pusai_start_script_uses_isolated_topics_and_daemon_mode() -> None:
 
     assert "DIMOS_NX_LIDAR_TOPIC=/dimos/registered_scan" in script
     assert "DIMOS_NX_ODOM_TOPIC=/dimos/odom" in script
-    assert "DIMOS_NX_CMD_VEL_TOPIC=/dimos/cmd_vel" in script
+    assert 'export DIMOS_NX_CMD_VEL_TOPIC="${DIMOS_NX_CMD_VEL_TOPIC:-/dimos/cmd_vel}"' in script
     assert 'DIMOS_NX_COSTMAP_ALGO="${DIMOS_NX_COSTMAP_ALGO:-height_cost}"' in script
     assert 'DIMOS_NX_PLANNER_LINEAR_SPEED="${DIMOS_NX_PLANNER_LINEAR_SPEED:-0.4}"' in script
     assert 'DIMOS_NX_PLANNER_ANGULAR_SPEED="${DIMOS_NX_PLANNER_ANGULAR_SPEED:-0.55}"' in script

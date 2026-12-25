@@ -80,6 +80,8 @@ class LocalPlanner(Resource):
         self.navigation_costmap = Subject()
 
         self._pose_index = 0
+        self._settling_heading: tuple[float, float] | None = None
+        self._require_settled_heading = False
         self._lock = RLock()
         self._stop_planning_event = Event()
         self._state = "idle"
@@ -119,6 +121,10 @@ class LocalPlanner(Resource):
 
         with self._lock:
             self._path = path
+            self._require_settled_heading = (
+                known_free_only and self._global_config.planner_final_orientation_tolerance is not None
+            )
+            self._settling_heading = None
             self._path_clearance = PathClearance(
                 self._global_config, self._path, known_free_only, forbidden,
                 footprint_radius_m=footprint_radius_m,
@@ -270,6 +276,8 @@ class LocalPlanner(Resource):
             first_yaw = path.poses[0].orientation.euler[2]
             robot_yaw = current_odom.orientation.euler[2]
             initial_yaw_error = angle_diff(first_yaw, robot_yaw)
+            logger.info("Initial heading check", error_rad=float(initial_yaw_error),
+                        tolerance_rad=self._orientation_tolerance)
             self._controller.reset_yaw_error(initial_yaw_error)
             angle_in_tolerance = abs(initial_yaw_error) < self._orientation_tolerance
             if angle_in_tolerance:
@@ -432,11 +440,25 @@ class LocalPlanner(Resource):
         if final_tolerance is None:
             final_tolerance = self._orientation_tolerance
         if abs(yaw_error) < final_tolerance:
-            logger.info("Final rotation complete, goal reached")
+            if self._require_settled_heading:
+                # Send zero while the body settles. Never accept repeated reads
+                # of the same pose, or one in-tolerance sample during a turn.
+                stamp = current_odom.ts
+                previous = self._settling_heading
+                if (previous is None or stamp < previous[0]
+                        or abs(angle_diff(robot_yaw, previous[1])) > math.radians(1.5)):
+                    self._settling_heading = (stamp, robot_yaw)
+                    return Twist()
+                if not 0.12 <= stamp - previous[0] <= 0.5:
+                    if stamp - previous[0] > 0.5:
+                        self._settling_heading = (stamp, robot_yaw)
+                    return Twist()
+            logger.info("Final rotation complete, goal reached", yaw_error_rad=float(yaw_error))
             with self._lock:
                 self._change_state("arrived")
             return Twist()
 
+        self._settling_heading = None
         cmd = self._controller.rotate(yaw_error)
         cap = self._global_config.planner_final_rotation_speed_cap
         if cap is not None and abs(yaw_error) <= self._orientation_tolerance:

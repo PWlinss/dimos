@@ -3883,7 +3883,7 @@ def _stationary_projection() -> dict[str, Any]:
             "sight_occupied": 0, "sight_unknown": 0, "sight_outside": 0}}
 
 
-@pytest.mark.parametrize("fault", ["ok", "stale", "scene", "move", "duplicate", "uncertain", "yaw"])
+@pytest.mark.parametrize("fault", ["ok", "stale", "scene", "move", "duplicate", "uncertain", "yaw", "survey"])
 def test_named_drawer_review_never_commands_motion(monkeypatch, tmp_path, fault):
     from dimos.agents.skills import drawer_patrol as dp
 
@@ -3914,6 +3914,8 @@ def test_named_drawer_review_never_commands_motion(monkeypatch, tmp_path, fault)
             skill._spatial_memory.scene = "changed"
         if fault == "move":
             skill._latest_odom.position.x += .2
+        if fault == "survey" and len(stamps) == 2:
+            path.write_text("{}")
         if fault == "uncertain" and len(stamps) == 2:
             return "uncertain", "遮挡"
         return "confirmed", "三层可见"
@@ -4141,6 +4143,101 @@ def test_drawer_perimeter_inspection_returns_and_reports(monkeypatch, tmp_path, 
     assert nav.goals[-1].position.x == nav.goals[-1].position.y == 0
     assert nav.goals[-1].orientation.to_euler().z == pytest.approx(.05)
     assert (task.phase == "completed") == (fault in ("ok", "context"))
+    if fault == "context":
+        assert task.evidence_flags() == {"arrived": True, "observed": True, "saved": False}
+        event = skill._spatial_memory.recent_task_events("a" * 64)[0]
+        assert (event["kind"], event["object"], event["location"]) == ("drawer_patrol", "木质抽屉柜", dp.SAVED)
     reason = task.last_result["reason"]
     assert "返回" in reason and "站位 D" in reason
     assert {"ok": "中层打开", "context": "中层打开", "unknown": "状态未知", "conflict": "不一致"}[fault] in reason
+
+
+@pytest.mark.parametrize("error", [TimeoutError(), ConnectionError(), ValueError("invalid visual classification")])
+def test_starting_vision_transient_failure_needs_two_new_confirmations(error):
+    skill = _context_skill()
+    skill._live_search_enabled = True
+    skill.begin_context_turn("请自主寻找木质抽屉柜", 1, "a" * 64)
+    with patch("dimos.agents.skills.site_inspection.classify_object",
+               side_effect=[error, ("confirmed", "柜体"), ("confirmed", "把手")]) as verify:
+        result = skill.invoke_context_skill(1, "start_navigation_task", ["木质抽屉柜"], {})
+    assert result["status"] == "completed"
+    assert len({c.args[1].ts for c in verify.call_args_list}) == 3
+    assert not skill._navigation_spec.goals and not skill._spatial_memory.saved_observations
+
+
+@pytest.mark.parametrize("error,calls,detail", [
+    (TimeoutError("secret"), 2, "请求超时"), (RuntimeError("secret"), 1, "原因未明"),
+])
+def test_failed_service_never_authorizes_search(error, calls, detail):
+    skill = _context_skill()
+    skill._live_search_enabled = True
+    skill.begin_context_turn("请自主寻找木质抽屉柜", 1, "a" * 64)
+    with patch("dimos.agents.skills.site_inspection.classify_object", side_effect=error) as verify:
+        result = skill.invoke_context_skill(1, "start_navigation_task", ["木质抽屉柜"], {})
+    assert result["status"] == "failed" and detail in result["message"]
+    assert verify.call_count == calls and "secret" not in str(result)
+    assert not skill._navigation_spec.goals and not any(skill._task.evidence_flags().values())
+
+
+@pytest.mark.parametrize("request_text", ["请靠近木质抽屉柜", "接近「木质抽屉柜」。"])
+def test_short_drawer_approach_uses_two_maps_and_rejects_blocked_start(request_text):
+    skill = _context_skill()
+    assert skill.begin_context_turn(request_text, 1, "a" * 64)["require_search"]
+    skill.start_navigation_task("木质抽屉柜")
+    assert skill._task.visual_only() and not skill._task.exploration_allowed
+
+    def project(*args):
+        assert args[-2:] == (True, True)
+        return {"ok": False, "reason": "observation_pose_unreachable", "view_checks": {
+            "start_blocked": 1, "start_guard_cells": 25, "start_cost_cells": 2,
+            "start_unknown_cells": 3, "start_outside_cells": 0,
+        }}
+    skill._visual_goal = SimpleNamespace(locate_visual_goal=project)
+    result = skill.invoke_context_skill(1, "navigate_to_visual_point", [skill._task.observation_id, [.5, .5]], {})
+    assert result["status"] == "failed" and "未知格 3" in result["message"]
+    assert not skill._navigation_spec.goals
+
+
+def test_reserved_tag_cannot_replace_verified_observation(monkeypatch):
+    from dimos.agents.skills import drawer_patrol as dp
+
+    monkeypatch.setenv("DIMOS_NX_PIT_PERIMETER", "1")
+    skill = _context_skill(locations=[{"name": dp.SAVED, "observation_verified": False}])
+    skill.begin_context_turn(f"标记这里为「{dp.SAVED}」", 1, "a" * 64)
+    result = skill.invoke_context_skill(1, "tag_location", [dp.SAVED], {})
+    assert result["status"] == "failed" and dp.REVIEW in result["message"]
+    assert "普通地点" in skill.list_saved_places()
+    skill._spatial_memory.locations[0]["observation_verified"] = True
+    assert "有观察验收记录" in skill.list_saved_places()
+    assert not skill._spatial_memory.saved_observations
+
+
+@pytest.mark.parametrize("condition,detail", [
+    ("missing", "缺少"), ("plain", "普通地点"), ("duplicate", "不唯一"), ("error", "记忆服务"),
+])
+def test_lap_rejection_is_terminal_without_tag_or_move(monkeypatch, tmp_path, condition, detail):
+    from dimos.agents.skills import drawer_patrol as dp
+
+    rows = [{"name": dp.SAVED, "observation_verified": False}] * {"missing": 0, "duplicate": 2}.get(condition, 1)
+    skill = _context_skill(locations=rows)
+    path = tmp_path / "survey.json"
+    path.write_text(json.dumps({
+        "frame_id": "odom", "scene_map": "scene", "target_name": "木质抽屉柜",
+        "route_mode": "recorded_stations", "cabinet_radius_m": .35, "stations": [],
+        "clearance_m": .15, "robot_radius_m": .4,
+    }))
+    monkeypatch.setenv("DIMOS_NX_PIT_BOUNDARY_FILE", str(path))
+    monkeypatch.setenv("DIMOS_NX_SCENE_MAP", "scene")
+    monkeypatch.setenv("DIMOS_NX_PIT_PERIMETER", "1")
+    skill.begin_context_turn(dp.COMMAND, 1, "a" * 64)
+
+    def lookup(*args):
+        if condition == "error":
+            raise RuntimeError("read failed")
+        return None
+
+    skill._spatial_memory.exact_observation = lookup
+    reply = skill.invoke_context_skill(1, "start_pit_perimeter", [], {})
+    assert reply["dimos_terminal"] and reply["status"] == "failed" and detail in reply["message"]
+    assert "tag_location" not in reply["message"]
+    assert not skill._navigation_spec.goals and not skill._spatial_memory.saved_observations

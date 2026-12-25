@@ -46,6 +46,7 @@ from dimos.core.stream import In
 from dimos.msgs.sensor_msgs import Image
 from dimos.perception.task_events import TASK_EVENT_FILENAME, TaskEventJournal
 from dimos.types.robot_location import RobotLocation
+from dimos.types.spatial_snapshot import MemoryLocation, MemoryRecord, MemorySnapshot
 from dimos.utils.logging_config import setup_logger
 
 if TYPE_CHECKING:
@@ -684,7 +685,7 @@ class SpatialMemory(Module):
         )
 
     @rpc
-    def query_by_image(self, image: np.ndarray, limit: int = 5) -> list[dict]:  # type: ignore[type-arg]
+    def query_by_image(self, image: np.ndarray, limit: int = 5) -> list[dict[str, Any]]:
         """
         Query the vector database for images similar to the provided image.
 
@@ -699,7 +700,7 @@ class SpatialMemory(Module):
         return self.vector_db.query_by_embedding(embedding, limit)
 
     @rpc
-    def query_by_text(self, text: str, limit: int = 5) -> list[dict]:  # type: ignore[type-arg]
+    def query_by_text(self, text: str, limit: int = 5) -> list[dict[str, Any]]:
         """
         Query the vector database for images matching the provided text description.
 
@@ -717,7 +718,7 @@ class SpatialMemory(Module):
         return self.vector_db.query_by_text(text, limit)
 
     @rpc
-    def get_visualization_snapshot(self) -> dict[str, Any]:
+    def get_visualization_snapshot(self) -> MemorySnapshot:
         """Return bounded memory metadata and thumbnails for visualization.
 
         Record positions are the robot pose when each image was observed, not
@@ -739,10 +740,15 @@ class SpatialMemory(Module):
             location_ids = saved_locations.get("ids", []) or []
             location_metadatas = saved_locations.get("metadatas", []) or []
             location_names = saved_locations.get("documents", []) or []
-            locations = [
+            locations: list[MemoryLocation] = [
                 {
                     "id": location_id,
                     "name": str(location_names[index] or metadata.get("location_name", "")),
+                    "observation_verified": bool(metadata.get("observation_id")
+                                                 and metadata.get("location_id") == location_id
+                                                 and metadata.get("location_name") == location_names[index]),
+                    "yaw_rad": (float(metadata["rot_z"]) if type(metadata.get("rot_z")) in (float, int)
+                                and math.isfinite(metadata["rot_z"]) else None),
                     "position": {
                         "x": float(metadata.get("pos_x", 0.0)),
                         "y": float(metadata.get("pos_y", 0.0)),
@@ -769,7 +775,7 @@ class SpatialMemory(Module):
             }
 
     @rpc
-    def search_visualization(self, query: str) -> list[dict[str, Any]]:
+    def search_visualization(self, query: str) -> list[MemoryRecord]:
         """Search existing CLIP image memory with an English visual description; return top three."""
         with self._process_lock:
             results = self.vector_db.query_by_text(query, limit=3)
@@ -788,7 +794,7 @@ class SpatialMemory(Module):
 
     def _visualization_record(
         self, record_id: str, metadata: dict[str, Any], similarity: float | None = None
-    ) -> dict[str, Any]:
+    ) -> MemoryRecord:
         """Serialize an image observation with a small optional JPEG preview."""
         thumbnail = None
         encoded = getattr(self._visual_memory, "images", {}).get(record_id)
@@ -962,25 +968,47 @@ class SpatialMemory(Module):
             ids, rows = result["ids"], result["metadatas"]
             if ids == [] and rows == []:
                 self.vector_db.tag_location(location)
-                return "created"
+                return self._confirm_observation_write(location, location.location_id, "created")
             if len(ids) != 1 or len(rows) != 1:
                 return "ambiguous"
             row = rows[0]
             if (row.get("location_id") != ids[0] or row.get("location_name") != location.name
                     or row.get("coordinate_frame") != meta["coordinate_frame"]):
                 return "invalid"
-            if row.get("observation_id"):
-                return "verified"
             x, y, yaw = (row.get(key) for key in ("pos_x", "pos_y", "rot_z"))
             if (not all(type(v) in (int, float) and math.isfinite(v) for v in (x, y, yaw))
                     or math.hypot(x - location.position[0], y - location.position[1]) > 0.10
                     or abs(math.remainder(yaw - location.rotation[2], math.tau)) > 0.10):
                 return "different_pose"
+            if row.get("observation_id"):
+                return "verified"
             # Preserve the original identifier and name. Bind the view to the measured pose.
             updated = location.to_vector_metadata()
             updated["location_id"] = ids[0]
             collection.update(ids=ids, metadatas=[updated])
-            return "upgraded"
+            return self._confirm_observation_write(location, ids[0], "upgraded")
+
+    def _confirm_observation_write(self, location: RobotLocation, key: str, outcome: str) -> str:
+        """Read back under the same lock. Collection.update can silently skip an absent ID."""
+        result = self.vector_db.location_collection.get(
+            where={"location_name": location.name}, include=["metadatas"]
+        )
+        rows = result.get("metadatas") or []
+        if result.get("ids") != [key] or len(rows) != 1 or not rows[0]:
+            return "unconfirmed"
+        expected = location.to_vector_metadata()
+        expected["location_id"] = key
+        for field, value in expected.items():
+            actual = rows[0].get(field)
+            if type(value) is float:
+                # Chroma's JSON round trip can shift an epoch timestamp by one ULP.
+                # A relative tolerance on epoch seconds would permit seconds of skew.
+                if (type(actual) not in (float, int) or not math.isfinite(actual)
+                        or abs(actual - value) > 2 * math.ulp(value)):
+                    return "unconfirmed"
+            elif actual != value:
+                return "unconfirmed"
+        return outcome
 
     @rpc
     def exact_observation(self, name: str, scope: str) -> RobotLocation | None:
@@ -988,15 +1016,17 @@ class SpatialMemory(Module):
         with self._process_lock:
             if not scope or scope != self._task_events.scope:
                 return None
-            rows = self.vector_db.location_collection.get(
+            result = self.vector_db.location_collection.get(
                 where={"location_name": name}, include=["metadatas"]
-            ).get("metadatas") or []
-            if len(rows) != 1:
+            )
+            rows = result.get("metadatas") or []
+            if len(rows) != 1 or not rows[0] or result.get("ids") != [rows[0].get("location_id")]:
                 return None
             row = rows[0]
             if (not row or row.get("location_name") != name or not row.get("observation_id")
                     or not row.get("coordinate_frame") or not row.get("location_id")
-                    or any(type(row.get(k)) not in (int, float) for k in ("pos_x", "pos_y", "rot_z"))):
+                    or any(type(row.get(k)) not in (int, float) or not math.isfinite(row[k])
+                           for k in ("pos_x", "pos_y", "rot_z"))):
                 return None
             return RobotLocation.from_vector_metadata(row)
 
