@@ -80,7 +80,10 @@ def test_closed_loop_exposes_only_task_tools_and_prompt_describes_feedback() -> 
         for name in dir(atom.module)
         if getattr(getattr(atom.module, name), "__skill__", False)
     }
-    assert static_names - _CONTEXT_TOOLS == skills
+    assert static_names - _CONTEXT_TOOLS - {"query_semantic_map"} == skills
+    assert "query_semantic_map" not in skills
+    instances[0]._area_memory = object()
+    assert "query_semantic_map" in {s.func_name for s in instances[0].get_skills()}
     assert skills == {
         "start_navigation_task",
         "start_patrol",
@@ -111,6 +114,22 @@ def test_closed_loop_exposes_only_task_tools_and_prompt_describes_feedback() -> 
     assert "never silently restart" in prompt
     assert "do not call start_navigation_task separately" in prompt
     assert "starts the next point or finishes the patrol" in prompt
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_semantic_blueprint_switch(monkeypatch, tmp_path, enabled):
+    monkeypatch.delenv("DIMOS_NX_CORRECTED_NAV", raising=False)
+    monkeypatch.delenv("DIMOS_NX_SEMANTIC_EXPLORATION", raising=False)
+    monkeypatch.setenv("DIMOS_NX_SCENE_MEMORY", str(tmp_path))
+    if not enabled:
+        monkeypatch.setenv("DIMOS_NX_SEMANTIC_EXPLORATION", "0")
+    loaded = run_path(getfile(NXClosedLoopWebModule))
+    atoms = {atom.module: atom for atom in loaded["unitree_go2_nx_closed_loop"]._active_blueprints}
+    config = atoms[NXClosedLoopNavigationSkillContainer].kwargs
+    assert config["semantic_exploration"] is enabled
+    assert config["area_directory"] == atoms[loaded["NXClosedLoopWebModule"]].kwargs["area_directory"]
+    assert config["area_directory"] == str(tmp_path)
+    assert ("query_semantic_map" in atoms[Agent].kwargs["system_prompt"]) is enabled
 
 
 def test_context_blueprint_enables_private_wiring_and_scene_journal(

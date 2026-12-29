@@ -55,7 +55,8 @@ def select_scene(name: object, root: Path = SCENE_ROOT) -> dict:
     return result
 
 
-def save_scene(name: object, mapper, memory, root: Path = SCENE_ROOT) -> dict:
+def save_scene(name: object, mapper, memory, root: Path = SCENE_ROOT,
+               *, area_directory: str | None = None) -> dict:
     name = _name(name)
     if name == '__new__':
         raise ValueError('场景名称不可使用保留名称')
@@ -68,6 +69,12 @@ def save_scene(name: object, mapper, memory, root: Path = SCENE_ROOT) -> dict:
         mapper.save_map(str(stage / 'map.npz'))
         if not memory.snapshot_memory(str(stage / 'memory')):
             raise RuntimeError('空间记忆快照失败')
+        if area_directory:
+            from dimos.perception.nx_semantic_memory import FILENAME
+
+            views = Path(area_directory) / FILENAME
+            if views.is_file():
+                shutil.copyfile(views, stage / 'memory' / FILENAME)
         # Keep the journal outside the static memory copied into each runtime.
         task_events = stage / 'memory' / TASK_EVENT_FILENAME
         if task_events.is_file():

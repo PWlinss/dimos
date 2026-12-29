@@ -1,0 +1,16 @@
+SuperNav Go2 PixelGoal integration
+
+DimOS is provided by the public dimensionalOS/dimos submodule under Apache-2.0.
+Upstream URL: https://github.com/dimensionalOS/dimos
+Pinned version: 79c9ed163ec6b1abd278a9161f0c74f4562f1231
+
+SuperNav overlays and patches include modified and extracted DimOS code.
+Original copyright and license notices are retained in source files.
+The overlay and patch directories identify integration changes; the public
+submodule is distributed unmodified. Dependencies retain their own licenses.
+
+NX local adaptation, 2026-12-29. Source: https://github.com/zju3dv/SuperNav/tree/e44992ce110913257119e2cb426ea28f0ab91f79/SuperNav_v1_5/robots/go2/supernav/overlay/dimos
+mapping/occupancy/habitat_area_segmentation.py: extracted free-space segmentation.
+agents/harness/go2_graph_memory.py: extracted node validation.
+robot/unitree/pixelgoal/area_captioning.py: adapted ray selection to a single camera in ../nx_semantic_exploration.py.
+The upstream project license is reproduced in PRL and Go2 license in LICENSE.

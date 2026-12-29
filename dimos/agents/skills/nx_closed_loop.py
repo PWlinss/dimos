@@ -81,8 +81,10 @@ class SpatialMemorySpec(Spec, Protocol):
 
 
 class VisualGoalSpec(Spec, Protocol):
+    def semantic_areas(self, context: dict[str, Any]) -> dict[str, Any]: ...
     def frontier_candidates(self, x: float, y: float, pit_patrol: bool = False,
-                            excluded: list[list[float]] | None = None) -> dict[str, Any]: ...
+                            excluded: list[list[float]] | None = None,
+                            semantic: dict[str, Any] | None = None) -> dict[str, Any]: ...
     def locate_visual_goal(
         self,
         observation_id: str,
@@ -147,6 +149,10 @@ class _Task:
     observation: Any = None
     observation_pose: dict[str, Any] | None = None
     observation_name: str = ""
+    semantic_hints: list[str] = field(default_factory=list)
+    described_id: str | None = None
+    describing: bool = False
+    moved_during_description: bool = False
     view_requirement: str = ""
     unsupported_image_points: set[tuple[float, float]] = field(default_factory=set)
     depth_refreshed: bool = False
@@ -411,6 +417,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         pit_patrol_max_steps: int = 60,
         pit_patrol_timeout_sec: float = 3600.0,
         context_memory_enabled: bool = False,
+        semantic_exploration: bool = False,
+        area_directory: str | None = None,
     ) -> None:
         if pit_patrol_max_steps <= 0 or not math.isfinite(pit_patrol_timeout_sec) or pit_patrol_timeout_sec <= 0:
             raise ValueError("pit patrol budgets must be positive and finite")
@@ -456,6 +464,14 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         self._last_started_input_count: int | None = None
         self._turn_fenced = False
         self._context_memory_enabled = context_memory_enabled
+        self._area_memory = None
+        if semantic_exploration:
+            from dimos.perception.nx_semantic_memory import AreaMemory
+
+            try:
+                self._area_memory = AreaMemory(area_directory)
+            except (OSError, ValueError, KeyError, TypeError):
+                logging.getLogger(__name__).warning("Invalid area memory. Using geometric exploration.")
         self._context_owner = ""
         self._context_scene = ""
         self._context_action = "read"
@@ -468,6 +484,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
     @rpc
     def get_skills(self) -> list[SkillInfo]:
         skills = super().get_skills()
+        if getattr(self, "_area_memory", None) is None:
+            skills = [s for s in skills if s.func_name != "query_semantic_map"]
         if not getattr(self, "_context_memory_enabled", False):
             return [skill for skill in skills if skill.func_name not in self._context_skills]
         return skills
@@ -574,6 +592,20 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         task.finished.set()
         if task.ledger_written:
             return
+        memory = getattr(self, "_area_memory", None)
+        pose = task.observation_pose
+        if (memory is not None and self._task is task and task.phase == "completed"
+                and not self._turn_fenced and task.input_generation == self._human_input_count
+                and pose and task.fresh_observation() and task.observed_at == pose["ts"]
+                and task.evidence.startswith("visual_verifier:") and self._scene_current(task.context_scene)):
+            # Only retain the verified subject, never the original instruction or private report.
+            subject = "基坑" if task.pit_patrol else search_subject(self._last_human_input)
+            if ((task.pit_patrol or subject.casefold() == task.query.casefold())
+                    and re.fullmatch(r"[\w -]{1,20}", subject)):
+                try:
+                    memory.record(pose, {"left": [], "center": [], "right": []}, verified=subject)
+                except (OSError, ValueError):
+                    logging.getLogger(__name__).warning("Verified area observation was not persisted")
         if task.context_scene:
             # Sidecar and legacy navigation ledgers each get one terminal attempt.
             trace("task_end", task.context_owner, task.input_generation, task_id=task.task_id,
@@ -1571,7 +1603,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 return None
             task.active = False
             task.phase = "completed" if status == "confirmed" else "failed"
-            if task.context_scene and status == "confirmed":
+            if status == "confirmed" and (task.context_scene or getattr(self, "_area_memory", None)):
                 task.observed_at = image.ts
                 task.evidence = "visual_verifier: " + evidence
             text = (f"Pit visible from the starting position: {evidence}. Stopped without moving or saving a location."
@@ -2497,6 +2529,57 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
         return metadata
 
     @skill
+    def query_semantic_map(self, term: str = "") -> str:
+        """Look up scene visual labels, returning historical observer poses only. Empty = recent."""
+        with self._task_lock:
+            if self._area_memory is None:
+                return "Semantic exploration disabled."
+            records = self._area_memory.lookup(term)
+            views = self._area_memory.nodes
+        try:
+            areas = self._visual_goal.semantic_areas({"views": views, "query": term})
+        except Exception:
+            areas = {"areas": [], "reason": "map unavailable"}
+        return json.dumps({**areas, "historical_views": records,
+                           "note": "观察位姿和区域中心非目标坐标。历史标签不代表已巡检或当前仍可见。"},
+                          ensure_ascii=False)
+
+    def _exploration_context(self, task: _Task) -> dict[str, Any]:
+        from dimos.agents.skills.site_inspection import describe_exploration_view
+
+        memory = self._area_memory
+        with self._task_lock:
+            pose, image, key = task.observation_pose, task.observation, task.observation_id
+            describe = (
+                self._valid_task() is task and not task.segment_active and pose and image is not None
+                and task.described_id != key and task.fresh_observation()
+                and pose["ts"] == image.ts and self._observation_pose_is_current(pose)
+                and self._stationary_for_save() and not memory.recent(pose)
+            )
+            if describe:
+                task.described_id = key
+                task.describing = True
+                task.moved_during_description = False
+        if describe:
+            try:
+                sectors, hints = describe_exploration_view(self._verifier_model, image, task.query)
+                with self._task_lock:
+                    if (self._valid_task() is task and not task.segment_active
+                            and not task.moved_during_description
+                            and task.observation_id == key and task.fresh_observation()
+                            and self._observation_pose_is_current(pose) and self._stationary_for_save()
+                            and self._scene_current(task.context_scene)):
+                        memory.record(pose, sectors)
+                        task.semantic_hints = hints
+            except Exception as exc:
+                logging.getLogger(__name__).warning("View labels unavailable (%s)", type(exc).__name__)
+            finally:
+                with self._task_lock:
+                    task.describing = False
+        with self._task_lock:
+            return {"query": task.query, "views": memory.nodes, "hints": task.semantic_hints}
+
+    @skill
     def search_frontiers(self) -> Any:
         """Find reachable unexplored observation points for an explicitly requested exploration or search."""
         return self._search_frontiers()
@@ -2537,11 +2620,27 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             return fail("exploration step budget exhausted", "探索已停止：达到步数限制。")
         if self._odom_error() or self._latest_odom is None:
             return fail("fresh odometry unavailable", "探索已停止：定位数据不可用或已过期。")
+        semantic = None
+        if getattr(self, "_area_memory", None) is not None:
+            if task.describing:
+                return "Error: wait for the current area assessment."
+            semantic = self._exploration_context(task)
+            if self._valid_task() is not task or task.segment_active or not self._scene_current(task.context_scene):
+                return "Error: search changed during area assessment."
+            if task.moved_during_description:
+                return fail("pose changed during area assessment", "探索已停止：观察期间位姿变化。")
+            if self._odom_error() or self._latest_odom is None:
+                return fail("fresh odometry unavailable", "探索已停止：定位数据不可用或已过期。")
         odom = self._latest_odom
         try:
-            result = (self._visual_goal.frontier_candidates(odom.position.x, odom.position.y, True,
-                [list(p) for p in task.visited_frontiers + task.failed_positions]) if task.pit_patrol
-                else self._visual_goal.frontier_candidates(odom.position.x, odom.position.y))
+            lookup = self._visual_goal.frontier_candidates
+            x, y = odom.position.x, odom.position.y
+            if task.pit_patrol or semantic:
+                excluded = [list(p) for p in task.visited_frontiers + task.failed_positions]
+                result = (lookup(x, y, task.pit_patrol, excluded, semantic) if semantic
+                          else lookup(x, y, True, excluded))
+            else:
+                result = lookup(x, y)
             reason = None if result.get("ok") else str(result.get("reason", "unknown"))
         except Exception as exc:
             reason = f"frontier service unavailable: {type(exc).__name__}"
@@ -2565,6 +2664,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 self._record_terminal(task)
                 return terminal("探索已停止：达到时间或步数限制。")
             candidates = []
+            annotations = {}
             for row in result.get("candidates", [])[:10]:
                 x, y = row["x"], row["y"]
                 excluded = task.visited_frontiers + task.failed_positions + [
@@ -2578,6 +2678,8 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 })
                 if candidate:
                     candidates.append(candidate)
+                    if row.get("semantic"):
+                        annotations[candidate.candidate_id] = row["semantic"]
         if not candidates:
             if not task.pit_patrol and task.last_result.get("status") == "partial" and task.candidate_id:
                 return (f"No new unvisited frontier. Continue the current candidate {task.candidate_id} "
@@ -2596,6 +2698,10 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
                 f"({candidate.x:.2f}, {candidate.y:.2f}), distance={math.hypot(dx, dy):.2f} m, "
                 f"relative bearing={math.degrees(bearing):.0f} deg (positive left)"
             )
+            if candidate.candidate_id in annotations:
+                lines[-1] += " historical clues=" + json.dumps(
+                    annotations[candidate.candidate_id], ensure_ascii=False
+                )
         return "\n".join(lines)
 
     @skill
@@ -3693,7 +3799,7 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
             if status == "uncertain":
                 self._pit_finish(task, "failed", "visual evidence is uncertain: " + evidence)
                 return
-            if task.context_scene and status == "confirmed":
+            if status == "confirmed" and (task.context_scene or getattr(self, "_area_memory", None)):
                 task.observed_at = image.ts
                 task.evidence = "visual_verifier: " + evidence
             if status == "confirmed" and result.get("full_candidate_reached"):
@@ -4621,14 +4727,18 @@ class NXClosedLoopNavigationSkillContainer(NavigationSkillContainer):
     def _on_odom(self, odom: PoseStamped) -> None:
         with self._task_lock:
             task = self._task
-            if task is not None and task.active and task.phase == "assessing" and task.observation_pose:
+            if (task is not None and task.active and task.observation_pose
+                    and (task.phase == "assessing" or task.describing)):
                 pose = task.observation_pose
                 yaw = odom.orientation.to_euler().z
                 if (not all(math.isfinite(v) for v in (odom.position.x, odom.position.y, odom.position.z, yaw))
                         or abs(odom.position.z - pose["z"]) > 0.1
                         or odom.frame_id != pose["frame_id"] or math.hypot(odom.position.x - pose["x"], odom.position.y - pose["y"]) > 0.1
                         or abs(math.atan2(math.sin(yaw - pose["yaw"]), math.cos(yaw - pose["yaw"]))) > 0.1):
-                    task.moved_during_assessment = True
+                    if task.describing:
+                        task.moved_during_description = True
+                    if task.phase == "assessing":
+                        task.moved_during_assessment = True
             if (
                 task is not None
                 and task.active

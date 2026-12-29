@@ -122,8 +122,23 @@ class NxVisualGoalModule(Module):
         }
 
     @rpc
+    def semantic_areas(self, context: dict[str, Any]) -> dict[str, Any]:
+        """Read-only grouping of observer nodes in the latest map, without creating goals."""
+        from dimos.navigation.nx_semantic_exploration import rank_frontiers
+
+        grid = self._costmap
+        if (grid is None or grid.frame_id != self.world_frame_id or not 0 <= time.time() - grid.ts <= 3
+                or grid.resolution <= 0 or not 0 < grid.grid.size <= 4_000_000):
+            return {"areas": [], "reason": "map unavailable"}
+        q = grid.origin.orientation
+        if not np.allclose([q.x, q.y, q.z, abs(q.w)], [0, 0, 0, 1], atol=1e-4):
+            return {"areas": [], "reason": "rotated map"}
+        return rank_frontiers(grid, [], context)
+
+    @rpc
     def frontier_candidates(self, x: float, y: float, pit_patrol: bool = False,
-                            excluded: list[list[float]] | None = None) -> dict[str, Any]:
+                            excluded: list[list[float]] | None = None,
+                            semantic: dict[str, Any] | None = None) -> dict[str, Any]:
         """Return reachable observed viewpoints near frontier centroids; never publish goals."""
         costmap = self._costmap
         if costmap is None or costmap.frame_id != self.world_frame_id or not 0 <= time.time() - costmap.ts <= 3:
@@ -208,6 +223,16 @@ class NxVisualGoalModule(Module):
                                        "yaw": math.atan2(point.y-y, point.x-x)})
             points.sort(key=lambda p: (math.hypot(p["x"]-x, p["y"]-y), p["x"], p["y"]))
             points = points[:10]
+        if semantic and points:
+            try:
+                from dimos.navigation.nx_semantic_exploration import rank_frontiers
+
+                ranked = rank_frontiers(costmap, points, semantic)
+                if time.time() - costmap.ts > 3:
+                    return {"ok": False, "reason": "map_stale_or_unavailable"}
+                return {"ok": True, **ranked}
+            except Exception:
+                logger.warning("Area analysis unavailable, retaining geometric order")
         return {"ok": True, "candidates": points}
 
     @rpc
